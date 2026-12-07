@@ -34,7 +34,12 @@ export {
   hoistLeadingTextSystemMessages,
   relocateDirectiveOnlyMessages,
 } from "./chatCore/claudeSystemRole.ts";
-import { checkIdempotencyCache, readIdempotencyResponse } from "./chatCore/idempotency.ts";
+import {
+  checkIdempotencyCache,
+  composeMessagesSseReplayKey,
+  readIdempotencyResponse,
+} from "./chatCore/idempotency.ts";
+import { readMessagesSseReplay } from "./chatCore/messagesSseReplay.ts";
 import {
   acquireTurnExecutionWithWait,
   createTurnInProgressResult,
@@ -751,6 +756,33 @@ async function handleChatCoreInner({
     copilotCompatibleReasoning,
     clientResponseFormat,
   } = resolveChatCoreRequestFormat({ clientRawRequest, body, provider, userAgent });
+  const messagesSseReplayKey =
+    provider === "gemini-web" &&
+    /^\/(?:api\/)?v1\/messages\/?$/i.test(endpointPath) &&
+    clientResponseFormat === FORMATS.CLAUDE &&
+    body?.stream === true &&
+    Array.isArray(body.tools) &&
+    body.tools.length > 0 &&
+    !isCombo &&
+    !noLogEnabled &&
+    !videoBridgeObserved &&
+    !piiTokensMinted &&
+    !clientRawRequest?.signal?.aborted
+      ? composeMessagesSseReplayKey({
+          rawKey: getHeaderValueCaseInsensitive(clientRawRequest?.headers, "idempotency-key"),
+          apiKeyId: apiKeyInfo?.id,
+          session: sessionAffinityKey,
+          conversationSession: getHeaderValueCaseInsensitive(
+            clientRawRequest?.headers,
+            "x-omniroute-session-id"
+          ),
+          connectionId,
+          model,
+          body,
+        })
+      : null;
+  const messagesReplay = readMessagesSseReplay(messagesSseReplayKey);
+  if (messagesReplay) return { success: true, response: messagesReplay };
   // ── Phase 9.2: Idempotency check ──
   // Resolve the idempotency key once here and reuse it at the Phase 9.2 save site below,
   // rather than re-deriving it. (#3821-review LEDGER-6)
@@ -773,7 +805,7 @@ async function handleChatCoreInner({
     return idempotencyHit;
   }
 
-  const turnExecution = await acquireTurnExecutionWithWait(idempotencyKey, {
+  const turnExecution = await acquireTurnExecutionWithWait(messagesSseReplayKey ?? idempotencyKey, {
     log,
     traceId,
     signal: clientRawRequest?.signal ?? null,
@@ -794,6 +826,8 @@ async function handleChatCoreInner({
   // prettier-ignore
   try {
   // A previous turn may have cached its response while this request waited for the slot.
+  const messagesReplayAfterWait = readMessagesSseReplay(messagesSseReplayKey);
+  if (messagesReplayAfterWait) return { success: true, response: messagesReplayAfterWait };
   if (idempotencyKey) {
     const replay = await readIdempotencyResponse(idempotencyKey, idempotencyContext);
     if (replay) return replay;
@@ -3809,6 +3843,7 @@ async function handleChatCoreInner({
   }
 
   const streamingTailOutcome = await runStreamingTail({
+    messagesSseReplayKey,
     agentContext,
     upstreamHttpSelection,
     geminiPromptCacheMode,

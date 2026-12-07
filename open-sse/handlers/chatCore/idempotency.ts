@@ -67,6 +67,36 @@ function stableSerialize(value: unknown): string {
     .join(",")}}`;
 }
 
+export function composeMessagesSseReplayKey({
+  rawKey,
+  apiKeyId,
+  session,
+  conversationSession,
+  connectionId,
+  model,
+  body,
+}: {
+  rawKey?: string | null;
+  apiKeyId?: string | null;
+  session?: string | null;
+  conversationSession?: string | null;
+  connectionId?: string | null;
+  model: string;
+  body: unknown;
+}): string | null {
+  if (!rawKey || !apiKeyId || !(session || conversationSession) || !connectionId) return null;
+  try {
+    const digest = createHash("sha256")
+      .update(
+        stableSerialize([rawKey, apiKeyId, session, conversationSession, connectionId, model, body])
+      )
+      .digest("hex");
+    return `gemini-web-messages-sse:${digest}`;
+  } catch {
+    return null;
+  }
+}
+
 function semanticRequestBody(body: unknown, legacyMessages: unknown): Record<string, unknown> {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return { messages: legacyMessages };

@@ -55,6 +55,8 @@ import { runMemoryExtractionGate } from "./memoryExtraction.ts";
 import { mergeResponseToolNameMap } from "./passthroughToolNames.ts";
 import { runPluginOnResponseHook, runPluginOnStreamCompleteHook } from "./pluginOnResponse.ts";
 import { wrapReadableStreamWithFinalize } from "./streamFinalize.ts";
+import { prepareMessagesSseReplay } from "./messagesSseReplay.ts";
+import { hasMintedPiiTokens } from "../../utils/piiTokenVault.ts";
 import { buildStreamLedgerDetails, recordStreamingCost } from "./streamingCost.ts";
 import {
   assembleStreamingPipeline,
@@ -142,6 +144,7 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
     isResponsesEndpoint,
     log,
     managedLease,
+    messagesSseReplayKey,
     memoryOwnerId,
     memorySettings,
     model,
@@ -950,8 +953,6 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
       credentials
     ),
   });
-  const clientFacingStream = wrapReadableStreamWithFinalize(finalStream, releaseTurnExecution);
-
   // ── Gamification event (fire-and-forget) ──
   await emitRequestGamificationEvent({ apiKeyId: apiKeyInfo?.id, model, provider });
 
@@ -966,6 +967,19 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
     response: { status: 200, streamed: true },
   });
 
+  const outboundStream = messagesSseReplayKey
+    ? await prepareMessagesSseReplay(
+        finalStream,
+        messagesSseReplayKey,
+        responseHeaders,
+        () =>
+          !clientRawRequest?.signal?.aborted &&
+          getCurrentConnectionId() === connectionId &&
+          currentModel === model &&
+          !hasMintedPiiTokens()
+      )
+    : finalStream;
+  const clientFacingStream = wrapReadableStreamWithFinalize(outboundStream, releaseTurnExecution);
   const response = inheritCodexResponseFence(
     providerResponse,
     inheritEmptyTurnPolicy(
