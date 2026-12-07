@@ -1,112 +1,277 @@
-/**
- * Supply-chain guard for the `next-build` fast path in npm-publish.yml.
- *
- * The publish job restores a CI-built standalone tree and ships it as the npm tarball.
- * The run it restores from is picked by querying the runs API for `head_sha`. That query
- * also returns `pull_request` runs from FORKS — they execute in this repository's context
- * and upload their own `next-build`, built from fork-controlled source. Measured on
- * 2026-07-30: 57 runs in this repo have a `head_repository` other than the repo itself.
- *
- * Selecting on name + conclusion alone therefore trusts bytes by coincidence of commit
- * SHA. The `head_repository.full_name == env.REPO` clause is what makes the provenance
- * explicit. Raised as CodeQL `actions/artifact-poisoning/critical`.
- *
- * This is a guard, not a reproduction: nothing here can exercise a real poisoning attempt.
- * It asserts the clause cannot be dropped in a future edit without a test turning red.
- */
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { load } from "js-yaml";
 
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const helper = path.join(root, "scripts/ci/next-build-artifact.sh");
+const repo = "example/OmniRoute";
+const sha = "a".repeat(40);
+const workflowPath = ".github/workflows/ci.yml";
+const trustedRun = {
+  id: 21,
+  path: workflowPath,
+  event: "push",
+  head_branch: "main",
+  repository: { id: 123 },
+  head_repository: { id: 123 },
+  head_sha: sha,
+  run_started_at: "2026-01-02T00:00:00Z",
+  conclusion: "failure",
+};
+const trustedArtifact = {
+  id: 517,
+  name: "next-build",
+  expired: false,
+  digest: `sha256:${"f".repeat(64)}`,
+  workflow_run: {
+    id: 21,
+    repository_id: 123,
+    head_repository_id: 123,
+    head_branch: "main",
+    head_sha: sha,
+  },
+};
 
-function readPublishWorkflow(): string {
-  return fs.readFileSync(path.join(repoRoot, ".github/workflows/npm-publish.yml"), "utf-8");
+function fixture(t: TestContext) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omni-next-build-"));
+  t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
+  return dir;
 }
 
-/** The `run:` body of the step whose `name:` matches, at any indentation. */
-function extractStep(yaml: string, stepName: string): string {
-  const lines = yaml.split("\n");
-  const startIdx = lines.findIndex((l) => l.includes(`- name: ${stepName}`));
-  assert.ok(startIdx !== -1, `npm-publish.yml must define the "${stepName}" step`);
-  const indent = lines[startIdx].indexOf("- name:");
-  const block: string[] = [];
-  for (let i = startIdx + 1; i < lines.length; i++) {
-    // The next list item at the same indentation ends this step.
-    if (lines[i].slice(indent).startsWith("- ")) break;
-    block.push(lines[i]);
+function select(dir: string, runs: object[], artifacts: object[], dispatchRef = "") {
+  fs.writeFileSync(path.join(dir, "runs.json"), JSON.stringify({ workflow_runs: runs }));
+  fs.writeFileSync(path.join(dir, "artifacts.json"), JSON.stringify({ artifacts }));
+  fs.writeFileSync(path.join(dir, "output"), "");
+  fs.writeFileSync(
+    path.join(dir, "gh"),
+    [
+      "#!/usr/bin/env bash",
+      "set -euo pipefail",
+      '[[ "$1" == api && "$3" == --jq ]]',
+      'case "$2" in',
+      '  "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=100") json=runs ;;',
+      '  "repos/$GITHUB_REPOSITORY/actions/runs/21/artifacts?name=next-build&per_page=100") json=artifacts ;;',
+      "  *) exit 2 ;;",
+      "esac",
+      'jq -r "$4" "$FIXTURES/$json.json"',
+    ].join("\n"),
+    { mode: 0o700 }
+  );
+  const result = spawnSync("bash", [helper, "select", dispatchRef], {
+    cwd: dir,
+    env: {
+      ...process.env,
+      PATH: `${dir}${path.delimiter}${process.env.PATH}`,
+      FIXTURES: dir,
+      GITHUB_REPOSITORY: repo,
+      GITHUB_REPOSITORY_ID: "123",
+      GITHUB_SHA: sha,
+      GITHUB_OUTPUT: path.join(dir, "output"),
+    },
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.ifError(result.error);
+  return { status: result.status, output: fs.readFileSync(path.join(dir, "output"), "utf8") };
+}
+
+test(
+  "publish reuse accepts the canonical CI build even when an unrelated job failed",
+  { skip: process.platform === "win32" },
+  (t) => {
+    assert.deepEqual(select(fixture(t), [trustedRun], [trustedArtifact]), {
+      status: 0,
+      output: "run_id=21\nartifact_id=517\n",
+    });
   }
-  return block.join("\n");
-}
+);
 
-const ARTIFACT_STEP = "Reuse CI's next-build artifact (skips the heavy rebuild)";
+test(
+  "publish reuse rejects different workflows, events, refs, repositories and commits",
+  { skip: process.platform === "win32" },
+  (t) => {
+    const dir = fixture(t);
+    for (const change of [
+      { path: ".github/workflows/other.yml" },
+      { event: "pull_request" },
+      { event: "workflow_dispatch" },
+      { head_branch: "release/preview" },
+      { head_repository: { id: 456 } },
+      { repository: { id: 456 } },
+      { head_sha: "b".repeat(40) },
+    ]) {
+      assert.deepEqual(select(dir, [{ ...trustedRun, ...change }], [trustedArtifact]), {
+        status: 1,
+        output: "",
+      });
+    }
+  }
+);
 
-test("the artifact fast path only trusts runs from THIS repository", () => {
-  const step = extractStep(readPublishWorkflow(), ARTIFACT_STEP);
+test(
+  "npm dry-run reuse requires dispatch on the exact build ref",
+  { skip: process.platform === "win32" },
+  (t) => {
+    const dir = fixture(t);
+    const ref = "chore/preview";
+    const run = { ...trustedRun, event: "workflow_dispatch", head_branch: ref };
+    const artifact = {
+      ...trustedArtifact,
+      workflow_run: { ...trustedArtifact.workflow_run, head_branch: ref },
+    };
+    assert.equal(select(dir, [run], [artifact], ref).status, 0);
+    assert.equal(select(dir, [run], [artifact], "chore/other").status, 1);
+  }
+);
 
-  assert.match(
-    step,
-    /head_repository\.full_name == env\.REPO/,
-    "the run selection must require the run to originate from this repository — without it, " +
-      "a fork's pull_request run supplies the bytes that get published to npm"
-  );
-  // Provenance is necessary but not sufficient: tree-equality still comes from head_sha.
-  assert.match(
-    step,
-    /head_sha=\$HEAD_SHA/,
-    "the run must still be matched on head_sha — that is the tree-equality guarantee"
-  );
-  // Was: `assert.match(step, /\.conclusion == "success"/)`. That assertion encoded the wrong
-  // criterion (gap 16) and is deliberately INVERTED here, not deleted. Requiring the whole run to
-  // have concluded successfully discarded a perfectly good tree whenever any unrelated shard went
-  // red, pushing the publish into the 40-minute build this fast path exists to avoid. The artifact
-  // is only uploaded when the Build job itself succeeded, so its PRESENCE is the accurate signal.
-  //
-  // The replacement is strictly stronger: it pins BOTH that the loose criterion is gone AND that
-  // the step actually probes candidates for the artifact, which the old assertion never checked.
-  assert.doesNotMatch(
-    step,
-    /\.conclusion == "success"/,
-    "an unrelated red shard must not discard a valid build artifact"
-  );
-  assert.match(
-    step,
-    /gh run download .*--name next-build/,
-    "the criterion is now whether the run HAS the artifact — so it must try to download it"
-  );
-  assert.match(
-    step,
-    /for candidate in \$CANDIDATES/,
-    "…across more than one candidate run, or a single miss still falls back to a full build"
-  );
-});
+test(
+  "reuse fails closed for ambiguous or mismatched artifact metadata",
+  { skip: process.platform === "win32" },
+  (t) => {
+    const dir = fixture(t);
+    for (const artifacts of [
+      [{ ...trustedArtifact, expired: true }],
+      [{ ...trustedArtifact, digest: null }],
+      [{ ...trustedArtifact, workflow_run: { ...trustedArtifact.workflow_run, id: 22 } }],
+      [
+        {
+          ...trustedArtifact,
+          workflow_run: { ...trustedArtifact.workflow_run, head_repository_id: 456 },
+        },
+      ],
+      [
+        {
+          ...trustedArtifact,
+          workflow_run: { ...trustedArtifact.workflow_run, head_branch: "chore/other" },
+        },
+      ],
+      [
+        {
+          ...trustedArtifact,
+          workflow_run: { ...trustedArtifact.workflow_run, head_sha: "b".repeat(40) },
+        },
+      ],
+      [trustedArtifact, { ...trustedArtifact, id: 518 }],
+    ]) {
+      assert.deepEqual(select(dir, [trustedRun], artifacts), { status: 1, output: "" });
+    }
+  }
+);
 
-test("REPO is passed through env, never interpolated into the script body", () => {
-  const step = extractStep(readPublishWorkflow(), ARTIFACT_STEP);
+test(
+  "only a complete expected build tree moves into checkout",
+  { skip: process.platform !== "linux" },
+  (t) => {
+    const dir = fixture(t);
+    const source = path.join(dir, "source");
+    const checkout = path.join(dir, "checkout");
+    const archive = path.join(dir, "e2e-build.tar.gz");
+    const standalone = path.join(source, ".build/next/standalone");
+    fs.mkdirSync(standalone, { recursive: true });
+    fs.mkdirSync(checkout);
+    fs.writeFileSync(path.join(checkout, "package.json"), "{}");
+    const restore = () =>
+      spawnSync("bash", [helper, "restore", archive], {
+        cwd: checkout,
+        env: { ...process.env, RUNNER_TEMP: dir, GITHUB_OUTPUT: path.join(dir, "output") },
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+    const pack = () => execFileSync("tar", ["-czf", archive, "-C", source, ".build/next"]);
+    fs.writeFileSync(archive, "");
+    assert.notEqual(restore().status, 0);
+    assert.equal(fs.existsSync(path.join(checkout, ".build")), false);
+    pack();
+    assert.equal(restore().status, 1);
+    assert.equal(fs.existsSync(path.join(checkout, ".build")), false);
+    fs.writeFileSync(path.join(standalone, "server.js"), "// Build fixture\n");
+    const insideLink = path.join(standalone, "helper.js");
+    fs.symlinkSync("missing.js", insideLink);
+    pack();
+    assert.equal(restore().status, 1);
+    assert.equal(fs.existsSync(path.join(checkout, ".build")), false);
+    fs.unlinkSync(insideLink);
+    fs.symlinkSync("server.js", insideLink);
+    const archiveDeps = path.join(source, ".build/next/node_modules");
+    fs.mkdirSync(archiveDeps);
+    fs.symlinkSync("../../../node_modules/fixture", path.join(archiveDeps, "fixture"));
+    fs.mkdirSync(path.join(checkout, "node_modules/fixture"), { recursive: true });
+    pack();
+    assert.equal(restore().status, 0);
+    assert.equal(
+      fs.readFileSync(path.join(checkout, ".build/next/standalone/server.js"), "utf8"),
+      "// Build fixture\n"
+    );
+    assert.equal(
+      fs.readlinkSync(path.join(checkout, ".build/next/standalone/helper.js")),
+      "server.js"
+    );
+    assert.equal(
+      fs.realpathSync(path.join(checkout, ".build/next/node_modules/fixture")),
+      fs.realpathSync(path.join(checkout, "node_modules/fixture"))
+    );
+    assert.equal(fs.readFileSync(path.join(checkout, "package.json"), "utf8"), "{}");
+  }
+);
 
-  assert.match(step, /REPO:\s*\$\{\{\s*github\.repository\s*\}\}/, "REPO must come from env:");
-  // Hard rule #13 / zizmor template-injection: no ${{ }} inside the run: body.
-  const runBody = step.slice(step.indexOf("run: |"));
-  assert.doesNotMatch(
-    runBody,
-    /\$\{\{/,
-    "the run: body must not interpolate any ${{ }} expression — pass values via env:"
-  );
-});
-
-test("a miss falls through to a real build instead of publishing an empty tree", () => {
-  const step = extractStep(readPublishWorkflow(), ARTIFACT_STEP);
-
-  assert.match(
-    step,
-    /continue-on-error:\s*true/,
-    "the fast path is best-effort — a miss must not fail the publish"
-  );
-  assert.match(
-    step,
-    /falling back to a full build/,
-    "a miss must say so, so a silent no-op cannot look like a restore"
-  );
+test("only the npm dry-run ref may opt into dispatch reuse; consumers pin the artifact and check its digest", () => {
+  for (const [file, job] of [
+    ["npm-publish.yml", "publish"],
+    ["electron-release.yml", "web-build"],
+  ]) {
+    const source = fs.readFileSync(path.join(root, ".github/workflows", file), "utf8");
+    const { jobs } = load(source) as {
+      jobs: Record<
+        string,
+        {
+          steps: Array<{
+            id?: string;
+            name?: string;
+            run: string;
+            if: string;
+            env: Record<string, string>;
+            with: Record<string, string>;
+          }>;
+        }
+      >;
+    };
+    const steps = jobs[job].steps;
+    const select = steps.find((step) => step.id === "next-build-source");
+    const download = steps.find((step) => step.id === "next-build-download");
+    const restore = steps.find((step) => step.id === "reuse");
+    const fallback = steps.find(
+      (step) => step.name === "Require a clean Next.js build destination"
+    );
+    assert.ok(select && download && restore && fallback);
+    assert.ok(
+      steps.indexOf(select) < steps.indexOf(download) &&
+        steps.indexOf(download) < steps.indexOf(restore)
+    );
+    assert.match(select.run, /next-build-artifact\.sh select/);
+    if (file === "npm-publish.yml") {
+      assert.match(
+        select.env.DISPATCH_REF,
+        /inputs\.dry_run == true && github\.ref_type == 'branch' && github\.ref_name/
+      );
+    } else {
+      assert.equal(select.env.DISPATCH_REF, undefined);
+    }
+    assert.equal(
+      download.with["artifact-ids"],
+      "${{ steps.next-build-source.outputs.artifact_id }}"
+    );
+    assert.equal(download.with["run-id"], "${{ steps.next-build-source.outputs.run_id }}");
+    assert.equal(download.with["digest-mismatch"], "error");
+    assert.equal(download.with.path, "${{ runner.temp }}/next-build-download");
+    assert.match(restore.if, /steps\.next-build-download\.outcome == 'success'/);
+    assert.match(restore.run, /next-build-artifact\.sh restore/);
+    assert.ok(steps.indexOf(restore) < steps.indexOf(fallback));
+    assert.match(fallback.if, /steps\.reuse\.outputs\.reused != 'true'/);
+    assert.match(fallback.run, /test ! -e \.build\/next/);
+  }
 });
