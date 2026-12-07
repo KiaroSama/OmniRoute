@@ -131,6 +131,16 @@ When a combo contains ChatGPT Web (Codex), the Responses WebSocket bridge reques
 HTTP/SSE fallback before connecting upstream. The transfer then goes through
 `/v1/responses`.
 
+## Prepared prompts in ordinary ChatGPT Web
+
+The independent `chatgpt-web` connector handles ordinary Chat Completions requests.
+When it omits older messages or trims prepared prompt text on a successful turn,
+`POST /v1/chat/completions` returns `X-OmniRoute-Prepared-Prompt-Compacted: true`.
+The header works for JSON and streaming responses and describes the local adapter's
+input processing. A missing header makes no assertion about compaction or the provider's
+token window. A single user message above the adapter's 24,000 UTF-16 code-unit limit
+still returns an error before the browser submits it.
+
 ## Verification
 
 Run the provider controls without invoking the retired provider:

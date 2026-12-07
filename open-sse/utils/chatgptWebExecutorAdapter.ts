@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
+import { OMNIROUTE_RESPONSE_HEADERS } from "@/shared/constants/headers";
 import { acquireBrowserContext, openPage, releaseBrowserContext } from "../services/browserPool.ts";
 import type { ExecuteInput, ProviderCredentials } from "../executors/base.ts";
 import {
@@ -65,6 +66,7 @@ export interface ChatGptWebStorageState {
 
 export interface PreparedChatGptWebBrowserRequest {
   prompt: string;
+  promptCompacted: boolean;
   selection: ChatGptWebUiSelection;
   attachments: ChatGptWebAttachmentSource[];
   tools: unknown[];
@@ -286,14 +288,14 @@ function clampText(text: string, budget: number): string {
 function compactTranscript(
   messages: Array<{ role: string; text: string }>,
   budget: number
-): string {
+): { text: string; omittedMessages: boolean } {
   const render = ({ role, text }: { role: string; text: string }): string =>
     `${role[0].toUpperCase()}${role.slice(1)}:\n${text}`;
 
   const plain = messages.map(render).join("\n\n");
   // Fast path: nothing to compact, so leave the transcript byte-identical to the original
   // flattening (callers and tests rely on that exact shape).
-  if (plain.length <= budget) return plain;
+  if (plain.length <= budget) return { text: plain, omittedMessages: false };
 
   // Compaction: always pin the ORIGINAL user request. Dropping it made the model answer
   // "the task from the omitted earlier messages isn't visible here" instead of acting.
@@ -327,7 +329,7 @@ function compactTranscript(
       text: `[Earlier conversation compacted: ${dropped} message(s) omitted (${roles}). The original request above is preserved.]`,
     });
   }
-  return blocks.map(({ text }) => text).join("\n\n");
+  return { text: blocks.map(({ text }) => text).join("\n\n"), omittedMessages: dropped > 0 };
 }
 
 /** Flattens one OpenAI chat message (text, assistant tool requests, tool results) to prompt text. */
@@ -360,7 +362,10 @@ function normalizePromptMessage(value: unknown): { role: string; text: string } 
   return { role: value.role, text: [toolResult || text, toolCalls].filter(Boolean).join("\n") };
 }
 
-function buildPrompt(body: JsonRecord, tools: unknown[]): string {
+function buildPrompt(
+  body: JsonRecord,
+  tools: unknown[]
+): Pick<PreparedChatGptWebBrowserRequest, "prompt" | "promptCompacted"> {
   if (!Array.isArray(body.messages) || body.messages.length === 0) {
     throw new Error("ChatGPT Web clean-room adapter requires messages");
   }
@@ -394,6 +399,7 @@ function buildPrompt(body: JsonRecord, tools: unknown[]): string {
   const userMessages = messages.filter(({ role }) => role === "user" || role === "tool");
   const singleUserOnly = userMessages.length === 1 && messages.length === 1;
   let transcript: string;
+  let promptCompacted = false;
   if (singleUserOnly) {
     transcript = userMessages[0].text;
     // A lone message is not compacted, so the clamp below would silently cut its middle.
@@ -419,7 +425,11 @@ function buildPrompt(body: JsonRecord, tools: unknown[]): string {
         ? { role, text: clampText(text, systemPromptBudget) }
         : { role, text }
     );
-    transcript = compactTranscript(normalized, transcriptBudget);
+    const preparedTranscript = compactTranscript(normalized, transcriptBudget);
+    transcript = preparedTranscript.text;
+    promptCompacted =
+      preparedTranscript.omittedMessages ||
+      normalized.some(({ text }, index) => text !== messages[index].text);
   }
   const promptWithTools = [transcript, toolPrompt, continuationCheckpoint, forcedToolInstruction]
     .filter(Boolean)
@@ -429,12 +439,12 @@ function buildPrompt(body: JsonRecord, tools: unknown[]): string {
   if (promptWithTools.length > MAX_PROMPT_CHARS) {
     // ChatGPT Web refuses oversized composer submissions; fail with the budget in the message
     // rather than letting the browser surface an opaque "message too long" turn.
-    return `${clampText(promptWithTools, MAX_PROMPT_CHARS)}`;
+    return { prompt: clampText(promptWithTools, MAX_PROMPT_CHARS), promptCompacted: true };
   }
   if (new TextEncoder().encode(promptWithTools).byteLength > MAX_PROMPT_BYTES) {
     throw new Error("ChatGPT Web clean-room adapter prompt is too large");
   }
-  return promptWithTools;
+  return { prompt: promptWithTools, promptCompacted };
 }
 
 function reasoningEffort(body: JsonRecord): string | null {
@@ -518,12 +528,12 @@ export function prepareChatGptWebBrowserRequest(
 ): PreparedChatGptWebBrowserRequest {
   if (!isRecord(body)) throw new Error("ChatGPT Web clean-room adapter requires an object body");
   const tools = requestedToolsForTurn(body);
-  const prompt = buildPrompt(body, tools);
+  const preparedPrompt = buildPrompt(body, tools);
   const attachments = extractChatGptWebAttachmentSources(
     body.messages as Array<{ role?: string; content?: unknown }>
   );
   return {
-    prompt,
+    ...preparedPrompt,
     selection: resolveSelection(model, body),
     attachments,
     tools,
@@ -817,31 +827,38 @@ export function buildChatGptWebOpenAiResponse(
   model: string,
   result: ChatGptWebBrowserTurnResult,
   stream: boolean,
-  metadata: { id?: string; created?: number; tools?: unknown[] } = {}
+  metadata: { id?: string; created?: number; tools?: unknown[]; promptCompacted?: boolean } = {}
 ): Response {
   const id = metadata.id ?? `chatcmpl-${randomUUID()}`;
   const created = metadata.created ?? Math.floor(Date.now() / 1000);
   const parsed = parseToolCallsFromText(result.text, id, metadata.tools);
   const toolCalls = result.toolCalls?.length ? result.toolCalls : (parsed.toolCalls ?? []);
   const content = result.toolCalls?.length ? result.text : parsed.content;
+  const headers = new Headers();
+  if (metadata.promptCompacted) {
+    headers.set(OMNIROUTE_RESPONSE_HEADERS.preparedPromptCompacted, "true");
+  }
   if (!stream) {
-    return Response.json({
-      id,
-      object: "chat.completion",
-      created,
-      model,
-      choices: [
-        {
-          index: 0,
-          message: {
-            role: "assistant",
-            content: toolCalls.length ? null : content,
-            ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
+    return Response.json(
+      {
+        id,
+        object: "chat.completion",
+        created,
+        model,
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: "assistant",
+              content: toolCalls.length ? null : content,
+              ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
+            },
+            finish_reason: toolCalls.length ? "tool_calls" : "stop",
           },
-          finish_reason: toolCalls.length ? "tool_calls" : "stop",
-        },
-      ],
-    });
+        ],
+      },
+      { headers }
+    );
   }
 
   const chunks = [
@@ -875,9 +892,10 @@ export function buildChatGptWebOpenAiResponse(
       choices: [{ index: 0, delta: {}, finish_reason: toolCalls.length ? "tool_calls" : "stop" }],
     },
   ];
+  headers.set("Content-Type", "text/event-stream; charset=utf-8");
   return new Response(
     chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n",
-    { headers: { "Content-Type": "text/event-stream; charset=utf-8" } }
+    { headers }
   );
 }
 
@@ -945,6 +963,7 @@ export async function executeChatGptWebCleanRoom(
     const maxAttempts = 3;
     let lastError: unknown;
     let correctedPrompt: string | null = null;
+    let promptCompacted = prepared.promptCompacted;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       const { session, close } = await acquireTurnSession(sessionInput, deps.createSession);
       try {
@@ -962,13 +981,16 @@ export async function executeChatGptWebCleanRoom(
           shouldRetryWithToolReminder(result, prepared.tools, originalMessages)
         ) {
           // Re-issue once, telling the model that describing work is not doing it.
-          correctedPrompt = clampText(prepared.prompt + TOOL_REMINDER_PROMPT, MAX_PROMPT_CHARS);
+          const correction = prepared.prompt + TOOL_REMINDER_PROMPT;
+          correctedPrompt = clampText(correction, MAX_PROMPT_CHARS);
+          promptCompacted ||= correction.length > MAX_PROMPT_CHARS;
           continue;
         }
         return buildChatGptWebOpenAiResponse(input.model, result, input.stream, {
           id: deps.id?.(),
           created: deps.now ? Math.floor(deps.now() / 1000) : undefined,
           tools: prepared.tools,
+          promptCompacted,
         });
       } catch (error) {
         lastError = error;

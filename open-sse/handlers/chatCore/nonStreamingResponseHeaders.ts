@@ -10,10 +10,12 @@
  */
 import { OMNIROUTE_RESPONSE_HEADERS } from "@/shared/constants/headers";
 import { attachOmniRouteMetaHeaders as defaultAttachMeta } from "@/domain/omnirouteResponseMeta";
+import { attachPreparedPromptCompactionHeader } from "./responseHeaders.ts";
 
 export function buildNonStreamingResponseHeaders(
   args: {
     provider: string | null | undefined;
+    providerHeaders?: Headers;
     model: string | null | undefined;
     contextWindow?: number;
     startTime: number;
@@ -48,5 +50,6 @@ export function buildNonStreamingResponseHeaders(
   if (args.compressionResponseMeta) {
     responseHeaders[OMNIROUTE_RESPONSE_HEADERS.compression] = args.compressionResponseMeta;
   }
+  attachPreparedPromptCompactionHeader(responseHeaders, args.provider, args.providerHeaders);
   return responseHeaders;
 }

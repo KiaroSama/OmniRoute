@@ -1285,6 +1285,7 @@ export async function runNonStreamingResponse(deps: NonStreamingDeps) {
     });
     const responseHeaders = buildNonStreamingResponseHeaders({
       provider,
+      providerHeaders: providerResponse.headers,
       model: responseModel,
       contextWindow: getSourcedTokenLimit(provider, currentModel),
       startTime,

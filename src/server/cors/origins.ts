@@ -1,3 +1,5 @@
+import { OMNIROUTE_RESPONSE_HEADERS } from "@/shared/constants/headers";
+
 /**
  * Centralized CORS origin allowlist.
  *
@@ -187,12 +189,17 @@ export function applyCorsHeaders(
   if (allowed !== null) {
     response.headers.set("Access-Control-Allow-Origin", allowed);
     response.headers.append("Vary", "Origin");
-    // Let authorized browser clients read the bounded bridge metadata, without
+    // Let authorized browser clients read the bounded router metadata, without
     // exposing arbitrary upstream headers or changing the origin policy.
     const exposed = response.headers.get("Access-Control-Expose-Headers");
     response.headers.set(
       "Access-Control-Expose-Headers",
-      [exposed, "x-omniroute-modality-bridge", "x-omniroute-video-drilldown"]
+      [
+        exposed,
+        "x-omniroute-modality-bridge",
+        "x-omniroute-video-drilldown",
+        OMNIROUTE_RESPONSE_HEADERS.preparedPromptCompacted,
+      ]
         .filter(Boolean)
         .join(", ")
     );

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
+import { OMNIROUTE_RESPONSE_HEADERS } from "../../src/shared/constants/headers.ts";
 import {
   buildChatGptWebOpenAiResponse,
   executeChatGptWebCleanRoom,
@@ -26,6 +27,7 @@ describe("ChatGPT Web clean-room executor request adapter", () => {
       }),
       {
         prompt: "hello",
+        promptCompacted: false,
         selection: { kind: "picker", modelLabel: "GPT-5.6 Sol", effortIndex: 3 },
         attachments: [],
         tools: [],
@@ -50,6 +52,25 @@ describe("ChatGPT Web clean-room executor request adapter", () => {
       }).selection,
       { kind: "picker", modelLabel: "GPT-5.6 Sol", effortIndex: 0 }
     );
+  });
+
+  test("reports shortened system instructions and the final prepared-prompt clamp", () => {
+    const instructions = prepareChatGptWebBrowserRequest("gpt-6", {
+      messages: [
+        { role: "system", content: "x".repeat(4_001) },
+        { role: "user", content: "Keep the later message." },
+      ],
+    });
+    assert.equal(instructions.promptCompacted, true);
+    assert.match(instructions.prompt, /Keep the later message/);
+    assert.doesNotMatch(instructions.prompt, /Earlier conversation compacted/);
+
+    const capped = prepareChatGptWebBrowserRequest("gpt-6", {
+      messages: [{ role: "user", content: "x".repeat(24_000) }],
+      tools: [{ type: "function", function: { name: "write" } }],
+    });
+    assert.equal(capped.promptCompacted, true);
+    assert.ok(capped.prompt.length <= 24_000);
   });
 
   test("assigns bounded and independently configurable budgets to tool turns", () => {
@@ -932,6 +953,51 @@ describe("ChatGPT Web clean-room executor response adapter", () => {
       /timed out/
     );
     assert.equal(attempts, 1);
+  });
+
+  test("reports truncation added by the successful tool correction", async () => {
+    const model = "gpt-6";
+    const tools = [{ type: "function", function: { name: "write" } }];
+    const first = prepareChatGptWebBrowserRequest(model, {
+      tools,
+      messages: [{ role: "user", content: "x" }],
+    });
+    const body = {
+      tools,
+      messages: [{ role: "user", content: "x".repeat(24_001 - first.prompt.length) }],
+    };
+    assert.equal(prepareChatGptWebBrowserRequest(model, body).promptCompacted, false);
+
+    const session = {
+      url: () => "https://chatgpt.com/?temporary-chat=true",
+      start: async () => async () => {},
+      submitPrompt: async () => {},
+    } satisfies ChatGptWebBrowserSession;
+    const prompts: string[] = [];
+    const response = await executeChatGptWebCleanRoom(
+      {
+        model,
+        body,
+        stream: false,
+        credentials: {
+          connectionId: "tool-correction",
+          providerSpecificData: { storageState: { cookies: [], origins: [] } },
+        },
+      },
+      {
+        createSession: async () => session,
+        runTurn: async (_session, { prompt }) => {
+          prompts.push(prompt);
+          return prompts.length === 1 ? { ...turn, text: "I could not invoke the tool." } : turn;
+        },
+      }
+    );
+
+    assert.equal(prompts.length, 2);
+    assert.equal(prompts[0].length, 24_000);
+    assert.ok(prompts[1].length <= 24_000);
+    assert.match(prompts[1], /trimmed \d+ chars/);
+    assert.equal(response.headers.get(OMNIROUTE_RESPONSE_HEADERS.preparedPromptCompacted), "true");
   });
 
   test("executes through an injected browser session factory", async () => {

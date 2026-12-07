@@ -40,7 +40,11 @@ import {
   createTurnInProgressResult,
 } from "./chatCore/turnExecutionGuard.ts";
 import { checkSemanticCache, isSemanticCacheEnabled } from "./chatCore/semanticCache.ts";
-import { checkLifecycle, resolveLifecycle } from "./chatCore/modelLifecyclePolicy.ts";
+import { resolveLifecycle } from "./chatCore/modelLifecyclePolicy.ts";
+import {
+  validateRequestedModel,
+  validateTranslatedModelControls,
+} from "./chatCore/requestedModelValidation.ts";
 import {
   shouldDefaultAllowClassifier,
   detectClassifierFormat,
@@ -826,8 +830,8 @@ async function handleChatCoreInner({
     );
   }
 
-  const requestedLifecycleError = checkLifecycle(provider, model, log);
-  if (requestedLifecycleError) return requestedLifecycleError;
+  const requestedModelError = validateRequestedModel(provider, model, body, sourceFormat, log);
+  if (requestedModelError) return requestedModelError;
 
   // A client error, not a server one: answer 400 instead of letting the translator throw a TypeError.
   const badToolCallName = findNonStringToolCallName(body);
@@ -2775,15 +2779,14 @@ async function handleChatCoreInner({
   // explicitly asking for this exact model. A clear error beats a 200 that
   // silently can't do what was asked (the model narrates a fake tool call
   // instead — live incident: AI Horde/Behemoth-X-123B).
-  const toolCallingCheck = checkToolCallingRequiredButUnsupported(
+  const translatedModelError = validateTranslatedModelControls(
+    provider,
     translatedBody,
-    unsupported,
-    isCombo,
-    model
+    checkToolCallingRequiredButUnsupported(translatedBody, unsupported, isCombo, model)
   );
-  if (toolCallingCheck.blocked) {
+  if (translatedModelError) {
     trackPendingRequest(model, provider, pendingConnId, false, undefined, pendingRequestOwner ?? pendingRequestId);
-    return createErrorResult(400, toolCallingCheck.message!, null, "tool_calling_not_supported");
+    return translatedModelError;
   }
 
   // max_tokens / max_completion_tokens reconciliation, store + stream_options strip and the
