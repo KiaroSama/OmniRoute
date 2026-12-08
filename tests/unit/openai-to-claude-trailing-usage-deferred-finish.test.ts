@@ -374,30 +374,26 @@ const CACHE_READ_CASES: Array<[name: string, details: Record<string, unknown>, e
     ["Chat explicit zero", { prompt_tokens_details: { cached_tokens: 0 } }, 0],
     ["Responses detail explicit zero", { input_tokens_details: { cached_tokens: 0 } }, 0],
     ["flat Claude-compatible explicit zero", { cache_read_input_tokens: 0 }, 0],
-    ["flat legacy zero", { cached_tokens: 0 }, 0],
-    ["flat legacy positive numeric string", { cached_tokens: "20" }, 20],
-    [
-      "flat legacy zero before positive Claude count",
-      { cached_tokens: 0, cache_read_input_tokens: 20 },
-      0,
-    ],
-    [
-      "flat legacy positive before Responses detail",
-      { cached_tokens: 20, input_tokens_details: { cached_tokens: 7 } },
-      20,
-    ],
-    [
-      "Chat detail zero before a positive flat counter",
-      { prompt_tokens_details: { cached_tokens: 0 }, cached_tokens: 20 },
-      0,
-    ],
-    ["legacy numeric-string zero is not measured", { cached_tokens: "0" }],
-    [
-      "legacy numeric-string zero falls through",
-      { cached_tokens: "0", cache_read_input_tokens: 20 },
-      20,
-    ],
     ["positive count", { prompt_tokens_details: { cached_tokens: 43264 } }, 43264],
+    [
+      "flat Chat positive takes precedence over Responses and Claude aliases",
+      {
+        cached_tokens: 20,
+        input_tokens_details: { cached_tokens: 7 },
+        cache_read_input_tokens: 99,
+      },
+      20,
+    ],
+    [
+      "a compatibility zero does not mask a valid positive",
+      { cached_tokens: 0, cache_read_input_tokens: 20 },
+      20,
+    ],
+    [
+      "oversized read is bounded by the prompt",
+      { prompt_tokens_details: { cached_tokens: "60000" } },
+      50000,
+    ],
     ["omitted count", { prompt_tokens_details: {}, input_tokens_details: {} }],
     [
       "invalid counts",
@@ -408,12 +404,19 @@ const CACHE_READ_CASES: Array<[name: string, details: Record<string, unknown>, e
       },
     ],
     [
-      "valid fallback after invalid count",
+      "zero fallback alongside an invalid count is unknown",
       {
         prompt_tokens_details: { cached_tokens: NaN },
         input_tokens_details: { cached_tokens: 0 },
       },
-      0,
+    ],
+    [
+      "positive fallback after invalid count",
+      {
+        prompt_tokens_details: { cached_tokens: NaN },
+        input_tokens_details: { cached_tokens: 24 },
+      },
+      24,
     ],
   ];
 
@@ -455,18 +458,13 @@ for (const [name, details, expected] of CACHE_READ_CASES) {
   });
 }
 
-test("later stream chunks without a usage block do not erase a reported zero", () => {
+test("later chunks without usage retain an explicit cache-read zero", () => {
   const state = createState();
   const events = collectEvents(
     [
       {
         choices: [{ index: 0, delta: { content: "OK" }, finish_reason: null }],
-        usage: {
-          prompt_tokens: 100,
-          completion_tokens: 7,
-          cached_tokens: 0,
-          cache_read_input_tokens: 20,
-        },
+        usage: { prompt_tokens: 100, completion_tokens: 7, cached_tokens: 0 },
       },
       { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
       null,
@@ -477,27 +475,5 @@ test("later stream chunks without a usage block do not erase a reported zero", (
     input_tokens: 100,
     output_tokens: 7,
     cache_read_input_tokens: 0,
-  });
-});
-
-test("shared cache-read evidence preserves wire-specific clamping", () => {
-  const usage = { prompt_tokens: 100, completion_tokens: 7, cached_tokens: 101 };
-  const state = createState();
-  collectEvents([{ choices: [], usage }], state);
-  assert.deepEqual(state.usage, {
-    input_tokens: 0,
-    output_tokens: 7,
-    cache_read_input_tokens: 101,
-  });
-
-  const response = translateNonStreamingResponse(
-    { choices: [{ message: { content: "OK" }, finish_reason: "stop" }], usage },
-    FORMATS.OPENAI,
-    FORMATS.CLAUDE
-  );
-  assert.deepEqual(response.usage, {
-    input_tokens: 0,
-    output_tokens: 7,
-    cache_read_input_tokens: 100,
   });
 });

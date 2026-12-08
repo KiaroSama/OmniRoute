@@ -6,7 +6,7 @@ import {
 import { FORMATS } from "../translator/formats.ts";
 import { MalformedToolCallArgumentsError } from "./chatCore/malformedToolCallArguments.ts";
 import { cacheCreationFields } from "../utils/cacheWriteUsage.ts";
-import { readChatCacheReadCounter } from "../translator/helpers/chatCacheRead.ts";
+import { readCacheReadCounter, readChatClaudeCacheReadCounter } from "../utils/usageEvidence.ts";
 import {
   buildGeminiThoughtSignatureKey,
   storeGeminiThoughtSignature,
@@ -37,7 +37,6 @@ import {
   geminiCandidatesTokenCount,
   geminiExtraUsageCounts,
 } from "../translator/response/geminiUsageMetadata.ts";
-import { firstReportedCounter } from "../utils/reportedCounter.ts";
 import {
   extractThinkingFromContent,
   shouldParseTextualReasoningTags,
@@ -387,14 +386,10 @@ export function translateNonStreamingResponse(
       const outputTokensDetails = toRecord(usage.output_tokens_details);
       const promptTokensDetails = toRecord(usage.prompt_tokens_details);
       const completionTokensDetails = toRecord(usage.completion_tokens_details);
-      const cachedInputTokens = firstPositiveNumber(
-        inputTokensDetails.cached_tokens,
-        promptTokensDetails.cached_tokens,
-        usage.cache_read_input_tokens
-      );
       // `cache_write_tokens` is the alias emitted by the codex-chatgpt-web bridge
       // (input_tokens_details) and by OpenRouter/Devin Desktop (top level).
-      const reportedCachedInputTokens = firstReportedCounter(
+      const cachedInputTokens = readCacheReadCounter(
+        usage,
         inputTokensDetails.cached_tokens,
         promptTokensDetails.cached_tokens,
         usage.cache_read_input_tokens
@@ -417,7 +412,7 @@ export function translateNonStreamingResponse(
       const sourceWriteInPrompt = pickCacheCreationInPrompt(usage);
       const promptTokens = anthropicKeys
         ? inputTokens +
-          cachedInputTokens +
+          (cachedInputTokens ?? 0) +
           (sourceWriteInPrompt === true ? 0 : cacheCreationInputTokens)
         : inputTokens;
 
@@ -432,14 +427,10 @@ export function translateNonStreamingResponse(
           reasoning_tokens: reasoningTokens,
         };
       }
-      if (
-        reportedCachedInputTokens !== undefined ||
-        cachedInputTokens > 0 ||
-        cacheCreationInputTokens > 0
-      ) {
+      if (cachedInputTokens !== null || cacheCreationInputTokens > 0) {
         (result.usage as JsonRecord).prompt_tokens_details = {};
         const promptDetails = (result.usage as JsonRecord).prompt_tokens_details as JsonRecord;
-        if (cachedInputTokens > 0 || reportedCachedInputTokens !== undefined) {
+        if (cachedInputTokens !== null) {
           promptDetails.cached_tokens = cachedInputTokens;
         }
         if (cacheCreationInputTokens > 0) {
@@ -985,7 +976,7 @@ function convertOpenAINonStreamingToClaude(
   const outputTokens = toFiniteNumber(usageSrc.completion_tokens, 0);
 
   const promptDetails = toRecord(usageSrc.prompt_tokens_details);
-  const reportedCacheReadTokens = readChatCacheReadCounter(usageSrc);
+  const reportedCacheReadTokens = readChatClaudeCacheReadCounter(usageSrc);
   const cachedTokens = Math.max(0, Math.min(promptTokens, reportedCacheReadTokens ?? 0));
   // Same rule as openai-to-claude.ts trackUsageFromChunk: a cache write reported outside the
   // prompt (cache_creation_in_prompt === false) is not part of prompt_tokens, so it is neither
