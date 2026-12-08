@@ -41,6 +41,9 @@ jobs:
           npm run build:cli-api
           npm run check:pack-artifact
           npm pack
+        env:
+          # The build branch is a fork merge line, not an ancestor of the release branch.
+          OMNIROUTE_ALLOW_CANARY_BUILD: "1"
       - name: Upload package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
