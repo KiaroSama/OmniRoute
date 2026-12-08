@@ -1,0 +1,49 @@
+name: Fork installable package
+# Manual-only: builds the CLI package (npm tgz) of a fork build branch on a hosted runner.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pack:
+    name: Build and pack
+    runs-on: ubuntu-latest
+    steps:
+      - name: Expand Virtual Memory (Native 10GB Swap)
+        run: |
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile /swapfile
+          sudo fallocate -l 10G /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=10240
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "24"
+          cache: npm
+      - uses: ./.github/actions/npm-ci-retry
+        with:
+          cache: "false"
+      - name: Build Next.js app and CLI bundle
+        run: npm run build:release
+        env:
+          NODE_OPTIONS: "--max-old-space-size=10240"
+          OMNIROUTE_BUILD_MEMORY_MB: "10240"
+          OMNIROUTE_USE_TURBOPACK: "0"
+      - name: Build CLI API bundle, validate and pack
+        run: |
+          npm run build:cli-api
+          npm run check:pack-artifact
+          npm pack
+      - name: Upload package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: omniroute-tgz
+          path: "*.tgz"
+          retention-days: 3
