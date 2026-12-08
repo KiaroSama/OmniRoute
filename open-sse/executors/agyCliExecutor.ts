@@ -29,7 +29,7 @@ import {
   type AgyAccountTier,
   type AgyToolCall,
 } from "../services/agyCliAcp.ts";
-import { inAccount, agyHomeOf, findAgyBinary } from "../services/agyCliPlatform.ts";
+import { inAccount, agyHomeOf, ensureAgyBinary } from "../services/agyCliPlatform.ts";
 import { antigravityBodyToMessages } from "../services/agyPromptRender.ts";
 import { classify429, decide429, SHORT_COOLDOWN_MS } from "../services/antigravity429Engine.ts";
 import { markConnectionQuotaExhausted } from "./antigravity.ts";
@@ -342,7 +342,7 @@ export async function executeViaAgyCli(
       );
     }
     // A CLI installed inside the account's home must be found there.
-    const agyPath = findAgyBinary(process.env, home ?? os.homedir());
+    const agyPath = (await ensureAgyBinary(process.env, home ?? os.homedir())) ?? undefined;
     const extraEnv = await connectionProxyEnv(credentials.connectionId);
     const result = await inAccount(home, () =>
       runAgyPrompt({
