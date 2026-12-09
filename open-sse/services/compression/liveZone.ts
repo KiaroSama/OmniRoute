@@ -373,8 +373,7 @@ async function compressAndStore(
   const result = await compress(body);
   // Start the TTL when the entry is stored, not when the request arrived: a slow
   // compression would otherwise store an entry that is already near expiry (#20621).
-  context.now = Date.now();
-  store(context, result, false);
+  store({ ...context, now: Date.now() }, result, false);
   return result;
 }
 
