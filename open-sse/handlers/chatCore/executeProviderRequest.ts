@@ -136,6 +136,7 @@ export type ExecuteProviderRequestDeps = {
   cachePrincipalId?: string | null;
   agentGoalPolicy: AgentGoalPolicy;
   agyConversationId?: string;
+  agyExplicitEffort?: boolean;
   assertManagedLeaseFence: (attemptConnectionId: string | null | undefined) => void;
   buildUpstreamHeadersForExecute: (modelToCall: string) => Record<string, string>;
   clientRawRequest: {
@@ -229,6 +230,7 @@ export async function executeProviderRequest(
   const {
     agentGoalPolicy,
     agyConversationId,
+    agyExplicitEffort,
     assertManagedLeaseFence,
     buildUpstreamHeadersForExecute,
     clientRawRequest,
@@ -495,6 +497,7 @@ export async function executeProviderRequest(
                         contextEditing: { enabled: contextEditingEnabled },
                         correlationId,
                         ...(agyConversationId && { agyConversationId }),
+                        agyExplicitEffort,
                       });
                     }),
                 });
@@ -714,6 +717,7 @@ export async function executeProviderRequest(
                           contextEditing: { enabled: contextEditingEnabled },
                           correlationId,
                           ...(agyConversationId && { agyConversationId }),
+                          agyExplicitEffort,
                         });
                       }),
                   });

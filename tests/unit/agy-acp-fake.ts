@@ -38,6 +38,23 @@ if (mode === "slow-start") {
   const thoughtDefault = mode === "turn-config" ? "low" : "medium";
   const thoughtOptions = mode === "turn-config" ? ["low", "high"] : ["low", "medium", "high"];
   let currentModel = "gemini-3.8-flash";
+  const nativeScenario = mode.startsWith("native-");
+  const nativeValue = mode === "native-enterprise" ? "gemini-pro-orchestrator" : "opaque/native-v2";
+  const offersNative = nativeScenario && mode !== "native-unavailable";
+  const nativeOption = { value: nativeValue, name: "Orchestrator (Pro) (High)" };
+  const modelOptions = [
+    { value: "gemini-3.8-flash" },
+    { value: "gemini-4-argon" },
+    ...(offersNative ? [{ group: "custom", name: "Agent modes", options: [nativeOption] }] : []),
+  ];
+  const modelSelector = nativeScenario ? "account-model-option" : "model";
+  const currentModelOption = () => ({
+    id: modelSelector, type: "select", category: "model", currentValue: currentModel,
+    options: modelOptions,
+  });
+  const legacyModels = mode === "native-legacy" || mode === "native-denied"
+    ? [{ modelId: nativeValue, name: nativeOption.name }]
+    : [];
   let outputLimit = "512";
   const outputConfig = () => mode === "turn-config"
     ? [{ id: "max_output_tokens", type: "select", currentValue: outputLimit, options: [{ value: "16" }, { value: "512" }, { value: "1024" }] }]
@@ -143,12 +160,9 @@ if (mode === "slow-start") {
       outputLimit = "512";
       answer({
         sessionId,
-        models: { currentModelId: "gemini-3.8-flash", availableModels: [] },
+        models: { currentModelId: currentModel, availableModels: legacyModels },
         configOptions: [
-          {
-            id: "model", type: "select", category: "model", currentValue: "gemini-3.8-flash",
-            options: [{ value: "gemini-3.8-flash" }, { value: "gemini-4-argon" }],
-          },
+          currentModelOption(),
           {
             id: "thought_level", type: "select", category: "thought_level", currentValue: thoughtDefault,
             options: thoughtOptions.map((value) => ({ value })),
@@ -167,21 +181,24 @@ if (mode === "slow-start") {
     }
 
     if (message.method === "session/set_config_option") {
-      if (mode === "no-config-method") { fail(message.id, -32601, "Method not found"); return; }
+      if (mode === "no-config-method" || mode === "native-legacy") {
+        fail(message.id, -32601, "Method not found");
+        return;
+      }
+      if (mode === "native-denied") {
+        fail(message.id, -32001, "Model selection refused");
+        return;
+      }
       record({ event: "config", id: message.params.configId, value: message.params.value });
       const chosen = message.params.value;
-      if (message.params.configId === "model" && currentModel !== chosen) {
+      if (message.params.configId === modelSelector && currentModel !== chosen) {
         currentModel = chosen;
         outputLimit = chosen === "gemini-4-argon" ? "1024" : "512";
       }
       if (message.params.configId === "max_output_tokens") outputLimit = chosen;
       reply(message.id, {
         configOptions: [
-          {
-            id: "model", type: "select", category: "model",
-            currentValue: currentModel,
-            options: [{ value: "gemini-3.8-flash" }, { value: "gemini-4-argon" }],
-          },
+          ...(mode === "native-no-ack" ? [] : [currentModelOption()]),
           {
             id: "thought_level", type: "select", category: "thought_level",
             currentValue: message.params.configId === "thought_level" ? chosen : thoughtDefault,
@@ -195,6 +212,7 @@ if (mode === "slow-start") {
 
     if (message.method === "session/set_model") {
       record({ event: "set-model", modelId: message.params.modelId });
+      currentModel = message.params.modelId;
       reply(message.id, {});
       return;
     }
@@ -245,6 +263,13 @@ if (mode === "slow-start") {
           chunk("a\\n⚠ Model produced invalid output.\\nb");
         } else if (mode === "echo") {
           chunk("echo:" + text);
+        } else if (mode === "native-completed-tool") {
+          write({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "native-tool", title: "Native check", kind: "read", status: "completed" } },
+          });
+          chunk("Finished");
         } else if (mode === "thinking" || mode === "thinking-only") {
           write({
             jsonrpc: "2.0", method: "session/update",

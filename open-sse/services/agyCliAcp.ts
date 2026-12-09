@@ -50,6 +50,7 @@ import { outgoing } from "./antigravityPromptCloak.ts";
 import {
   ACP_PROTOCOL_VERSION,
   AGENT_NAME,
+  AgyNativeOrchestratorError,
   AgyTurnError,
   CLIENT_INFO,
   EFFORT_ORDER,
@@ -59,13 +60,17 @@ import {
   closestEffort,
   configModelSelection,
   configSelect,
+  configSelectById,
   configured,
   ensureShimDir,
   firstTurnParts,
   fitBridgeTools,
   isRecord,
+  legacyModelChoices,
   maxSessionTokens,
   promptTokens,
+  readAgyAccountTier,
+  readUsage,
   resetShimDir,
   resolveAgyBinary,
   selectValues,
@@ -73,6 +78,10 @@ import {
   transcriptTokens,
   turnFailure,
   userTurnParts,
+  type AgyAccountTier,
+  type AgyTurnUsage,
+  type AgyConfigModelSelection,
+  type AgyOfferedModel,
   type PromptPart,
 } from "./agyCliProtocol.ts";
 import {
@@ -82,7 +91,14 @@ import {
   renderInitialPromptParts,
   type AgyMessage,
 } from "./agyPromptRender.ts";
-import { agySpawnSpec, childEnv, windowsTreeKill } from "./agyCliPlatform.ts";
+import {
+  agySpawnSpec,
+  agyRuntimeIdentity,
+  childEnv,
+  currentHome,
+  windowsTreeKill,
+} from "./agyCliPlatform.ts";
+import { agyNativeOrchestrator, isUniversalOrchestrationActive } from "./agyNativeOrchestrator.ts";
 import {
   BridgeToolCatalog,
   closeControlServer,
@@ -141,42 +157,7 @@ function chunkText(update: JsonRecord): string {
 
 // ── One agy process ─────────────────────────────────────────────────────────
 
-/** The plan agy reports for the signed-in account. */
-export type AgyAccountTier = {
-  name: string;
-  id?: string;
-  upgradeUri?: string;
-};
-
-/** The usage counts a terminal reply actually reported; absent fields stay absent. */
-function readUsage(result: JsonRecord | null): AgyTurnResult["usage"] {
-  if (!isRecord(result?.usage)) return undefined;
-  const usage: NonNullable<AgyTurnResult["usage"]> = {};
-  for (const key of [
-    "inputTokens",
-    "outputTokens",
-    "thoughtTokens",
-    "cachedReadTokens",
-    "cachedWriteTokens",
-    "totalTokens",
-  ] as const) {
-    const value = result.usage[key];
-    if (typeof value === "number" && Number.isFinite(value)) usage[key] = value;
-  }
-  return usage;
-}
-
-function readAgyAccountTier(value: unknown): AgyAccountTier | null {
-  const tier = isRecord(value) ? value : null;
-  if (!tier || typeof tier.name !== "string" || !tier.name.trim()) return null;
-  return {
-    name: tier.name.trim(),
-    ...(typeof tier.id === "string" && tier.id ? { id: tier.id } : {}),
-    ...(typeof tier.upgradeUri === "string" && tier.upgradeUri
-      ? { upgradeUri: tier.upgradeUri }
-      : {}),
-  };
-}
+export type { AgyAccountTier } from "./agyCliProtocol.ts";
 
 export type AgyTurnResult = {
   /** The reply text the caller should see. */
@@ -209,14 +190,7 @@ export type AgyTurnResult = {
   estimatedSessionTokens?: number;
   /** Whether this turn retired a full session and reopened it before sending. */
   preCompacted?: boolean;
-  usage?: {
-    inputTokens?: number;
-    outputTokens?: number;
-    thoughtTokens?: number;
-    cachedReadTokens?: number;
-    cachedWriteTokens?: number;
-    totalTokens?: number;
-  };
+  usage?: AgyTurnUsage;
 };
 
 /** One client tool agy ran, as the caller's own tool-call shape needs it. */
@@ -246,6 +220,10 @@ export type AgyPromptInput = {
   /** The model to select, when the caller named one. */
   model?: string | null;
   effort?: string | null;
+  /** False when OmniRoute supplied the generic effort rather than the caller. */
+  explicitEffort?: boolean;
+  /** An exact native model identified in the account's catalog. */
+  nativeOrchestrator?: boolean;
   directive?: string | null;
   maxOutputTokens?: number | null;
   /** The tools the caller declared, which agy is offered over the bridge. */
@@ -292,6 +270,8 @@ export class AgyAcpProcess implements BridgePeer {
   private sessionId: string | null = null;
   private currentModel: string | null = null;
   private configOptions: unknown[] = [];
+  private legacyModels: AgyOfferedModel[] = [];
+  private nativeOrchestratorSelected = false;
   private configMethodUnsupported = false;
   private outputOverride: { id: string; previous: string } | null = null;
   private agentVersion: string | null = null;
@@ -344,6 +324,8 @@ export class AgyAcpProcess implements BridgePeer {
       tools: BridgeTool[];
       model?: string | null;
       effort?: string | null;
+      explicitEffort?: boolean;
+      nativeOrchestrator?: boolean;
       extraEnv?: Record<string, string>;
     },
     private readonly onDispose: (
@@ -683,28 +665,71 @@ export class AgyAcpProcess implements BridgePeer {
     const models = isRecord(session?.models) ? session.models : {};
     this.currentModel = typeof models.currentModelId === "string" ? models.currentModelId : null;
     this.configOptions = Array.isArray(session?.configOptions) ? session.configOptions : [];
+    this.legacyModels = legacyModelChoices(session?.models);
+    this.nativeOrchestratorSelected = false;
     this.outputOverride = null;
 
-    if (this.options.model) {
-      await this.selectModel(
-        this.options.model,
-        { effort: this.options.effort ?? undefined },
-        true
-      );
-    }
+    if (this.options.model) await this.selectModel(this.options.model, this.options, true);
+  }
+
+  /** Read the caller's real session catalog without sending a prompt. */
+  async modelChoices(): Promise<AgyOfferedModel[]> {
+    await this.start();
+    await this.ensureSession("");
+    const model = configSelect(this.configOptions, "model");
+    return model ? selectValues(model.options) : this.legacyModels;
   }
 
   /** Apply a model (and its effort) through the session's own config. */
   async selectModel(
     model: string,
-    selection?: { model?: string; effort?: string } | null,
+    selection?: {
+      effort?: string | null;
+      explicitEffort?: boolean;
+      nativeOrchestrator?: boolean;
+    } | null,
     force = false
   ): Promise<void> {
+    const target = configModelSelection(this.configOptions, model, {
+      effort: selection?.effort ?? undefined,
+    });
+    const legacy = this.legacyModels.find((option) => option.value === model);
+    if (
+      target?.nativeOrchestrator ||
+      agyNativeOrchestrator(model, legacy?.name) ||
+      selection?.nativeOrchestrator ||
+      (this.nativeOrchestratorSelected && this.currentModel === model)
+    ) {
+      if (isUniversalOrchestrationActive()) {
+        throw new AgyNativeOrchestratorError(
+          "Native Orchestrator cannot run inside a universal orchestration role."
+        );
+      }
+      const explicitEffort =
+        selection?.explicitEffort === true ||
+        (selection?.effort && selection.explicitEffort !== false);
+      if ((target && target.value !== model) || explicitEffort) {
+        throw new AgyNativeOrchestratorError(
+          "Native Orchestrator does not accept ordinary reasoning effort. Select its offered model without an effort override."
+        );
+      }
+      try {
+        await this.selectNativeModel(model, target, legacy);
+      } catch (error) {
+        if (error instanceof AgyNativeOrchestratorError) throw error;
+        throw new AgyNativeOrchestratorError(
+          error instanceof Error ? error.message : "Native Orchestrator selection failed.",
+          502
+        );
+      }
+      this.nativeOrchestratorSelected = true;
+      this.currentModel = model;
+      return;
+    }
+
+    this.nativeOrchestratorSelected = false;
     if (!force && this.currentModel === model) return;
-    const target = this.configMethodUnsupported
-      ? null
-      : configModelSelection(this.configOptions, model, selection);
-    if (target && (await this.applyConfig(target, force))) {
+    if (!this.configMethodUnsupported && target && (await this.applyConfig(target, force))) {
       this.currentModel = model;
       return;
     }
@@ -716,6 +741,44 @@ export class AgyAcpProcess implements BridgePeer {
       setupTimeoutMs()
     );
     this.currentModel = model;
+  }
+
+  private async selectNativeModel(
+    model: string,
+    target: AgyConfigModelSelection | null,
+    legacy: AgyOfferedModel | undefined
+  ): Promise<void> {
+    if (target?.value === model && !this.configMethodUnsupported) {
+      if (target.config.currentValue === model) return;
+      try {
+        await this.setConfig(target.config, model, true);
+        return;
+      } catch (error) {
+        if (!this.detectUnsupportedConfig(error)) throw error;
+      }
+    }
+
+    if (legacy && (this.configMethodUnsupported || !configSelect(this.configOptions, "model"))) {
+      if (this.currentModel === model) return;
+      // The legacy protocol acknowledges the requested operation with an empty
+      // success result. Only use it when the session advertised this exact value.
+      await this.request(
+        "session/set_model",
+        { sessionId: this.sessionId, modelId: model },
+        setupTimeoutMs()
+      );
+      return;
+    }
+
+    throw new AgyNativeOrchestratorError(
+      "Native Orchestrator is unavailable for this Antigravity ACP session."
+    );
+  }
+
+  private detectUnsupportedConfig(error: unknown): boolean {
+    if ((error as { acpError?: { code?: number } }).acpError?.code !== -32601) return false;
+    this.configMethodUnsupported = true;
+    return true;
   }
 
   /**
@@ -735,8 +798,7 @@ export class AgyAcpProcess implements BridgePeer {
       await this.applyEffort(target.effort, force);
       return true;
     } catch (error) {
-      if ((error as { acpError?: { code?: number } }).acpError?.code !== -32601) throw error;
-      this.configMethodUnsupported = true;
+      if (!this.detectUnsupportedConfig(error)) throw error;
       return false;
     }
   }
@@ -754,7 +816,17 @@ export class AgyAcpProcess implements BridgePeer {
     if (force || thought.currentValue !== level) await this.setConfig(thought, level);
   }
 
-  private async setConfig(config: JsonRecord, value: string): Promise<void> {
+  private async setConfig(
+    config: JsonRecord,
+    value: string,
+    requireAcknowledgement = false
+  ): Promise<void> {
+    if (requireAcknowledgement && (typeof config.id !== "string" || !config.id)) {
+      throw new AgyNativeOrchestratorError(
+        "Antigravity ACP did not provide a valid model selector.",
+        502
+      );
+    }
     const result = await this.request(
       "session/set_config_option",
       { sessionId: this.sessionId, configId: config.id, value },
@@ -764,7 +836,13 @@ export class AgyAcpProcess implements BridgePeer {
       throw new Error("agy returned no configOptions after setting a session option");
     }
     this.configOptions = result.configOptions;
-    const updated = configSelect(this.configOptions, String(config.id));
+    const updated = configSelectById(this.configOptions, config.id);
+    if (requireAcknowledgement && updated?.currentValue !== value) {
+      throw new AgyNativeOrchestratorError(
+        "Antigravity ACP did not acknowledge the native Orchestrator selection.",
+        502
+      );
+    }
     if (updated && updated.currentValue !== value) {
       throw new Error(`agy did not apply session option ${String(config.id)}`);
     }
@@ -889,8 +967,13 @@ export class AgyAcpProcess implements BridgePeer {
     const preCompacted = await this.openSession(input, instructions);
     const modelChanged = input.model && this.currentModel !== input.model;
     if (modelChanged) await this.restoreOutputLimit();
-    if (input.model) await this.selectModel(input.model, { effort: input.effort ?? undefined });
-    if (!modelChanged && input.effort && !this.configMethodUnsupported) {
+    if (input.model) await this.selectModel(input.model, input);
+    if (
+      !modelChanged &&
+      input.effort &&
+      !this.configMethodUnsupported &&
+      !this.nativeOrchestratorSelected
+    ) {
       await this.applyEffort(input.effort, false);
     }
     const directive = await this.outputDirective(input);
@@ -1229,6 +1312,9 @@ export class AgyAcpProcess implements BridgePeer {
     this.sessionTokens = 0;
     this.sentMessages = [];
     this.instructionsInSession = false;
+    this.nativeOrchestratorSelected = false;
+    this.configOptions = [];
+    this.legacyModels = [];
   }
 
   /**
@@ -1258,6 +1344,8 @@ export class AgyAcpProcess implements BridgePeer {
       this.currentModel =
         typeof models.currentModelId === "string" ? models.currentModelId : this.currentModel;
       if (Array.isArray(session.configOptions)) this.configOptions = session.configOptions;
+      else if (this.nativeOrchestratorSelected) this.configOptions = [];
+      this.legacyModels = legacyModelChoices(session.models);
     } catch {
       // agy does not have it any more; a new session is the only answer that
       // still serves the caller.
@@ -1363,10 +1451,18 @@ export function processKey(parts: {
   conversationId: string;
   agyPath: string;
   model?: string | null;
+  accountContext?: string;
 }): string {
   return crypto
     .createHash("sha256")
-    .update([parts.connectionId, parts.conversationId, parts.agyPath, parts.model || ""].join("\0"))
+    .update(
+      [
+        parts.connectionId,
+        parts.conversationId,
+        agyRuntimeIdentity(parts.agyPath, currentHome(), parts.accountContext),
+        parts.model || "",
+      ].join("\0")
+    )
     .digest("hex");
 }
 
@@ -1385,6 +1481,7 @@ export type AgyPromptRequest = AgyPromptInput & {
   conversationId?: string;
   workDir: string;
   agyPath?: string | null;
+  accountContext?: string;
   /** Per-account egress (sticky proxy) and other spawn-only variables. */
   extraEnv?: Record<string, string>;
 };
@@ -1403,6 +1500,7 @@ export async function runAgyPrompt(request: AgyPromptRequest): Promise<AgyTurnRe
     conversationId: request.conversationId || crypto.randomUUID(),
     agyPath,
     model: request.model,
+    accountContext: request.accountContext,
   });
 
   const existing = reuseInstance(key, request);
@@ -1420,6 +1518,25 @@ export async function runAgyPrompt(request: AgyPromptRequest): Promise<AgyTurnRe
     return await instance.prompt(request);
   } finally {
     if (singleUse) instance.dispose("agy bridge: scoped request ended");
+  }
+}
+
+export async function inspectAgyAcpModels(
+  connectionId: string,
+  agyPath: string,
+  workDir: string
+): Promise<AgyOfferedModel[]> {
+  const capacity = Math.max(1, configured("AGY_BRIDGE_MAX_PROCS", DEFAULT_MAX_PROCS));
+  if (processes.size + retiring.size >= capacity) throw poolBusy();
+  const instance = createInstance(
+    `catalog:${crypto.randomUUID()}`,
+    { connectionId, workDir, agyPath, parts: [] },
+    agyPath
+  );
+  try {
+    return await instance.modelChoices();
+  } finally {
+    instance.dispose("agy bridge: catalog read ended");
   }
 }
 
@@ -1498,6 +1615,8 @@ function createInstance(key: string, request: AgyPromptRequest, agyPath: string)
       tools: request.tools || [],
       model: request.model,
       effort: request.effort,
+      explicitEffort: request.explicitEffort,
+      nativeOrchestrator: request.nativeOrchestrator,
       extraEnv: request.extraEnv,
     },
     (disposedKey, disposed, closed) => {

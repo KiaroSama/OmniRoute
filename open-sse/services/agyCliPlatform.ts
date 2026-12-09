@@ -111,6 +111,22 @@ export function tokenFile(home: string): string {
   return path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
 }
 
+function fileIdentity(file: string): string {
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  return stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}` : "";
+}
+
+/** Cache and pool scope for the executable and the account that supplies its sign-in. */
+export function agyRuntimeIdentity(binary: string, home: string | null, authContext = ""): string {
+  try {
+    const signIn = tokenFile(home ?? os.homedir());
+    return JSON.stringify([binary, fileIdentity(binary), home, fileIdentity(signIn), authContext]);
+  } catch {
+    // Managed or inaccessible homes still have a distinct account and executable path.
+    return JSON.stringify([binary, home, authContext]);
+  }
+}
+
 /** What an agy for the account at `home` is started with. */
 export function accountEnv(
   home: string,

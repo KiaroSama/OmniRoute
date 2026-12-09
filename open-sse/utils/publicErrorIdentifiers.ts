@@ -20,6 +20,7 @@ const SAFE_PUBLIC_ERROR_IDENTIFIERS = new Set([
   "admission_queue_full",
   "admission_shutdown",
   "admission_unavailable",
+  "agy_native_orchestrator_unavailable",
   "all_accounts_inactive",
   "all_targets_cooling_down",
   "all_targets_skipped",

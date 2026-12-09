@@ -22,6 +22,7 @@ import {
 import { errorResponse, isContentPolicyRefusalComboStopEnabled } from "../../utils/error.ts";
 import { recordComboFailure, clearComboFailureTracking } from "./failureTracker.ts";
 import { isContentPolicyRefusal } from "../../utils/contentPolicyError.ts";
+import { isAgyNativeOrchestratorUnavailable } from "../agyNativeOrchestrator.ts";
 import { isMusePolicyRefusal } from "../musePolicyRefusal.ts";
 import { recordComboRequest, getComboMetrics } from "../comboMetrics.ts";
 import {
@@ -824,7 +825,10 @@ export async function executeTargetAttempt(
     const { errorText, errorBody, structuredError } = failure;
     // Return the original verdict before retry hints, health or affinity mutations.
     // The attempt loop treats this as fatal and cancels already-running hedges.
-    if (isLocalProcessPressureResponse(result, errorBody)) {
+    if (
+      isAgyNativeOrchestratorUnavailable(provider, structuredError?.code) ||
+      isLocalProcessPressureResponse(result, errorBody)
+    ) {
       return { ok: false, response: result };
     }
     const retryAfter = resolveAttemptRetryAfter(failure);

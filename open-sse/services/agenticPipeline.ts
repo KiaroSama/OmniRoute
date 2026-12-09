@@ -7,6 +7,7 @@
  * executor turn, so the planner remains in control of sequential workflows while the
  * executor may still emit multiple independent tool calls in parallel.
  */
+import { withinUniversalOrchestration } from "./agyNativeOrchestrator.ts";
 import { errorResponse } from "../utils/error.ts";
 import { compactAgenticBody, type AgenticCompactionConfig } from "./agenticCompaction.ts";
 import { stalledToolLoopReason } from "./agenticLoopGuard.ts";
@@ -326,7 +327,7 @@ function createCompactingDispatch(
         "AGENTIC_PIPELINE",
         `Context compaction for ${model}: ${compacted.before} -> ${compacted.after} chars`
       );
-    return handleSingleModel(compacted.body, model, target);
+    return withinUniversalOrchestration(() => handleSingleModel(compacted.body, model, target));
   };
 }
 

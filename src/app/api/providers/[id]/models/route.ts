@@ -1924,11 +1924,17 @@ export async function GET(
         const cliModels = await readAgyCliModels({
           connectionId,
           provider,
+          authType: typeof connection.authType === "string" ? connection.authType : undefined,
           providerSpecificData: connection.providerSpecificData,
           forceRefresh: refresh,
         });
         if (cliModels.models.length > 0) {
-          return buildApiDiscoveryResponse(toDiscoveryModels(cliModels.models));
+          return buildApiDiscoveryResponse(
+            toDiscoveryModels(cliModels.models),
+            cliModels.nativeUnavailable
+              ? "Native Orchestrator availability was not verified for this ACP connection."
+              : undefined
+          );
         }
         return buildResponse({
           provider,

@@ -1,3 +1,4 @@
+import { isAgyNativeOrchestratorUnavailable } from "../../services/agyNativeOrchestrator.ts";
 import { acceptModelAvailabilityResponse } from "../../services/modelAvailabilityEvidence.ts";
 import type {
   HttpAttemptSelection,
@@ -758,8 +759,14 @@ export async function runNonStreamingProviderLeg(
       input.retryAfterHeaderMaxMs
     );
 
+    const nativeUnavailable = isAgyNativeOrchestratorUnavailable(provider, upstreamErrorCode);
+
     // -- Model-unavailable -> family fallback (initial only) --------------------
-    if (allowModelFallback && isModelUnavailableError(statusCode, message, provider)) {
+    if (
+      allowModelFallback &&
+      !nativeUnavailable &&
+      isModelUnavailableError(statusCode, message, provider)
+    ) {
       const triedModels = new Set<string>([currentModel]);
       const nextModel = await familyFallback.getNext(currentModel, triedModels);
       if (nextModel) {
@@ -835,7 +842,7 @@ export async function runNonStreamingProviderLeg(
     }
 
     // -- Context overflow -> family fallback (initial only) ---------------------
-    if (allowModelFallback && isContextOverflowError(statusCode, message)) {
+    if (allowModelFallback && !nativeUnavailable && isContextOverflowError(statusCode, message)) {
       const triedModels = new Set<string>([currentModel]);
       const nextModel = await familyFallback.getForContextOverflow(currentModel, triedModels);
       if (nextModel) {

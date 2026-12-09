@@ -49,6 +49,7 @@ import {
   isAntigravityRefusalReplay,
   usesAntigravity429Budget,
 } from "@omniroute/open-sse/services/antigravity429Guard.ts";
+import { isAgyNativeOrchestratorUnavailable } from "@omniroute/open-sse/services/agyNativeOrchestrator.ts";
 import { applyNoThinkingAlias } from "@omniroute/open-sse/utils/noThinkingAlias.ts";
 import { resolveCcDiscoveryAliasStrip } from "@/lib/ccDiscoveryAliasResolve";
 import { handleComboChat, shouldSkipConnDisable } from "@omniroute/open-sse/services/combo.ts";
@@ -2581,6 +2582,10 @@ async function handleSingleModelChat(
       // its failure as-is — no account cooldown, no replay on this or another connection.
       if (isNoReplayResponse(result.response)) {
         return withSelectedConnectionHeader(result.response, credentials.connectionId);
+      }
+
+      if (isAgyNativeOrchestratorUnavailable(provider, result.errorCode)) {
+        return withRoutingTelemetry(result.response, credentials.connectionId);
       }
 
       // A trusted caller's deadline must not cool a shared connection.

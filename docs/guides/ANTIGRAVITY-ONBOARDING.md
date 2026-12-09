@@ -49,6 +49,43 @@ Both providers share the **same Google backend** — identical OAuth client, tok
 
 ---
 
+### Native Orchestrator over ACP
+
+Use the `agy-acp` connection for the signed-in Antigravity account. Select the exact
+Orchestrator model offered for that connection. The native ACP session checks that
+the model is available and confirms the selection before running the prompt. Model
+availability depends on what that session offers to OmniRoute.
+
+The official Antigravity agent coordinates its own planner and executor. Google
+documents `gemini-pro-orchestrator` for Gemini Enterprise and Application Default
+Credentials when both component models are available. That model pairs Gemini 4
+Carbon at High for planning with Gemini 4 Hydrogen at High for execution. Ordinary
+model effort controls apply to standalone models. OmniRoute uses the agent’s
+role defaults for native Orchestrator.
+
+Tools delegated through the existing ACP bridge run in the calling harness with
+its permissions. The Antigravity agent handles its own tool actions according to
+its native permissions. Use the native model directly through its ACP connection.
+The agent may report combined usage, and an unavailable role breakdown stays unknown.
+
+See [Google's model guide](https://antigravity.google/docs/models/) and
+[ACP session configuration](https://agentclientprotocol.com/protocol/v1/session-config-options).
+
+#### Optional smoke test with a signed-in CLI
+
+1. Use a disposable workspace with a `smoke.txt` file containing a known test phrase.
+   Record `agy --version` and the authentication category, such as consumer sign-in,
+   Gemini Enterprise, or Application Default Credentials.
+2. Open an ACP session for the test account and record the offered model and relevant
+   config values. Select the offered Orchestrator ID. Record the current value returned
+   by the session, or the successful legacy model selection response when applicable.
+3. Ask the agent to read `smoke.txt` and return its contents. Record the tool owner,
+   any permission decision, and the terminal result. Start another harmless turn and
+   cancel it during generation or a permission wait. Confirm that pending work stops
+   and a new test prompt can complete.
+4. Keep a summary with the offered and selected IDs, the outcome, and the cancellation
+   result. Omit credentials, account identifiers, and raw session transcripts.
+
 ## 2. Google One AI Pro: Quota System
 
 > See [Antigravity Docs: Plans](https://antigravity.google/docs/plans) for official quota details and [Changes to Antigravity Plans](https://antigravity.google/blog/changes-to-antigravity-plans) for the latest pricing updates.

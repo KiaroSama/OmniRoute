@@ -17,6 +17,7 @@ import {
   isClaudeCodeSemanticPassthroughRequest,
 } from "./passthroughHelpers.ts";
 import { recoverAnthropicThinkingSignature } from "../chatCore/thinkingSignatureRecovery.ts";
+import { isAgyNativeOrchestratorUnavailable } from "../../services/agyNativeOrchestrator.ts";
 import { runProviderExecutionPipeline } from "../chatCore/providerExecutionPipeline.ts";
 import { admitQuotaShareRotation } from "../chatCore/quotaSharePreHook.ts";
 import { markCodexScopeRateLimited } from "../chatCore/codexFailover.ts";
@@ -1194,6 +1195,10 @@ async function runStreamingResponseInner(deps: StreamingDeps) {
         },
       };
     };
+
+    if (isAgyNativeOrchestratorUnavailable(provider, upstreamErrorCode)) {
+      return finishHttpFailure(upstreamErrorCode);
+    }
 
     // ── T5: Intra-family model fallback ──────────────────────────────────────
     // Before returning a model-unavailable error upstream, try sibling models

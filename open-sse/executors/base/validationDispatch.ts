@@ -1,4 +1,5 @@
 export type ProviderCredentials = {
+  authType?: string;
   accessToken?: string;
   refreshToken?: string;
   apiKey?: string;

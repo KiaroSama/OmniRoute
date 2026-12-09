@@ -15,6 +15,7 @@ import type {
   lockModel,
   recordCoreOwnedAntigravityQuotaState,
 } from "../../services/accountFallback.ts";
+import { isAgyNativeOrchestratorFailure } from "../../services/agyNativeOrchestrator.ts";
 import { createErrorResult, parseUpstreamError } from "../../utils/error.ts";
 import { applyStatusRestatement } from "../../config/upstreamStatusRestatement.ts";
 import { appendGoogleDailyQuotaViolation } from "../../services/googleDailyQuota.ts";
@@ -545,7 +546,7 @@ export async function runProviderExecutionPipeline(
     if (after) return after;
 
     const status = attempt.response.status;
-    if (status >= 200 && status < 300) {
+    if ((status >= 200 && status < 300) || isAgyNativeOrchestratorFailure(attempt.response)) {
       return toOutcome(attempt, wire.currentModel, currentConnectionId(connection), target);
     }
 

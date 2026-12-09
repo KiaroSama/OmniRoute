@@ -12,6 +12,8 @@ import {
   clearAgyModelCache,
   parseAgyModelsOutput,
   readAgyCliModels,
+  agyAccountContext,
+  isCachedAgyNativeModel,
   toDiscoveryModels,
 } from "../../open-sse/services/agyCliModels.ts";
 
@@ -33,7 +35,13 @@ test("the catalog parses as id/name pairs", () => {
 
 test("progress and malformed lines never become models", () => {
   const models = parseAgyModelsOutput(
-    ["Fetching available models...", "not a model\twith a space in the id", "", "\t"].join("\n")
+    [
+      "Fetching available models...",
+      "not a model\twith a space in the id",
+      "unstructured",
+      "",
+      "\t",
+    ].join("\n")
   );
   // "not a model" has whitespace in the id, so the two non-`Fetching` lines are
   // both rejected; the progress line is skipped by name.
@@ -53,6 +61,7 @@ test("the catalog is read once per connection and cached", async () => {
     connectionId: "conn-1",
     providerSpecificData: { transport: "acp" },
     binary: "/fake/agy",
+    inspect: async () => [],
     run: async () => {
       calls += 1;
       return REAL_MODELS;
@@ -61,19 +70,19 @@ test("the catalog is read once per connection and cached", async () => {
   };
 
   const first = await readAgyCliModels(options);
-  assert.equal(first.models.length, 5);
+  assert.equal(first.models.length, 4);
   assert.equal(first.failure, undefined);
   assert.equal(calls, 1);
 
   const second = await readAgyCliModels({ ...options, now: () => 5_000_000 + 1000 });
-  assert.equal(second.models.length, 5);
+  assert.equal(second.models.length, 4);
   assert.equal(calls, 1, "a second read inside the TTL must not spawn");
 
   // Another connection is a different catalog: the cache is per connection,
   // never the provider-wide live-model cache HTTP users share.
   const other = await readAgyCliModels({ ...options, connectionId: "conn-2" });
   assert.equal(calls, 2);
-  assert.equal(other.models.length, 5);
+  assert.equal(other.models.length, 4);
 });
 
 test("an explicit refresh bypasses the cache", async () => {
@@ -83,10 +92,17 @@ test("an explicit refresh bypasses the cache", async () => {
     calls += 1;
     return REAL_MODELS;
   };
-  await readAgyCliModels({ connectionId: "conn-3", binary: "/fake/agy", run, now: () => 1 });
   await readAgyCliModels({
     connectionId: "conn-3",
     binary: "/fake/agy",
+    inspect: async () => [],
+    run,
+    now: () => 1,
+  });
+  await readAgyCliModels({
+    connectionId: "conn-3",
+    binary: "/fake/agy",
+    inspect: async () => [],
     run,
     now: () => 2,
     forceRefresh: true,
@@ -99,6 +115,7 @@ test("a CLI failure is reported, never a silent empty catalog", async () => {
   const result = await readAgyCliModels({
     connectionId: "conn-4",
     binary: "/fake/agy",
+    inspect: async () => [],
     run: async () => {
       throw new Error("agy exited 1: not signed in");
     },
@@ -132,4 +149,103 @@ test("the discovery response keeps the CLI's ids and names", () => {
     { id: "gemini-pro-orchestrator-high", name: "Orchestrator (Pro) (High)" },
     { id: "claude-opus-5-5", name: "Claude Opus 5.5" },
   ]);
+});
+
+test("ACP discovery advertises only the account's exact offered native models", async () => {
+  clearAgyModelCache();
+  const options = {
+    connectionId: "verified-account",
+    binary: "/fake/agy",
+    provider: "agy-acp",
+    authType: "none",
+    providerSpecificData: { agyHome: "acphome01" },
+    run: async () => REAL_MODELS,
+  };
+  const first = await readAgyCliModels({
+    ...options,
+    inspect: async () => [
+      { value: "opaque/native:option", name: "Orchestrator (Pro) (High)" },
+      { value: "gemini-pro-orchestrator", name: "Enterprise Orchestrator" },
+    ],
+  });
+  assert.deepEqual(toDiscoveryModels(first.models), [
+    {
+      id: "opaque/native:option",
+      name: "Orchestrator (Pro) (High)",
+      nativeOrchestrator: { composition: "provider-defaults", roleCustomization: false },
+    },
+    {
+      id: "gemini-pro-orchestrator",
+      name: "Enterprise Orchestrator",
+      nativeOrchestrator: {
+        composition: "enterprise-fixed",
+        roleCustomization: false,
+        planner: "Gemini 4 Carbon (High)",
+        executor: "Gemini 4 Hydrogen (High)",
+      },
+    },
+  ]);
+  const refreshed = await readAgyCliModels({
+    ...options,
+    forceRefresh: true,
+    inspect: async () => [{ value: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }],
+  });
+  assert.deepEqual(refreshed.models, [{ id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }]);
+  const { agyHomeOf } = await import("../../open-sse/services/agyCliPlatform.ts");
+  assert.equal(
+    isCachedAgyNativeModel(
+      options.connectionId,
+      "opaque/native:option",
+      options.binary,
+      agyHomeOf(options),
+      agyAccountContext(options.provider, options.authType)
+    ),
+    true,
+    "retired opaque values retain native classification for explicit refusal"
+  );
+});
+
+test("a failed native catalog inspection exposes ordinary CLI models only", async () => {
+  clearAgyModelCache();
+  const catalog = await readAgyCliModels({
+    connectionId: "fixture-catalog-refused",
+    binary: "/fake/agy",
+    run: async () => REAL_MODELS,
+    inspect: async () => {
+      throw new Error("fixture unavailable");
+    },
+  });
+  assert.equal(catalog.nativeUnavailable, true);
+  assert.equal(catalog.models.length, 4);
+  assert.ok(catalog.models.every((model) => !model.id.includes("orchestrator")));
+});
+
+test("account, authentication and executable identity partition the cached catalog", async () => {
+  clearAgyModelCache();
+  let inspections = 0;
+  const options = {
+    connectionId: "fixture-reconfigured",
+    provider: "agy",
+    binary: "/fake/agy",
+    authType: "oauth",
+    providerSpecificData: { agyHome: "acphome01" },
+    run: async () => REAL_MODELS,
+    inspect: async () => [{ value: `opaque-${++inspections}`, name: "Orchestrator" }],
+  };
+  await readAgyCliModels(options);
+  await readAgyCliModels(options);
+  assert.equal(inspections, 1);
+  const changedAuth = await readAgyCliModels({ ...options, authType: "none" });
+  assert.equal(changedAuth.models[0]?.id, "opaque-2");
+  const changedBinary = await readAgyCliModels({
+    ...options,
+    authType: "none",
+    binary: "/fake/new",
+  });
+  assert.equal(changedBinary.models[0]?.id, "opaque-3");
+  const changedHome = await readAgyCliModels({
+    ...options,
+    providerSpecificData: { agyHome: "acphome02" },
+  });
+  assert.equal(changedHome.models[0]?.id, "opaque-4");
 });

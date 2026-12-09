@@ -5,6 +5,7 @@ import type {
 import { finalizeTranslatedRequest } from "./chatCore/translatedRequestFinalize.ts";
 import { isPassiveCodex, adoptPassiveCodex } from "../services/tokenRefresh/passiveCodex.ts";
 import { isAntigravityRequestRefusal } from "../services/antigravity429Guard.ts";
+import { isAgyNativeOrchestratorUnavailable } from "../services/agyNativeOrchestrator.ts";
 import { enforceResponsesToolHistory } from "../translator/helpers/responsesToolHistory.ts";
 import {
   injectMemoryAndSkills,
@@ -303,6 +304,7 @@ import {
 } from "@/lib/providers/codexApiKeyServiceMode";
 import { applyCodexGlobalFastServiceTier } from "@/lib/providers/codexFastTier";
 import { agyConversationScope } from "../services/agyTransport.ts";
+import { readBodyReasoningEffort } from "../executors/base/reasoningEffort.ts";
 import { buildUpstreamHeadersForExecute as buildUpstreamHeadersForExecuteFor } from "./chatCore/upstreamExecuteHeaders.ts";
 import {
   applyModelReasoningEffort,
@@ -579,6 +581,15 @@ async function handleChatCoreInner({
     modelServiceTier?: ModelServiceTierSelection;
   };
   let { provider, model, extendedContext } = modelInfo;
+  const agyExplicitEffort =
+    provider === "agy-acp" || provider === "agy" || provider === "antigravity"
+      ? Boolean(
+          readBodyReasoningEffort(body) ||
+          resolvedThinkingEffort ||
+          body?.generationConfig?.thinkingConfig ||
+          body?.request?.generationConfig?.thinkingConfig
+        )
+      : undefined;
   const getExecutorClientHeaders = () =>
     buildExecutorClientHeaders(clientRawRequest?.headers, userAgent, { provider, body });
   // Keep the selected rule across format conversion, retries and refreshed credentials.
@@ -2933,6 +2944,7 @@ async function handleChatCoreInner({
     cachePrincipalId,
     agentGoalPolicy,
     agyConversationId: agyConversationScope(provider, apiKeyInfo?.id, antigravitySessionKey),
+    agyExplicitEffort,
     assertManagedLeaseFence,
     buildUpstreamHeadersForExecute,
     clientRawRequest,
@@ -3255,7 +3267,7 @@ async function handleChatCoreInner({
     targetModel: string;
   }) => {
     const code = (upstreamErrorBody as { error?: { code?: unknown } } | null)?.error?.code;
-    if (isAntigravityRequestRefusal(provider, statusCode, code)) return;
+    if (isAgyNativeOrchestratorUnavailable(provider, code) || isAntigravityRequestRefusal(provider, statusCode, code)) return;
 
     let errorType = classifyProviderError(statusCode, message, provider, upstreamErrorBody);
     if (statusCode === 429 && isModelScope()) {

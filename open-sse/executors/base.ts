@@ -240,6 +240,8 @@ export type ExecuteInput = {
   clientHeaders?: Record<string, string> | null;
   /** Caller-scoped Antigravity conversation from the authenticated router. */
   agyConversationId?: string;
+  /** Whether the caller requested generic effort before translation and defaults. */
+  agyExplicitEffort?: boolean;
   /** Response format the end client expects (e.g. "openai-responses"). Executors
    * that do their own Claude→OpenAI stream translation (GLM, zed-hosted) use
    * this to apply client-format-aware policies such as `</think>` close-marker

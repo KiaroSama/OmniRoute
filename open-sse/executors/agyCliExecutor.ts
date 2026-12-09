@@ -19,7 +19,15 @@
  * as they do for HTTP. Nothing about this transport leaks into the caller.
  */
 
+import { agyAccountContext, isCachedAgyNativeModel } from "../services/agyCliModels.ts";
 import os from "node:os";
+
+import {
+  AGY_NATIVE_ORCHESTRATOR_UNAVAILABLE,
+  agyNativeOrchestrator,
+  markAgyNativeOrchestratorFailure,
+} from "../services/agyNativeOrchestrator.ts";
+import { AgyNativeOrchestratorError } from "../services/agyCliProtocol.ts";
 
 import { buildErrorBody } from "../utils/error.ts";
 import { AGY_PROMPT_USAGE_SOURCE } from "../utils/agyPromptUsage.ts";
@@ -266,10 +274,16 @@ export function agyErrorResponse(error: unknown): Response {
       : status >= 500
         ? "provider_error"
         : "invalid_request_error";
-  return new Response(JSON.stringify(buildErrorBody(status, message, undefined, { type })), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
+  const code =
+    error instanceof AgyNativeOrchestratorError ? AGY_NATIVE_ORCHESTRATOR_UNAVAILABLE : undefined;
+  const response = new Response(
+    JSON.stringify(buildErrorBody(status, message, undefined, { type, code })),
+    {
+      status,
+      headers: { "Content-Type": "application/json" },
+    }
+  );
+  return code ? markAgyNativeOrchestratorFailure(response) : response;
 }
 
 // ── The plan agy reported ───────────────────────────────────────────────────
@@ -325,6 +339,7 @@ export type AgyCliRequest = {
   provider?: string | null;
   signal?: AbortSignal | null;
   conversationId?: string;
+  explicitEffort?: boolean;
 };
 
 /**
@@ -390,18 +405,24 @@ async function agyTurnInput(
   inner: Record<string, unknown>,
   parsed: ReturnType<typeof antigravityBodyToMessages>,
   choice: ReturnType<typeof agyToolChoice>,
-  agyPath: string | null
+  agyPath: string | null,
+  home: string | null
 ) {
   const generation = isRecord(inner.generationConfig) ? inner.generationConfig : {};
   const limit = generation.maxOutputTokens;
   const thinkingLevel = isRecord(generation.thinkingConfig)
     ? generation.thinkingConfig.thinkingLevel
     : undefined;
+  const connectionId = request.credentials.connectionId || "default";
+  const model = agyModelId(request.model);
+  const accountContext = agyAccountContext(request.provider, request.credentials.authType);
   return {
-    connectionId: request.credentials.connectionId || "default",
+    connectionId,
+    accountContext,
     conversationId: request.conversationId,
     workDir: typeof inner.cwd === "string" ? inner.cwd : process.cwd(),
-    model: agyModelId(request.model),
+    model,
+    nativeOrchestrator: isCachedAgyNativeModel(connectionId, model, agyPath, home, accountContext),
     messages: parsed.messages,
     parts: parsed.messages.at(-1)?.parts ?? [],
     instructions: clientInstructions(parsed.system),
@@ -410,6 +431,7 @@ async function agyTurnInput(
     maxOutputTokens:
       typeof limit === "number" && Number.isInteger(limit) && limit > 0 ? limit : undefined,
     effort: typeof thinkingLevel === "string" ? thinkingLevel.toLowerCase() : undefined,
+    explicitEffort: request.explicitEffort,
     signal: request.signal ?? undefined,
     agyPath,
     extraEnv: await connectionProxyEnv(request.credentials.connectionId),
@@ -431,6 +453,7 @@ export async function executeViaAgyCli(
   const inner = isRecord(envelope.request) ? envelope.request : envelope;
   const parsed = antigravityBodyToMessages(body);
   const modelId = agyModelId(model);
+  let nativeOrchestrator = Boolean(agyNativeOrchestrator(modelId));
   const noteQuotaFailure = (error: unknown) => {
     if (error instanceof AgyTurnError && error.status === 429) {
       markConnectionQuotaExhausted(
@@ -444,7 +467,8 @@ export async function executeViaAgyCli(
   try {
     const choice = agyToolChoice(inner, bridgeTools(body));
     const { home, agyPath } = await agyTurnHome(request, credentials);
-    const input = await agyTurnInput(request, inner, parsed, choice, agyPath);
+    const input = await agyTurnInput(request, inner, parsed, choice, agyPath, home);
+    nativeOrchestrator ||= input.nativeOrchestrator;
     const url = `agy-cli://${modelId}`;
 
     if (stream) {
@@ -475,7 +499,14 @@ export async function executeViaAgyCli(
     };
   } catch (error) {
     noteQuotaFailure(error);
-    return { response: agyErrorResponse(error), url: "agy-cli://error" };
+    const failure =
+      nativeOrchestrator && !(error instanceof AgyNativeOrchestratorError)
+        ? new AgyNativeOrchestratorError(
+            error instanceof Error ? error.message : "Native Orchestrator turn failed.",
+            error instanceof AgyTurnError ? error.status : 502
+          )
+        : error;
+    return { response: agyErrorResponse(failure), url: "agy-cli://error" };
   }
 }
 

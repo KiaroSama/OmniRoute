@@ -1,8 +1,10 @@
+import { agyNativeOrchestrator } from "../services/agyNativeOrchestrator.ts";
+import { AgyNativeOrchestratorError } from "../services/agyCliProtocol.ts";
 import { selectHttpResponse } from "../utils/providerHttpAttempts.ts";
 import crypto, { randomUUID } from "crypto";
 import { isAntigravityPreResponseTimeout } from "../services/antigravityTimeout.ts";
 import { cloakUser, outgoing } from "../services/antigravityPromptCloak.ts";
-import { executeViaAgyCli, resolveAgyTransport } from "./agyCliExecutor.ts";
+import { agyErrorResponse, executeViaAgyCli, resolveAgyTransport } from "./agyCliExecutor.ts";
 import { isAgyAcpConnection } from "../services/agyTransport.ts";
 import {
   BaseExecutor,
@@ -1504,6 +1506,7 @@ export class AntigravityExecutor extends BaseExecutor {
       provider: this.getProvider(),
       signal: input.signal,
       conversationId: input.agyConversationId,
+      explicitEffort: input.agyExplicitEffort,
     });
     return {
       response,
@@ -1519,6 +1522,19 @@ export class AntigravityExecutor extends BaseExecutor {
     // connection that does not use it.
     if (resolveAgyTransport(input.credentials, process.env, this.getProvider()) === "acp") {
       return this.executeAcpTurn(input);
+    }
+
+    if (agyNativeOrchestrator(input.model)) {
+      return {
+        response: agyErrorResponse(
+          new AgyNativeOrchestratorError(
+            "Native Orchestrator requires the Antigravity ACP connection."
+          )
+        ),
+        url: "agy-cli://unavailable",
+        headers: {},
+        transformedBody: input.body,
+      };
     }
 
     // The Cloud Code IDE catalog can omit Gemini 4 coding tiers even when the

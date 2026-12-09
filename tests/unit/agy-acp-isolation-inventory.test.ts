@@ -89,7 +89,7 @@ test("model discovery reads the CLI catalog on ACP instead of the HTTP catalog",
   assert.match(beforeSpawn, /return fallback \?\? errorResponse\(403,/);
   assert.match(
     source.slice(cliAt, httpAt),
-    /return buildApiDiscoveryResponse\(toDiscoveryModels\(cliModels\.models\)\)/
+    /return buildApiDiscoveryResponse\(\s*toDiscoveryModels\(cliModels\.models\),?/
   );
 });
 

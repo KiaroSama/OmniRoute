@@ -24,6 +24,7 @@ import {
   sortByAntigravityCatalogOrder,
 } from "@omniroute/open-sse/config/antigravityModelAliases.ts";
 import { isDiscoverableAgyModelId } from "@omniroute/open-sse/config/agyModels.ts";
+import { agyNativeOrchestrator } from "@omniroute/open-sse/services/agyNativeOrchestrator.ts";
 import {
   declaresOnlyNonChatEndpoints,
   isProviderExcludedModel,
@@ -299,6 +300,17 @@ export async function importManagedModels({
       .filter((model) => (model as JsonRecord | null)?.offeredByAccount === true)
       .map((model) => getModelId(model as JsonRecord))
   );
+  const verifiedNativeModels = new Set(
+    providerId === "agy-acp" && Array.isArray(fetchedModels)
+      ? fetchedModels.flatMap((model) => {
+          if (!model || typeof model !== "object") return [];
+          const id = getModelId(model);
+          const capability = model.nativeOrchestrator?.composition;
+          const name = typeof model.name === "string" ? model.name : undefined;
+          return id && capability && capability === agyNativeOrchestrator(id, name) ? [id] : [];
+        })
+      : []
+  );
   const providerFilteredModels =
     providerId === "antigravity"
       ? sortByAntigravityCatalogOrder(
@@ -308,8 +320,10 @@ export async function importManagedModels({
         )
       : providerId === "agy" || providerId === "agy-acp"
         ? sortByAntigravityCatalogOrder(
-            normalizedDiscoveredModels.filter((model) =>
-              isDiscoverableAgyModelId(model.id, offeredByAccount.has(model.id))
+            normalizedDiscoveredModels.filter(
+              (model) =>
+                verifiedNativeModels.has(model.id) ||
+                isDiscoverableAgyModelId(model.id, offeredByAccount.has(model.id))
             )
           )
         : normalizedDiscoveredModels;
