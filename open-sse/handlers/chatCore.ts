@@ -369,7 +369,9 @@ import type {
   CompressionResult,
 } from "../services/compression/types.ts";
 import {
+  detectCachingContext,
   mustKeepAutomaticPrefixHistoryVerbatim,
+  mustKeepOpenCodeHistoryVerbatim,
   type CachingDetectionContext,
 } from "../services/compression/cachingAware.ts";
 import { runLiveZoneCompression } from "./chatCore/liveZoneCompression.ts";
@@ -1760,21 +1762,24 @@ async function handleChatCoreInner({
       const connectionCacheOverride = resolveConnectionCacheOverride(
         credentials?.providerSpecificData
       );
-      const modeBeforeOutputTransform = keyCompressionPlan?.mode ?? selectCompressionStrategy(
-        config,
-        compressionComboKey,
-        estimatedTokens,
-        body as Record<string, unknown>,
-        {
-          provider,
-          targetFormat,
-          model: effectiveModel,
-          geminiPromptCacheMode: isScopedGeminiCacheTarget ? geminiPromptCacheMode : null,
-          connectionCacheOverride,
-        },
-        namedCombos,
-        compressionHeader
-      );
+      const cacheCtx: CachingDetectionContext = {
+        provider,
+        targetFormat,
+        model: effectiveModel,
+        geminiPromptCacheMode: isScopedGeminiCacheTarget ? geminiPromptCacheMode : null,
+        connectionCacheOverride,
+      };
+      const modeBeforeOutputTransform =
+        keyCompressionPlan?.mode ??
+        selectCompressionStrategy(
+          config,
+          compressionComboKey,
+          estimatedTokens,
+          body as Record<string, unknown>,
+          cacheCtx,
+          namedCombos,
+          compressionHeader
+        );
       if (
         !keyCompressionPlan &&
         modeBeforeOutputTransform === "stacked" &&
@@ -1828,15 +1833,22 @@ async function handleChatCoreInner({
           if (selection.length > 0) {
             const { applyOutputStyles, resolveOutputStyleLanguage } =
               await import("../services/compression/outputStyles/apply.ts");
+            const { isCachingProvider, hasCacheControl } = detectCachingContext(body, cacheCtx);
+            const outputStyleOptions = {
+              autoClarity: config.cavemanOutputMode?.autoClarity,
+              preserveCachePrefix: isCachingProvider || hasCacheControl,
+              sourceFormat,
+            };
             const outputStyleLanguage = resolveOutputStyleLanguage(
               config.languageConfig,
-              body as Parameters<typeof resolveOutputStyleLanguage>[1]
+              body as Parameters<typeof resolveOutputStyleLanguage>[1],
+              outputStyleOptions
             );
             outputStyleResult = applyOutputStyles(
               body as Parameters<typeof applyOutputStyles>[0],
               selection,
               outputStyleLanguage,
-              { autoClarity: config.cavemanOutputMode?.autoClarity }
+              outputStyleOptions
             );
             if (outputStyleResult.applied) {
               body = outputStyleResult.body as typeof body;
@@ -1880,13 +1892,7 @@ async function handleChatCoreInner({
         compressionComboKey,
         estimatedTokens,
         compressionInputBody,
-        {
-          provider,
-          targetFormat,
-          model: effectiveModel,
-          geminiPromptCacheMode: isScopedGeminiCacheTarget ? geminiPromptCacheMode : null,
-          connectionCacheOverride,
-        },
+        cacheCtx,
         namedCombos,
         compressionHeader,
         {
@@ -1933,18 +1939,12 @@ async function handleChatCoreInner({
         // #3890: in a caching context, never compress the system prompt (cacheable prefix)
         // even if the operator disabled preserveSystemPrompt — honors the cache-aware flag
         // that selectCompressionStrategy can only partially apply via the mode string.
-        const cacheCtx: CachingDetectionContext = {
-          provider,
-          targetFormat,
-          model: effectiveModel,
-          geminiPromptCacheMode: isScopedGeminiCacheTarget ? geminiPromptCacheMode : null,
-          connectionCacheOverride,
-        };
         const compressionConfig = resolveCacheAwareConfig(config, compressionInputBody, cacheCtx);
-        const preserveRawPrefixOnMiss = mustKeepAutomaticPrefixHistoryVerbatim(
-          compressionInputBody,
-          cacheCtx
-        );
+        // #18787 keeps the upstream cacheable prefix untouched for an automatic
+        // prefix and for an opencode transcript until a live-zone baseline exists.
+        const preserveRawPrefixOnMiss =
+          mustKeepAutomaticPrefixHistoryVerbatim(compressionInputBody, cacheCtx) ||
+          mustKeepOpenCodeHistoryVerbatim(compressionInputBody, cacheCtx);
         const useLiveZone =
           compressionConfig.liveZone?.enabled === true ||
           (preserveRawPrefixOnMiss && isOpenCodeLane(provider));
