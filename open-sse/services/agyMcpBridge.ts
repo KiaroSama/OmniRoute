@@ -160,7 +160,11 @@ export class BridgeToolCatalog {
    * listed the new version, or after the wait budget: agy may have stopped
    * asking, and a caller should not hang for that.
    */
-  async updateTools(tools: BridgeTool[]): Promise<void> {
+  updateTools(tools: BridgeTool[]): Promise<void> {
+    return this.syncTools(tools);
+  }
+
+  async syncTools(tools: BridgeTool[]): Promise<void> {
     const signature = JSON.stringify(tools);
     if (signature === this.signature) return;
     this.tools = tools;
@@ -240,7 +244,9 @@ export interface BridgePeer {
   acceptMcpCall(message: ControlCall, socket: net.Socket): void;
 }
 
+const CONTROL_PREFACE_TIMEOUT_MS = 5_000;
 const peers = new Map<string, BridgePeer>();
+const controlSockets = new Set<net.Socket>();
 let controlServer: net.Server | null = null;
 let controlServerPromise: Promise<number> | null = null;
 
@@ -269,7 +275,11 @@ export function getBridgePeerCount(): number {
 export function ensureControlServer(): Promise<number> {
   if (controlServerPromise) return controlServerPromise;
   controlServerPromise = new Promise((resolve, reject) => {
-    const server = net.createServer((socket) => handleControlConnection(socket));
+    const server = net.createServer((socket) => {
+      controlSockets.add(socket);
+      socket.once("close", () => controlSockets.delete(socket));
+      handleControlConnection(socket);
+    });
     server.once("error", (error) => {
       controlServerPromise = null;
       reject(error);
@@ -300,7 +310,10 @@ export function closeControlServer(): Promise<void> {
   controlServerPromise = null;
   peers.clear();
   if (!server) return Promise.resolve();
-  return new Promise((resolve) => server.close(() => resolve()));
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+    for (const socket of controlSockets) socket.destroy();
+  });
 }
 
 /**
@@ -336,6 +349,9 @@ function endWith(socket: net.Socket, payload: unknown): void {
 
 export function handleControlConnection(socket: net.Socket): void {
   socket.setEncoding("utf8");
+  const prefaceDeadline = setTimeout(() => socket.destroy(), CONTROL_PREFACE_TIMEOUT_MS);
+  prefaceDeadline.unref();
+  socket.once("close", () => clearTimeout(prefaceDeadline));
   let buffer = "";
   let handled = false;
   socket.on("data", (data: string) => {
@@ -348,6 +364,7 @@ export function handleControlConnection(socket: net.Socket): void {
     const newline = buffer.indexOf("\n");
     if (newline < 0) return;
     handled = true;
+    clearTimeout(prefaceDeadline);
 
     let message: unknown;
     try {

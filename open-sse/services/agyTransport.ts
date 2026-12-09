@@ -27,6 +27,16 @@ export type AgyTransport = "http" | "acp";
 /** The three provider ids that share this executor (`agy` is the CLI-era alias). */
 const AGY_PROVIDER_IDS = new Set(["antigravity", "agy", "agy-acp"]);
 
+/** A session name can only reuse a worker within its authenticated caller's scope. */
+export function agyConversationScope(
+  provider: string,
+  apiKeyId?: string | null,
+  conversationId?: string | null
+): string | undefined {
+  if (!AGY_PROVIDER_IDS.has(provider) || !apiKeyId || !conversationId) return undefined;
+  return JSON.stringify([apiKeyId, conversationId]);
+}
+
 /** Anything that carries a connection's per-provider settings. */
 export type AgyConnectionLike =
   | {
@@ -40,6 +50,20 @@ function recordOf(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+/** Account home ids name subdirectories of OmniRoute's managed home root. */
+export function isAgyAccountHomeId(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z0-9]{8,32}$/.test(value);
+}
+
+/** Dedicated ACP requires a home. A legacy connection may omit its home marker. */
+export function hasUsableAgyAccountHome(connection: AgyConnectionLike): boolean {
+  const marker = recordOf(connection?.providerSpecificData)?.agyHome;
+  if (isAgyAccountHomeId(marker)) return true;
+  const dedicated =
+    typeof connection?.provider === "string" && connection.provider.toLowerCase() === "agy-acp";
+  return !dedicated && (marker == null || marker === "");
 }
 
 /**
@@ -60,7 +84,10 @@ export function transportOf(settings: unknown): AgyTransport | null {
  * var must not silently move an operator's traffic onto a path that needs a CLI
  * installed and signed in. Only an explicit `acp` opts in.
  *
- * The connection's own `providerSpecificData` wins over the environment, so a
+ * The dedicated `agy-acp` provider is ACP by type: it wins over every stored
+ * marker, so a stale `transport: "http"` copy cannot quietly move the turn off
+ * the transport the provider exists for. For `agy`/`antigravity` the
+ * connection's own `providerSpecificData` wins over the environment, so a
  * single account can be moved onto ACP (or off it) without restating the
  * deployment-wide default.
  */
@@ -69,9 +96,9 @@ export function resolveAgyTransport(
   env: NodeJS.ProcessEnv = process.env,
   provider?: string | null
 ): AgyTransport {
+  if ((provider || "").trim().toLowerCase() === "agy-acp") return "acp";
   const stated = transportOf(credentials?.providerSpecificData);
   if (stated) return stated;
-  if ((provider || "").trim().toLowerCase() === "agy-acp") return "acp";
   return /^acp$/i.test((env.AGY_CLI_TRANSPORT || "").trim()) ? "acp" : "http";
 }
 

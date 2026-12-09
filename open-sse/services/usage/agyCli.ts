@@ -24,6 +24,7 @@ import os from "node:os";
 import { spawn, type ChildProcess } from "node:child_process";
 
 import { inAccount, childEnv, agySpawnSpec, agyHomeOf, findAgyBinary } from "../agyCliPlatform.ts";
+import { hasUsableAgyAccountHome } from "../agyTransport.ts";
 import {
   parseAntigravityQuotaSummary,
   type AntigravityQuotaSummary,
@@ -458,10 +459,21 @@ export async function getAgyCliUsage(
 ): Promise<AgyCliUsage> {
   const settings = (recordOf(connection.providerSpecificData) ?? {}) as JsonRecord;
   const plan = typeof settings.agyTier === "string" ? settings.agyTier : undefined;
+  if (!hasUsableAgyAccountHome(connection)) {
+    return cliUsageUnavailable(plan, "agy: this connection has no valid account home.");
+  }
   const home = agyHomeOf(connection, options.env ?? process.env);
   const binary = options.binary ?? findAgyBinary(options.env ?? process.env, home ?? os.homedir());
   if (!binary) return cliUsageUnavailable(plan, missingAgyUsageMessage(home));
+  return readCoalescedAgyUsage(binary, home, plan, options);
+}
 
+async function readCoalescedAgyUsage(
+  binary: string,
+  home: string | null,
+  plan: string | undefined,
+  options: ReadAgyUsageOptions
+): Promise<AgyCliUsage> {
   const now = options.now?.() ?? Date.now();
   const key = backoffKey(binary, home);
   if (isBackedOff(key, now)) {
