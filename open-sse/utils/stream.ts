@@ -141,7 +141,11 @@ import { createDeepSeekDsmlNormalizer } from "./deepseekDsmlStream.ts";
 import { drainTranslateFlushTail } from "./translateFlushTail.ts";
 import { isTerminalStreamPayload, markUpstreamDone } from "./streamTerminalHelpers.ts";
 import { restoreResponsesToolNames } from "../translator/helpers/responsesToolNameRestore.ts";
-import { withBuyerCostMicro, type StreamCompletePayload } from "./streamCompletePayload.ts";
+import {
+  createUpstreamTerminalObserver,
+  withBuyerCostMicro,
+  type StreamCompletePayload,
+} from "./streamCompletePayload.ts";
 import { readBuyerCostMicro, registerStreamBuyerCost } from "./buyerCostMicro.ts";
 
 function isLateOutputProbeEnabled(): boolean {
@@ -1141,6 +1145,7 @@ export function createSSEStream(options: StreamOptions = {}) {
   const nativeClaudeUsage = createNativeClaudeUsageTracker(body);
   const nativeContent = createGeneratedContentTracker();
   const observedContentLength = () => nativeContent.getLength();
+  const upstreamTerminal = createUpstreamTerminalObserver();
   // Log metadata only: the payload (and so the client wire) is left as it was.
   const observeBuyerCostMicro = (payload: unknown) => {
     const reportedCost = readBuyerCostMicro(payload);
@@ -1150,6 +1155,7 @@ export function createSSEStream(options: StreamOptions = {}) {
   const observeProviderPayload = (payload: unknown) => {
     reportedChatTotal = updateReportedChatTotal(payload, providerWireFormat, reportedChatTotal);
     timing.observeProviderOutput(payload);
+    upstreamTerminal.observe(payload, providerWireFormat);
     observeBuyerCostMicro(payload);
     nativeClaudeUsage.observe(payload);
     nativeContent.observe(payload);
@@ -3074,6 +3080,7 @@ export function createSSEStream(options: StreamOptions = {}) {
                 }
               },
               pushProviderPayload: observeProviderPayload,
+              noteProviderDone: upstreamTerminal.noteDone,
               pushClientPayload: (payload: unknown) => clientPayloadCollector.push(payload),
               sanitizeUsagePayload: usageGuard.sanitizePassthrough,
               setPassthroughResponsesId: (value: string) => {
@@ -3513,6 +3520,7 @@ export function createSSEStream(options: StreamOptions = {}) {
                 outcomeRecorded = true;
                 onComplete({
                   status: 200,
+                  upstreamTerminalObserved: upstreamTerminal.wasObserved(),
                   usage,
                   cacheEvidence: usage?.cache_evidence as StreamCompletePayload["cacheEvidence"],
                   responseBody,
@@ -3595,6 +3603,7 @@ export function createSSEStream(options: StreamOptions = {}) {
               pushProviderPayload: (payload) => {
                 observeProviderPayload(payload);
               },
+              noteProviderDone: upstreamTerminal.noteDone,
               accumulateContent: (parsed) => {
                 // Snapshot-only: the base flush never mirrored reasoning aliases into the
                 // payload, and translating here must keep the client events unchanged.
@@ -3640,82 +3649,85 @@ export function createSSEStream(options: StreamOptions = {}) {
           if (buffer.trim()) {
             const parsed = parseSSELine(buffer.trim());
             if (parsed && emitTranslatedFailureAndAbort(controller, parsed)) return;
-            if (
-              parsed &&
-              !markUpstreamDone(parsed, state) &&
-              (targetFormat !== FORMATS.OPENAI_RESPONSES ||
-                !isDuplicateResponsesSequence(parsed.sequence_number)) &&
-              !(shouldDropResponsesCommentary && dropCommentary(parsed))
-            ) {
-              if (targetFormat === FORMATS.OPENAI) normalizeArrayContentChunk(parsed);
-              observeProviderPayload(parsed);
-              // Use the live loop's sanitizer and accumulator for the unterminated final frame.
-              sanitizeUsagePayloadForRequest(parsed, body, targetFormat, usageGuard.basis);
-              accumulateProviderChunk(parsed, { mirrorReasoningAliases: false });
-              // Extract usage from remaining buffer — if the usage-bearing event
-              // (e.g. response.completed) is the last SSE line, it ends up here
-              // in the flush handler where extractUsage was not called.
-              // Non-destructive merge: some providers send usage across multiple
-              // events (e.g. prompt_tokens in message_start, completion_tokens
-              // in message_delta). Direct assignment would lose earlier data.
-              const extracted = extractUsage(parsed);
-              if (extracted) {
-                if (!state.usage) {
-                  state.usage = extracted;
-                } else {
-                  const su = state.usage as UsageLike;
-                  const eu = extracted as UsageLike;
-                  Object.assign(
-                    su,
-                    { usage_evidence: mergeUsageEvidence(su, extracted) },
-                    mergeCacheCreationFields(su, extracted)
-                  );
-                  if (eu.prompt_tokens > 0) su.prompt_tokens = eu.prompt_tokens;
-                  if (eu.completion_tokens > 0) su.completion_tokens = eu.completion_tokens;
-                  if (eu.total_tokens > 0) su.total_tokens = eu.total_tokens;
-                  if (eu.input_tokens > 0) su.input_tokens = eu.input_tokens;
-                  if (eu.output_tokens > 0) su.output_tokens = eu.output_tokens;
-                  if (eu.cache_read_input_tokens !== undefined)
-                    su.cache_read_input_tokens = eu.cache_read_input_tokens;
-                  if (eu.cache_creation_input_tokens !== undefined)
-                    su.cache_creation_input_tokens = eu.cache_creation_input_tokens;
-                  if (eu.cache_evidence === "invalid") {
-                    delete su.cached_tokens;
-                  } else if (eu.cached_tokens !== undefined) {
-                    su.cached_tokens = eu.cached_tokens;
-                  }
-                  if (eu.cache_evidence !== undefined) su.cache_evidence = eu.cache_evidence;
-                  if (eu.reasoning_tokens > 0) su.reasoning_tokens = eu.reasoning_tokens;
-                }
-              }
-
-              // #18600 — restore aliases before translation on the flush-path
-              // partial buffer too (same seam as the main translate loop).
+            if (parsed) {
+              const upstreamDone = markUpstreamDone(parsed, state);
+              if (upstreamDone) upstreamTerminal.noteDone();
               if (
-                targetFormat === FORMATS.OPENAI_RESPONSES &&
-                typeof (parsed as JsonRecord).type === "string"
+                !upstreamDone &&
+                (targetFormat !== FORMATS.OPENAI_RESPONSES ||
+                  !isDuplicateResponsesSequence(parsed.sequence_number)) &&
+                !(shouldDropResponsesCommentary && dropCommentary(parsed))
               ) {
-                restoreResponsesToolNames(
-                  parsed as JsonRecord,
-                  responsesToolAliasMap,
-                  requestToolIdentityMap
-                );
-              }
-              const translated = translateResponse(targetFormat, sourceFormat, parsed, state);
-              if (state?.cacheEvidence !== lastPropagatedCacheEvidence) {
-                usage = { ...usage, cache_evidence: state?.cacheEvidence };
-                lastPropagatedCacheEvidence = state?.cacheEvidence;
-              }
+                if (targetFormat === FORMATS.OPENAI) normalizeArrayContentChunk(parsed);
+                observeProviderPayload(parsed);
+                // Use the live loop's sanitizer and accumulator for the unterminated final frame.
+                sanitizeUsagePayloadForRequest(parsed, body, targetFormat, usageGuard.basis);
+                accumulateProviderChunk(parsed, { mirrorReasoningAliases: false });
+                // Extract usage from remaining buffer — if the usage-bearing event
+                // (e.g. response.completed) is the last SSE line, it ends up here
+                // in the flush handler where extractUsage was not called.
+                // Non-destructive merge: some providers send usage across multiple
+                // events (e.g. prompt_tokens in message_start, completion_tokens
+                // in message_delta). Direct assignment would lose earlier data.
+                const extracted = extractUsage(parsed);
+                if (extracted) {
+                  if (!state.usage) {
+                    state.usage = extracted;
+                  } else {
+                    const su = state.usage as UsageLike;
+                    const eu = extracted as UsageLike;
+                    Object.assign(
+                      su,
+                      { usage_evidence: mergeUsageEvidence(su, extracted) },
+                      mergeCacheCreationFields(su, extracted)
+                    );
+                    if (eu.prompt_tokens > 0) su.prompt_tokens = eu.prompt_tokens;
+                    if (eu.completion_tokens > 0) su.completion_tokens = eu.completion_tokens;
+                    if (eu.total_tokens > 0) su.total_tokens = eu.total_tokens;
+                    if (eu.input_tokens > 0) su.input_tokens = eu.input_tokens;
+                    if (eu.output_tokens > 0) su.output_tokens = eu.output_tokens;
+                    if (eu.cache_read_input_tokens !== undefined)
+                      su.cache_read_input_tokens = eu.cache_read_input_tokens;
+                    if (eu.cache_creation_input_tokens !== undefined)
+                      su.cache_creation_input_tokens = eu.cache_creation_input_tokens;
+                    if (eu.cache_evidence === "invalid") {
+                      delete su.cached_tokens;
+                    } else if (eu.cached_tokens !== undefined) {
+                      su.cached_tokens = eu.cached_tokens;
+                    }
+                    if (eu.cache_evidence !== undefined) su.cache_evidence = eu.cache_evidence;
+                    if (eu.reasoning_tokens > 0) su.reasoning_tokens = eu.reasoning_tokens;
+                  }
+                }
 
-              // Log OpenAI intermediate chunks
-              for (const item of getOpenAIIntermediateChunks(translated)) {
-                const openaiOutput = formatSSE(item, FORMATS.OPENAI);
-                reqLogger?.appendOpenAIChunk?.(openaiOutput);
-              }
+                // #18600 — restore aliases before translation on the flush-path
+                // partial buffer too (same seam as the main translate loop).
+                if (
+                  targetFormat === FORMATS.OPENAI_RESPONSES &&
+                  typeof (parsed as JsonRecord).type === "string"
+                ) {
+                  restoreResponsesToolNames(
+                    parsed as JsonRecord,
+                    responsesToolAliasMap,
+                    requestToolIdentityMap
+                  );
+                }
+                const translated = translateResponse(targetFormat, sourceFormat, parsed, state);
+                if (state?.cacheEvidence !== lastPropagatedCacheEvidence) {
+                  usage = { ...usage, cache_evidence: state?.cacheEvidence };
+                  lastPropagatedCacheEvidence = state?.cacheEvidence;
+                }
 
-              if (translated?.length > 0) {
-                for (const item of translated) {
-                  emitTranslatedClientItem(controller, item);
+                // Log OpenAI intermediate chunks
+                for (const item of getOpenAIIntermediateChunks(translated)) {
+                  const openaiOutput = formatSSE(item, FORMATS.OPENAI);
+                  reqLogger?.appendOpenAIChunk?.(openaiOutput);
+                }
+
+                if (translated?.length > 0) {
+                  for (const item of translated) {
+                    emitTranslatedClientItem(controller, item);
+                  }
                 }
               }
             }
@@ -3943,6 +3955,7 @@ export function createSSEStream(options: StreamOptions = {}) {
               outcomeRecorded = true;
               onComplete({
                 status: 200,
+                upstreamTerminalObserved: upstreamTerminal.wasObserved(),
                 usage: accountingUsage,
                 cacheEvidence: state?.cacheEvidence,
                 responseBody,
