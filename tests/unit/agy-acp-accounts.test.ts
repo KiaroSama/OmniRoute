@@ -19,6 +19,7 @@ const core = await import("../../src/lib/db/core.ts");
 const providersDb = await import("../../src/lib/db/providers.ts");
 const { persistAgyAcpConnection } = await import("../../src/lib/oauth/utils/agyAcpAccounts.ts");
 const { AgyAuthFileError } = await import("../../src/lib/oauth/utils/agyAuthImport.ts");
+const { homeIdOfAuth, homeOf } = await import("../../open-sse/services/agyCliPlatform.ts");
 
 const HOME_ID = "abcdef0123456789";
 
@@ -130,30 +131,66 @@ test("a refused create removes the home the CLI signed in to", async () => {
   }
 });
 
-test("a priority update failure after insertion preserves the registered home", async () => {
+test("an error after the connection commits preserves the registered home", async (t) => {
   const homeId = "abcdeabcde12345";
-  const { homeIdOfAuth, homeOf } = await import("../../open-sse/services/agyCliPlatform.ts");
   const home = homeOf(homeId);
   assert.ok(home);
   fs.mkdirSync(home, { recursive: true });
 
   const db = core.getDbInstance();
-  db.exec(`
-    CREATE TEMP TRIGGER fail_acp_priority_update BEFORE UPDATE OF priority ON provider_connections
-    WHEN NEW.provider = 'agy-acp'
-    BEGIN SELECT RAISE(FAIL, 'test priority update failed'); END
-  `);
+  const transaction = db.transaction.bind(db);
+  const writeError = new Error("test connection write confirmation failed");
+  const transactionMock = t.mock.method(db, "transaction", (callback: () => unknown) => {
+    const write = transaction(callback);
+    return () => {
+      write();
+      throw writeError;
+    };
+  });
   try {
     await assert.rejects(
       persistAgyAcpConnection({ homeId, email: "partial-storage@example.test" }),
-      /test priority update failed/
+      writeError
     );
-    const rows = await providersDb.getRawProviderConnections({ provider: "agy-acp" });
-    assert.ok(rows.some((row) => homeIdOfAuth(row) === homeId));
-    assert.ok(fs.existsSync(home));
   } finally {
-    db.exec("DROP TRIGGER fail_acp_priority_update");
+    transactionMock.mock.restore();
   }
+
+  const rows = await providersDb.getRawProviderConnections({ provider: "agy-acp" });
+  assert.ok(rows.some((row) => homeIdOfAuth(row) === homeId));
+  assert.ok(fs.existsSync(home));
+});
+
+test("a rolled-back connection write removes its unreferenced home", async (t) => {
+  const homeId = "fffaaa12345beef";
+  const home = homeOf(homeId);
+  assert.ok(home);
+  fs.mkdirSync(home, { recursive: true });
+
+  const db = core.getDbInstance();
+  const transaction = db.transaction.bind(db);
+  const writeError = new Error("test connection transaction failed");
+  const transactionMock = t.mock.method(db, "transaction", (callback: () => unknown) =>
+    transaction(() => {
+      callback();
+      throw writeError;
+    })
+  );
+  try {
+    await assert.rejects(
+      persistAgyAcpConnection({ homeId, email: "rolled-back-storage@example.test" }),
+      writeError
+    );
+  } finally {
+    transactionMock.mock.restore();
+  }
+
+  const rows = await providersDb.getRawProviderConnections({ provider: "agy-acp" });
+  assert.equal(
+    rows.some((row) => homeIdOfAuth(row) === homeId),
+    false
+  );
+  assert.equal(fs.existsSync(home), false);
 });
 
 test("native quota refresh requires trusted local access", async () => {

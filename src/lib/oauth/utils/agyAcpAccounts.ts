@@ -33,9 +33,9 @@ export type CreateAgyAcpConnectionOptions = {
 /**
  * Create the connection, or remove the sign-in's home and rethrow.
  *
- * The CLI already signed in under this home. The insert can commit before
- * priority updates finish, so check the live database before removing it.
- * Preserve the home if the database cannot confirm that it is unreferenced.
+ * The CLI signs in before the database records the account. A write error can
+ * leave the row committed. Check whether a row still references the home before
+ * removing it, and keep it when the database cannot answer.
  */
 export async function persistAgyAcpConnection(
   options: CreateAgyAcpConnectionOptions
