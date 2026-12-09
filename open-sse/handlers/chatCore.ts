@@ -2870,7 +2870,9 @@ async function handleChatCoreInner({
       outputBudget.availableOutputTokens
     ),
   });
+  const cachePrincipalId = apiKeyInfo?.id ? String(apiKeyInfo.id) : null;
   const attemptPreparation = {
+    cachePrincipalId,
     clientRawRequest,
     getExecutionCredentials,
     isOpencodeClient,
@@ -3012,7 +3014,6 @@ async function handleChatCoreInner({
   const executeProviderRequestDeps = {
     ...attemptPreparation,
     preparedAttempt,
-    cachePrincipalId,
     agentGoalPolicy,
     agyConversationId: agyConversationScope(provider, apiKeyInfo?.id, antigravitySessionKey),
     assertManagedLeaseFence,
