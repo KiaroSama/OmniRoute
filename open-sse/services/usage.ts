@@ -45,6 +45,7 @@ import { isAgyAcpConnection } from "./agyTransport.ts";
 import { getCursorUsage } from "./usage/cursor.ts";
 import { getKimiUsage } from "./usage/kimi.ts";
 import { getCodexUsage } from "./usage/codex.ts";
+import { getCodexAppServerUsage, isCodexAppServerQuotaConnection } from "./usage/codexAppServer.ts";
 import { getClaudeUsage, getClaudePlanLabel } from "./usage/claude.ts";
 // Re-exported for the quota saturation cache, which dates Claude plan-window readings.
 export { getClaudeUsageEndpointReadAt } from "./usage/claude.ts";
@@ -190,7 +191,12 @@ export async function getUsageForProvider(
       return await getClaudeUsage(accessToken, id || "", {
         forceRefresh: options.forceRefresh === true,
       });
+    case "codex-app-server":
+      return await getCodexAppServerUsage(providerSpecificData);
     case "codex":
+      if (isCodexAppServerQuotaConnection(connection)) {
+        return await getCodexAppServerUsage(providerSpecificData);
+      }
       // The Codex leaf gates at the actual fetch boundary, after proxy
       // resolution, so lazy setup cannot consume part of the spacing interval.
       return await getCodexUsage(accessToken, providerSpecificData, id || "");
