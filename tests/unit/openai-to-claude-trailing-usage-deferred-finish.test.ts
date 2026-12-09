@@ -374,6 +374,24 @@ const CACHE_READ_CASES: Array<[name: string, details: Record<string, unknown>, e
     ["Chat explicit zero", { prompt_tokens_details: { cached_tokens: 0 } }, 0],
     ["Responses detail explicit zero", { input_tokens_details: { cached_tokens: 0 } }, 0],
     ["flat Claude-compatible explicit zero", { cache_read_input_tokens: 0 }, 0],
+    ["flat legacy zero", { cached_tokens: 0 }, 0],
+    ["flat legacy positive numeric string", { cached_tokens: "20" }, 20],
+    [
+      "flat legacy positive before Responses detail",
+      { cached_tokens: 20, input_tokens_details: { cached_tokens: 7 } },
+      20,
+    ],
+    [
+      "Chat detail zero allows a positive flat counter",
+      { prompt_tokens_details: { cached_tokens: 0 }, cached_tokens: 20 },
+      20,
+    ],
+    ["legacy numeric-string zero is not measured", { cached_tokens: "0" }],
+    [
+      "legacy numeric-string zero falls through",
+      { cached_tokens: "0", cache_read_input_tokens: 20 },
+      20,
+    ],
     ["positive count", { prompt_tokens_details: { cached_tokens: 43264 } }, 43264],
     [
       "flat Chat positive takes precedence over Responses and Claude aliases",
@@ -476,4 +494,19 @@ test("later chunks without usage retain an explicit cache-read zero", () => {
     output_tokens: 7,
     cache_read_input_tokens: 0,
   });
+});
+
+test("shared cache-read evidence bounds the count on both wires", () => {
+  const usage = { prompt_tokens: 100, completion_tokens: 7, cached_tokens: 101 };
+  const expected = { input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 100 };
+  const state = createState();
+  collectEvents([{ choices: [], usage }], state);
+  assert.deepEqual(state.usage, expected);
+
+  const response = translateNonStreamingResponse(
+    { choices: [{ message: { content: "OK" }, finish_reason: "stop" }], usage },
+    FORMATS.OPENAI,
+    FORMATS.CLAUDE
+  );
+  assert.deepEqual(response.usage, expected);
 });

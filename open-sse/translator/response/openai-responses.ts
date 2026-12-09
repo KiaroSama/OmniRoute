@@ -47,8 +47,8 @@ import {
 import { logger } from "../../utils/logger.ts";
 import { plaintextCollaborationFields } from "./openai-responses/collaborationPlaintextMarker.ts";
 import { resolveLocalToolCallIndex } from "./openai-responses/toolCallLocalIndex.ts";
-import { positiveReportedTotal } from "../../utils/reportedCounter.ts";
 import { readCacheReadCounter } from "../../utils/usageEvidence.ts";
+import { positiveReportedTotal } from "../../utils/reportedCounter.ts";
 import {
   drainOpenToolCallArgs,
   synthesizeCompletedToolItem,

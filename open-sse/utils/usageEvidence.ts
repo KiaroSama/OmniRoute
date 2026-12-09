@@ -91,24 +91,6 @@ export function readCacheReadCounter(value: unknown, ...aliases: unknown[]): num
   );
 }
 
-// Numeric strings are accepted for legacy Chat cache hits. A string zero in
-// those aliases does not establish that the provider measured a miss.
-function legacyPositiveCacheRead(value: unknown): unknown {
-  return typeof value === "string" && value.trim() && Number(value) === 0 ? undefined : value;
-}
-
-/** Keep JSON and streaming Chat-to-Claude alias order on the same basis. */
-export function readChatClaudeCacheReadCounter(value: unknown): number | null {
-  const usage = record(value);
-  return readCacheReadCounter(
-    usage,
-    legacyPositiveCacheRead(record(usage.prompt_tokens_details).cached_tokens),
-    legacyPositiveCacheRead(usage.cached_tokens),
-    record(usage.input_tokens_details).cached_tokens,
-    usage.cache_read_input_tokens
-  );
-}
-
 function cacheEvidence(value: unknown): Pick<UsageEvidence, "cacheRead" | "cacheCreation"> {
   const u = record(value),
     p = record(u.prompt_tokens_details),
