@@ -1,4 +1,7 @@
-import { AsyncLocalStorage } from "node:async_hooks";
+export {
+  isUniversalOrchestrationActive,
+  withinUniversalOrchestration,
+} from "./universalOrchestrationScope.ts";
 
 export const AGY_NATIVE_ORCHESTRATOR_UNAVAILABLE = "agy_native_orchestrator_unavailable";
 
@@ -30,7 +33,6 @@ const ENTERPRISE_ORCHESTRATOR = "gemini-pro-orchestrator";
 const NATIVE_MODEL_VARIANT = /^gemini-pro-orchestrator-[a-z][a-z0-9-]{0,40}$/;
 const ORCHESTRATOR_NAME =
   /^(?:antigravity |gemini pro )?orchestrator(?: \([a-z0-9 -]{1,24}\)){0,2}$/i;
-const universalOrchestration = new AsyncLocalStorage<boolean>();
 
 export function agyNativeOrchestrator(
   id: string,
@@ -41,13 +43,4 @@ export function agyNativeOrchestrator(
   return NATIVE_MODEL_VARIANT.test(model) || (name && ORCHESTRATOR_NAME.test(name.trim()))
     ? "provider-defaults"
     : null;
-}
-
-/** Runtime-only scope, never read from a request body or a header. */
-export function withinUniversalOrchestration<T>(run: () => T): T {
-  return universalOrchestration.run(true, run);
-}
-
-export function isUniversalOrchestrationActive(): boolean {
-  return universalOrchestration.getStore() === true;
 }
