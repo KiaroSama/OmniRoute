@@ -1837,6 +1837,7 @@ async function handleChatCoreInner({
             const { isCachingProvider, hasCacheControl } = detectCachingContext(body, cacheCtx);
             const outputStyleOptions = {
               autoClarity: config.cavemanOutputMode?.autoClarity,
+              cacheStableDecision: config.cavemanOutputMode?.cacheStableDecision === true,
               preserveCachePrefix: isCachingProvider || hasCacheControl,
               sourceFormat,
             };
