@@ -3010,7 +3010,6 @@ async function handleChatCoreInner({
     : null;
 
   const { toolDisclosure } = attemptPreparation;
-  const cachePrincipalId = apiKeyInfo?.id ? String(apiKeyInfo.id) : null;
   const executeProviderRequestDeps = {
     ...attemptPreparation,
     preparedAttempt,
