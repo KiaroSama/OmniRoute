@@ -2,9 +2,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 
 import { recordOrchestrationAttempt } from "./combo/decisionTrace.ts";
-import { withinUniversalOrchestration } from "./universalOrchestrationScope.ts";
+import type { OrchestrationReasoning } from "./combo/orchestrationRoles.ts";
 import { OrchestrationLimitError } from "./orchestrationLimitError.ts";
-export { OrchestrationLimitError } from "./orchestrationLimitError.ts";
+import { captureSharedAttemptUsage } from "./sharedOrchestrationDispatch.ts";
+import { withinUniversalOrchestration } from "./universalOrchestrationScope.ts";
+
+export { OrchestrationLimitError };
 
 export type OrchestrationLimits = {
   maxUpstreamCalls?: number;
@@ -17,6 +20,7 @@ export type OrchestrationPhase = {
   phase: "plan" | "execute" | "finalize" | "review" | "revise";
   target: string;
   requestedEffort?: string;
+  profileReasoning?: OrchestrationReasoning;
   fallbackReason?: string;
 };
 
@@ -104,6 +108,10 @@ function safeField(value: string): string {
 
 export function orchestrationRequestActive(): boolean {
   return requests.getStore() !== undefined;
+}
+
+export function currentOrchestrationPhase(): OrchestrationPhase | undefined {
+  return requests.getStore()?.phase;
 }
 
 export function currentOrchestrationInvocationId(): string | undefined {
@@ -371,7 +379,9 @@ export function captureOrchestrationUsage(
 ): (usage: unknown, status: number, reportedServiceTier?: string | null) => void {
   const scope = requests.getStore();
   let selected = scope && responseAttempt(response, scope.budget);
+  const recordSharedUsage = captureSharedAttemptUsage();
   return (value, status, reportedServiceTier) => {
+    recordSharedUsage(value, status, reportedServiceTier);
     selected ??= scope?.call?.selected;
     if (!selected || selected.attempt.reportedUsage !== null) return;
     const { attempt, destination, budget, priceUsage } = selected;

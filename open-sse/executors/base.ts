@@ -1,5 +1,7 @@
 import { OrchestrationLimitError } from "../services/orchestrationLimitError.ts";
 import { orchestrationRequestActive } from "../services/orchestrationRequest.ts";
+import { currentAgentRequestContext } from "../services/agentRequestContext.ts";
+import { readSerializedProfileEffort } from "../services/orchestration/profileEffortWire.ts";
 import { readOrchestrationOutputLimit } from "../services/orchestration/wireOutputLimit.ts";
 import type { ModelAvailabilityDispatch } from "../utils/modelAvailabilityTypes.ts";
 import {
@@ -1077,8 +1079,9 @@ export class BaseExecutor {
             ? { ...requestOptions, signal: combinedSignal }
             : requestOptions;
 
+          const profile = currentAgentRequestContext();
           const observedBody =
-            orchestrationRequestActive() && typeof requestOptions.body === "string"
+            (profile || orchestrationRequestActive()) && typeof requestOptions.body === "string"
               ? parseSerializedBody(requestOptions.body)
               : serializedBody;
           try {
@@ -1101,6 +1104,13 @@ export class BaseExecutor {
                       connectionId: requestCredentials?.connectionId ?? null,
                       endpoint: "unknown",
                       wireMaxOutputTokens: readOrchestrationOutputLimit(observedBody),
+                      ...(profile && {
+                        serializedEffort: readSerializedProfileEffort(
+                          this.provider,
+                          model,
+                          observedBody
+                        ),
+                      }),
                     },
                     () => {
                       const dispatch = () =>

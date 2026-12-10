@@ -1,5 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { OrchestrationLimitError } from "../../open-sse/services/orchestrationLimitError.ts";
+import {
+  createPreparedRequestLogger,
+  runWithCapture,
+} from "../../open-sse/utils/providerRequestLogging.ts";
+import {
+  observeProviderHttpSend,
+  selectHttpResponse,
+} from "../../open-sse/utils/providerHttpAttempts.ts";
+import {
+  bindAgentRequestContext,
+  runWithAgentRequestContext,
+} from "../../open-sse/services/agentRequestContext.ts";
 
 import {
   sendAntigravityRequest,
@@ -17,7 +30,6 @@ import {
 } from "../../open-sse/services/antigravityVersion.ts";
 import { dispatchOrchestrationProvider } from "../../open-sse/handlers/chatCore/orchestrationDispatch.ts";
 import {
-  OrchestrationLimitError,
   runWithOrchestrationPhase,
   runWithOrchestrationRequest,
 } from "../../open-sse/services/orchestrationRequest.ts";
@@ -266,4 +278,151 @@ test("Antigravity reactive re-resolution refuses an expensive actual retry befor
     __resetReactiveModelSyncForTests();
     await setMitmAliasAll("antigravity", {});
   }
+});
+
+test("Antigravity’s actual wire session follows the opted-in actor and serving account", async (t) => {
+  const observed: Array<{ sessionId: string }> = [];
+  t.mock.method(globalThis, "fetch", async (_url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    observed.push(body.request);
+    return new Response(
+      'data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}\n\n',
+      { status: 200, headers: { "Content-Type": "text/event-stream" } }
+    );
+  });
+  const model = "gemini-4-neon-low";
+  const contents = [{ role: "user", parts: [{ text: "Same turn" }] }];
+  const body = {
+    model,
+    project: "fixture-project",
+    request: { contents, sessionId: "account-wide", generationConfig: { maxOutputTokens: 512 } },
+  };
+  async function send(actorRef: string, connectionId: string, requestId: string) {
+    const result = await runWithAgentRequestContext(() => {
+      bindAgentRequestContext({
+        namespaceRef: "fixture-key",
+        conversationRef: "same-conversation",
+        actorRef,
+        requestId,
+        parentActorRef: null,
+        requestClass: "subagent",
+        profileId: "fixture-profile",
+        profileRevision: 1,
+        ownerMode: "native",
+        scopeId: null,
+        requestedRoute: model,
+        admission: null,
+      });
+      return sendAntigravityRequest(
+        "antigravity",
+        "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+        model,
+        { "Content-Type": "application/json" },
+        body,
+        { connectionId, projectId: "fixture-project" },
+        true,
+        null,
+        { debug() {}, info() {}, warn() {}, error() {} },
+        0,
+        { value: 0 },
+        requestId
+      );
+    });
+    assert.equal(result.response.status, 200);
+    await result.response.text();
+  }
+
+  await send("actor-a", "account-a", "request-1");
+  await send("actor-a", "account-a", "request-2");
+  await send("actor-b", "account-a", "request-3");
+  await send("actor-a", "account-b", "request-4");
+  assert.equal(observed[0].sessionId, observed[1].sessionId);
+  assert.equal(
+    new Set([observed[0].sessionId, observed[2].sessionId, observed[3].sessionId]).size,
+    3
+  );
+  for (const request of observed) {
+    assert.deepEqual(request, { ...body.request, sessionId: request.sessionId });
+    assert.notEqual(request.sessionId, "account-wide");
+  }
+});
+
+test("a gateway admission failure during a credit retry is not reported as exhausted credits", async (t) => {
+  const failure = new OrchestrationLimitError(
+    429,
+    "shared_orchestration_call_limit",
+    "Scope is exhausted"
+  );
+  t.mock.method(globalThis, "fetch", async () => {
+    throw failure;
+  });
+  await assert.rejects(
+    tryCreditsRetry(
+      "antigravity",
+      "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+      { "Content-Type": "application/json" },
+      { model: "gemini-4-neon-low", request: { contents: [] } },
+      { connectionId: "fixture-account", projectId: "fixture-project" },
+      true,
+      null,
+      { debug() {}, info() {}, warn() {}, error() {} },
+      "fixture-account",
+      () => assert.fail("credits state should not change for local admission failures"),
+      { value: 0 },
+      "fixture-credit-retry"
+    ),
+    (error) => error === failure
+  );
+});
+
+test("the credits retry’s replacement Response retains the selected physical send", async (t) => {
+  const capture = createPreparedRequestLogger(
+    { logTargetRequest() {} },
+    {
+      id: "credit-selection-fixture",
+      model: "gemini-4-neon-low",
+      provider: "antigravity",
+      connectionId: "fixture-account",
+    }
+  );
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async () =>
+      new Response(
+        'data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}\n\n',
+        { status: 200, headers: { "Content-Type": "text/event-stream" } }
+      )
+  );
+
+  await runWithCapture(capture, async () => {
+    await observeProviderHttpSend(
+      {
+        provider: "antigravity",
+        model: "gemini-4-neon-low",
+        connectionId: "fixture-account",
+        endpoint: "antigravity_generate",
+      },
+      async () => new Response(null, { status: 429 })
+    );
+    const retry = await tryCreditsRetry(
+      "antigravity",
+      "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+      { "Content-Type": "application/json" },
+      { model: "gemini-4-neon-low", request: { contents: [] } },
+      { projectId: "fixture-project", connectionId: "fixture-account" },
+      false,
+      null,
+      { debug() {}, info() {}, warn() {}, error() {} },
+      "fixture-account",
+      () => {},
+      { value: 1 },
+      "credit-selection-fixture"
+    );
+    assert.ok(retry);
+    const selection = selectHttpResponse(retry.response);
+    assert.equal(selection?.current?.record.ordinal, 2);
+    assert.equal(selection?.current?.record.id, retry.upstreamHttpSelection?.current?.record.id);
+    assert.match(await retry.response.text(), /"text":"ok"/);
+  });
 });

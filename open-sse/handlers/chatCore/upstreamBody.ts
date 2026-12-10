@@ -31,6 +31,14 @@ import { stripInternalBodyFields } from "../../config/cliFingerprints.ts";
 import { readBodyReasoningEffort } from "../../executors/base/reasoningEffort.ts";
 import { sanitizeRequestForResolvedTarget } from "../../services/targetRequestSanitizer.ts";
 import { getForcedReasoningEffort } from "../../utils/reasoningRuleContext.ts";
+import { currentAgentRequestContext } from "../../services/agentRequestContext.ts";
+import { currentOrchestrationPhase } from "../../services/orchestrationRequest.ts";
+import { deriveProfileCacheScope } from "../../services/orchestration/profileCacheScope.ts";
+import {
+  assertProfilePreparedEffort,
+  type ProfileEffortResolution,
+} from "../../services/orchestration/profileEffort.ts";
+import { readSerializedProfileEffort } from "../../services/orchestration/profileEffortWire.ts";
 import { resolveReasoningControl } from "../../utils/reasoningControl.ts";
 import { getModelSpec, normalizeThinkingForModel } from "@/shared/constants/modelSpecs.ts";
 import {
@@ -406,6 +414,7 @@ type PrepareUpstreamBodyOptions = {
   defaultThinkingEffort?: string | null;
   modelServiceTier?: ModelServiceTierSelection;
   requestedUnavailableGeminiWebEffort?: boolean;
+  profileEffort?: ProfileEffortResolution;
   bypassDefaultToolLimit?: boolean;
   isOpencodeClient?: boolean;
   /** Raw (pre-translation) request body — turn-scoped signals for adaptive effort (#13448). */
@@ -505,7 +514,7 @@ function maybeApplyCheaperInferenceDefaultThinking(
   opts: PrepareUpstreamBodyOptions,
   shouldDefaultThinking: boolean
 ): void {
-  if (!shouldDefaultThinking) return;
+  if (!shouldDefaultThinking || opts.profileEffort) return;
 
   const { modelToCall } = opts;
   const isOriginModel = modelToCall === opts.originModel;
@@ -516,6 +525,37 @@ function maybeApplyCheaperInferenceDefaultThinking(
     isOriginModel ? opts.defaultThinkingEffort : undefined
   );
   applyClaudeDefaultThinking(body, effortBody, modelToCall);
+}
+
+function applyAttemptReasoningDefaults(
+  bodyToSend: Body,
+  opts: PrepareUpstreamBodyOptions,
+  hadExplicitReasoning: boolean,
+  hasExplicitTemplateReasoning: boolean
+): Body {
+  if (opts.profileEffort) return bodyToSend;
+  const { targetFormat, modelToCall, provider } = opts;
+  if (targetFormat === FORMATS.OPENAI && !hadExplicitReasoning) {
+    const isOriginModel = modelToCall === opts.originModel;
+    bodyToSend = applyDefaultReasoningEffort(
+      bodyToSend,
+      modelToCall,
+      isOriginModel ? opts.resolvedThinkingEffort : undefined,
+      isOriginModel ? opts.defaultThinkingEffort : undefined
+    );
+  }
+  // Resolve automatic effort per attempt before provider/model effort clamping.
+  if (!hasExplicitTemplateReasoning) {
+    bodyToSend = wireAdaptiveEffort(bodyToSend, {
+      rawBody: opts.rawBody as Parameters<typeof wireAdaptiveEffort>[1]["rawBody"],
+      clientRawRequest: opts.clientRawRequest,
+      targetFormat,
+      provider,
+      model: modelToCall,
+      codexThinking: opts.credentials?.providerSpecificData?._omnirouteCodexThinking,
+    });
+  }
+  return bodyToSend;
 }
 
 function normalizeAttemptBody(opts: PrepareUpstreamBodyOptions): Body {
@@ -555,26 +595,12 @@ function normalizeAttemptBody(opts: PrepareUpstreamBodyOptions): Body {
   bodyToSend = normalizeClaudeDisabledThinkingEffort(bodyToSend, modelToCall, provider);
   bodyToSend = normalizeClaudeHaikuConstraints(bodyToSend, modelToCall);
   bodyToSend = applyOpenAiGpt62Selector(bodyToSend, opts);
-  if (targetFormat === FORMATS.OPENAI && !hadExplicitReasoning) {
-    const isOriginModel = modelToCall === opts.originModel;
-    bodyToSend = applyDefaultReasoningEffort(
-      bodyToSend,
-      modelToCall,
-      isOriginModel ? opts.resolvedThinkingEffort : undefined,
-      isOriginModel ? opts.defaultThinkingEffort : undefined
-    );
-  }
-  // Resolve automatic effort per attempt before provider/model effort clamping.
-  if (!hasExplicitTemplateReasoning) {
-    bodyToSend = wireAdaptiveEffort(bodyToSend, {
-      rawBody: opts.rawBody as Parameters<typeof wireAdaptiveEffort>[1]["rawBody"],
-      clientRawRequest: opts.clientRawRequest,
-      targetFormat,
-      provider,
-      model: modelToCall,
-      codexThinking: opts.credentials?.providerSpecificData?._omnirouteCodexThinking,
-    });
-  }
+  bodyToSend = applyAttemptReasoningDefaults(
+    bodyToSend,
+    opts,
+    hadExplicitReasoning,
+    hasExplicitTemplateReasoning
+  );
   if (provider === "xiaomi-mimo") bodyToSend = normalizeMimoThinking(bodyToSend);
   if (isOpencodeGoProvider(provider)) bodyToSend = stripBooleanReasoning(bodyToSend);
   const { strippedParams } = stripUnsupportedParams(
@@ -608,7 +634,7 @@ function applyAttemptModelModifiers(opts: PrepareUpstreamBodyOptions): Body {
     modelServiceTier,
     credentials?.providerSpecificData
   );
-  if (getForcedReasoningEffort(credentials)) return withTier;
+  if (opts.profileEffort || getForcedReasoningEffort(credentials)) return withTier;
   return applyModelReasoningEffort(withTier, modelServiceTier.effort, targetFormat);
 }
 
@@ -623,6 +649,20 @@ function codexThreadScopeOwnsCacheKey(
   return (
     provider === "codex" &&
     getCodexPromptCacheKeyScope(credentials?.providerSpecificData) === "thread"
+  );
+}
+
+function preparedCachePrincipalId(body: Body, opts: PrepareUpstreamBodyOptions, model: string) {
+  const actor = currentAgentRequestContext();
+  if (!actor) return opts.cachePrincipalId;
+  const provider = opts.provider ?? "";
+  const connection = opts.credentials?.connectionId;
+  return deriveProfileCacheScope(
+    actor,
+    currentOrchestrationPhase(),
+    { provider, model, connectionId: typeof connection === "string" ? connection : null },
+    body,
+    readSerializedProfileEffort(provider, model, body)
   );
 }
 
@@ -643,7 +683,7 @@ function applyPreparedSessionCacheKey(
     return applySessionPromptCacheKey(bodyToSend, {
       rawBody: opts.rawBody,
       headers: opts.clientRawRequest?.headers,
-      principalId: opts.cachePrincipalId,
+      principalId: preparedCachePrincipalId(bodyToSend, opts, finalWireModel),
       provider,
       connectionId: credentials?.connectionId,
       model: finalWireModel,
@@ -732,6 +772,14 @@ export async function prepareUpstreamBody(opts: PrepareUpstreamBodyOptions): Pro
       opts.translatedBody,
       opts.requestedUnavailableGeminiWebEffort === true,
       payloadRuleResult.applied
+    );
+  }
+  if (opts.profileEffort) {
+    assertProfilePreparedEffort(
+      opts.profileEffort,
+      { provider, model: finalWireModel },
+      bodyToSend,
+      opts.originModel
     );
   }
   bodyToSend = defaultImageDetail(bodyToSend, isOpencodeClient);

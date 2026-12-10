@@ -1,9 +1,13 @@
 import { readOrchestrationOutputLimit } from "../../services/orchestration/wireOutputLimit.ts";
 import { capMaxOutputTokens } from "../../services/modelCapabilities.ts";
 import {
+  currentOrchestrationPhase,
   orchestrationRequestActive,
   runWithOrchestrationProvider,
 } from "../../services/orchestrationRequest.ts";
+import { currentAgentRequestContext } from "../../services/agentRequestContext.ts";
+import { dispatchSharedOrchestration } from "../../services/sharedOrchestrationDispatch.ts";
+import type { ProfileEffortResolution } from "../../services/orchestration/profileEffort.ts";
 import { resolveEffectiveServiceTier, type EffectiveServiceTier } from "./serviceTier.ts";
 
 function record(value: unknown): Record<string, unknown> {
@@ -38,7 +42,7 @@ function reasoningEffort(body: Record<string, unknown>): string | null {
   return typeof value === "string" ? value.toLowerCase() : null;
 }
 
-export function dispatchOrchestrationProvider<T>(
+export function dispatchOrchestrationProvider<T extends Response | { response: Response }>(
   target: {
     provider: string;
     model: string;
@@ -46,13 +50,18 @@ export function dispatchOrchestrationProvider<T>(
     body: unknown;
     providerSpecificData?: unknown;
     apiKeyServiceTier?: EffectiveServiceTier | null;
+    effort?: ProfileEffortResolution | null;
   },
   pricing: OrchestrationPricing,
-  execute: () => Promise<T>
+  execute: (signal?: AbortSignal) => Promise<T>,
+  signal?: AbortSignal
 ): Promise<T> {
-  if (!orchestrationRequestActive()) return execute();
+  const orchestration = orchestrationRequestActive();
+  const shared = signal && currentAgentRequestContext();
+  if (!orchestration && !shared) return execute(signal);
   const { provider, model, connectionId } = target;
   const body = record(target.body);
+  const initialAttempt = { provider, model, connectionId, effectiveEffort: reasoningEffort(body) };
   const serviceTierFor = (destination: Pick<typeof target, "provider" | "model">) => {
     const sameProvider = destination.provider === provider;
     return (
@@ -65,24 +74,47 @@ export function dispatchOrchestrationProvider<T>(
       )
     );
   };
-  return runWithOrchestrationProvider(
-    { provider, model, connectionId, effectiveEffort: reasoningEffort(body) },
-    (destination) =>
-      pricing.estimate(
-        destination.provider,
-        destination.model,
-        body,
-        destination.wireMaxOutputTokens ??
-          capMaxOutputTokens(destination, readOrchestrationOutputLimit(body)),
-        serviceTierFor(destination)
-      ),
-    (destination, usage, reportedTier) =>
-      pricing.reconcile(
-        destination.provider,
-        destination.model,
-        usage,
-        reportedTier ?? serviceTierFor(destination)
-      ),
-    execute
-  );
+  const estimate = (
+    destination: Pick<typeof target, "provider" | "model"> & { wireMaxOutputTokens?: number }
+  ) =>
+    pricing.estimate(
+      destination.provider,
+      destination.model,
+      body,
+      destination.wireMaxOutputTokens ??
+        capMaxOutputTokens(destination, readOrchestrationOutputLimit(body)),
+      serviceTierFor(destination)
+    );
+  const reconcile = (
+    destination: Pick<typeof target, "provider" | "model">,
+    usage: Record<string, unknown>,
+    reportedTier?: string | null
+  ) =>
+    pricing.reconcile(
+      destination.provider,
+      destination.model,
+      usage,
+      reportedTier ?? serviceTierFor(destination)
+    );
+  const phase = currentOrchestrationPhase();
+  const dispatch = () =>
+    shared && signal
+      ? dispatchSharedOrchestration(
+          {
+            ...initialAttempt,
+            effort: target.effort,
+            antigravityGeminiImplicit:
+              record(target.providerSpecificData).geminiPromptCacheMode === "implicit",
+            role: phase?.role,
+            phase: phase?.phase,
+            target: phase?.target,
+          },
+          { estimate, reconcile },
+          signal,
+          execute
+        )
+      : execute(signal);
+  return orchestration
+    ? runWithOrchestrationProvider(initialAttempt, estimate, reconcile, dispatch)
+    : dispatch();
 }
