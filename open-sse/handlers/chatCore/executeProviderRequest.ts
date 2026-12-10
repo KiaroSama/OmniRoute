@@ -92,6 +92,10 @@ import { buildContinuationLogHooks } from "./recoveryTraceLogging.ts";
 import { formatStreamRecoveryRetryWarning } from "./streamErrorResult.ts";
 import { injectSystemPromptPostTranslation } from "../../services/systemPrompt.ts";
 import type { ToolDisclosureConfig } from "../../utils/toolDisclosure.ts";
+import {
+  joinSharedFirstOutput,
+  observeUpstreamFirstOutput,
+} from "../../services/combo/nonStreamFirstOutput.ts";
 import type { ModelServiceTierSelection } from "../../utils/modelServiceTier.ts";
 import { readComboDispatchFlags } from "../../services/combo/reasoningCheckpoint.ts";
 
@@ -198,6 +202,8 @@ export type ExecuteProviderRequestDeps = {
   };
   upstreamStream: boolean;
   userAgent: string | undefined;
+  /** Combo per-target timer hook: called once when a non-streamed answer starts arriving. */
+  onUpstreamFirstOutput?: (() => void) | null;
 };
 
 type PrepareAttemptDeps = Pick<
@@ -306,6 +312,7 @@ export async function executeProviderRequest(
     translatedBody,
     upstreamStream,
     userAgent: _userAgent,
+    onUpstreamFirstOutput,
   } = deps;
   const body = rawBody;
   // The combo marked this attempt: it resumes a cut at its next target, so the same-target
@@ -338,7 +345,11 @@ export async function executeProviderRequest(
   };
   const preparedAttempt = deps.preparedAttempt;
   deps.preparedAttempt = undefined;
-  const execute = async () => {
+  // `firstOutput` hears this execution's first output: the caller's own hook, or the fan-out of
+  // a shared (deduplicated) execution.
+  const execute = async (firstOutput: (() => void) | null = onUpstreamFirstOutput ?? null) => {
+    // Body preparation lives in chatCore/upstreamBody.ts; a gemini-web attempt prepared by the
+    // caller is reused as-is instead of recomputing the same body.
     let bodyToSend =
       preparedAttempt?.model === modelToCall && preparedAttempt.translatedBody === translatedBody
         ? preparedAttempt.body
@@ -884,7 +895,9 @@ export async function executeProviderRequest(
       let payload: string;
       try {
         payload = await readNonStreamingResponseBody(
-          rawResult.response,
+          firstOutput
+            ? observeUpstreamFirstOutput(rawResult.response, firstOutput)
+            : rawResult.response,
           contentType,
           upstreamStream
         );
@@ -943,11 +956,18 @@ export async function executeProviderRequest(
     // shared promise rejects with its abort. A joiner whose own client is still connected must
     // not inherit it: it runs its own call once, outside the dedup map.
     let dedupResult;
+    // Every caller that shares this execution has its own combo timer; each one hears the
+    // shared first output (nonStreamFirstOutput.ts SharedFirstOutput).
+    const sharedFirstOutput = joinSharedFirstOutput(dedupHash, onUpstreamFirstOutput);
     try {
-      dedupResult = await deduplicate(dedupHash, execute);
+      dedupResult = await deduplicate(dedupHash, () =>
+        execute(sharedFirstOutput.notify).finally(sharedFirstOutput.release)
+      );
     } catch (error) {
       if (streamController.signal.aborted || !isLocalStreamLifecycleError(error)) throw error;
       return execute();
+    } finally {
+      sharedFirstOutput.release();
     }
     if (dedupResult.wasDeduplicated) {
       log?.debug?.("DEDUP", `Joined in-flight request hash=${dedupHash}`);
