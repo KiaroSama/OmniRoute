@@ -1935,7 +1935,20 @@ export async function GET(
           forceRefresh: refresh,
         });
         if (cliModels.models.length > 0) {
-          return buildApiDiscoveryResponse(toDiscoveryModels(cliModels.models));
+          // The CLI lists only per-effort variants; the bare id of each family
+          // it offers is the row a harness picks its own effort from.
+          const cliIds = new Set(cliModels.models.map((model) => model.id));
+          const bareModels = staticModels.filter(
+            (model) =>
+              !cliIds.has(model.id) &&
+              cliModels.models.some((listed) => listed.id.startsWith(`${model.id}-`))
+          );
+          return buildApiDiscoveryResponse(
+            toDiscoveryModels([
+              ...cliModels.models,
+              ...bareModels.map((model) => ({ id: model.id, name: model.name })),
+            ])
+          );
         }
         return buildResponse({
           provider,
