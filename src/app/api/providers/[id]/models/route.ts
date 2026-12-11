@@ -1938,10 +1938,11 @@ export async function GET(
           // The CLI lists only per-effort variants; the bare id of each family
           // it offers is the row a harness picks its own effort from.
           const cliIds = new Set(cliModels.models.map((model) => model.id));
+          const enabledIds = [...cliIds].filter((id) => !id.endsWith("-disabled"));
           const bareModels = staticModels.filter(
             (model) =>
               !cliIds.has(model.id) &&
-              cliModels.models.some((listed) => listed.id.startsWith(`${model.id}-`))
+              enabledIds.some((listed) => listed.startsWith(`${model.id}-`))
           );
           return buildApiDiscoveryResponse(
             toDiscoveryModels([
