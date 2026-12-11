@@ -26,6 +26,7 @@ import ModelRow, { ModelVisibilityToolbar } from "./ModelRow";
 import PassthroughModelsSection from "./PassthroughModelsSection";
 import CompatibleModelsSection from "./CompatibleModelsSection";
 import { useProviderContextOverrides } from "../hooks/useProviderContextOverrides";
+import { useModelVisionOverrides } from "../hooks/useModelVisionOverrides";
 import type { ModelCompatSavePatch } from "../hooks/useModelVisibilityHandlers";
 
 export interface ProviderModelsSectionProps {
@@ -205,6 +206,7 @@ export default function ProviderModelsSection({
   const isCatalogBranch = !isManagedAvailableModelsProvider && !providerInfo?.passthroughModels;
   const { contextOverrides, savingContextModelId, saveContextWindowOverride } =
     useProviderContextOverrides(providerId, t, { enabled: isCatalogBranch });
+  const visionOverrides = useModelVisionOverrides(providerId, t, fetchProviderModelMeta);
   const canConfigureAutoFetchModels = connections.some(
     (connection) => connection.isActive !== false && typeof connection.id === "string"
   );
@@ -592,6 +594,16 @@ export default function ProviderModelsSection({
               onTestModel={onTestModel}
               testStatus={modelTestStatus[model.id] || null}
               testingModel={testingModelId === model.id}
+              supportsVision={
+                visionOverrides.overrides[model.id] ??
+                Boolean(
+                  modelMeta.customModels.find((row) => row.id === model.id)?.supportsVision ??
+                  syncedAvailableModels.find((row) => row.id === model.id)?.supportsVision
+                )
+              }
+              visionOverride={visionOverrides.overrides[model.id]}
+              onSaveVisionOverride={visionOverrides.save}
+              savingVisionOverride={visionOverrides.savingModelId === model.id}
               contextWindowOverride={contextOverrides[model.id] ?? null}
               onSaveContextWindowOverride={saveContextWindowOverride}
               savingContextOverride={savingContextModelId === model.id}
