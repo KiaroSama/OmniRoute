@@ -151,8 +151,8 @@ export const OAUTH_PROVIDERS = {
     freeNote:
       "The official Antigravity client includes a weekly baseline quota. This path runs the unmodified CLI over ACP.",
   },
-  "google-ai-ultra": {
-    id: "google-ai-ultra",
+  "google-ai-ultra-hermes": {
+    id: "google-ai-ultra-hermes",
     serviceKinds: ["llm"],
     alias: "gau",
     name: "Google AI Ultra (Hermes)",

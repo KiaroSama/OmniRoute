@@ -11,7 +11,12 @@ import { generatePKCE, generateState } from "./utils/pkce";
 import { PROVIDERS } from "./providers/index";
 import { resolvePublicCred } from "@omniroute/open-sse/utils/publicCreds.ts";
 
-const GOOGLE_BROWSER_PROVIDERS = new Set(["antigravity", "agy", "agy-acp", "google-ai-ultra"]);
+const GOOGLE_BROWSER_PROVIDERS = new Set([
+  "antigravity",
+  "agy",
+  "agy-acp",
+  "google-ai-ultra-hermes",
+]);
 
 type OAuthRedirectEnv = Record<string, string | undefined>;
 
@@ -39,7 +44,7 @@ function hasCustomGoogleOAuthCredentials(
       clientId !== resolvePublicCred("antigravity_id")
     );
   }
-  if (providerName === "google-ai-ultra") {
+  if (providerName === "google-ai-ultra-hermes") {
     return hasValue(env?.GOOGLE_AI_ULTRA_CLIENT_ID) && hasValue(env?.GOOGLE_AI_ULTRA_CLIENT_SECRET);
   }
 
