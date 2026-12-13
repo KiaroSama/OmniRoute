@@ -74,7 +74,7 @@ jobs:
             symlinkSync(join(installed, "node_modules"), join(folder, "node_modules"), "dir");
           """ + suffix, encoding='utf-8')
           PYEND
-          node --import tsx/esm --import ./tests/_setup/isolateDataDir.ts --test --test-concurrency=1 --test-force-exit --test-name-pattern="worker starts an installed adapter|the local Claude controller" tests/unit/lib/jobRegistry/{projectSchedules,projectController}.test.ts
+          node --import tsx/esm --import ./tests/_setup/isolateDataDir.ts --test --test-concurrency=1 --test-force-exit --test-name-pattern="worker starts an installed adapter|the local Claude controller|the worker grants only" tests/unit/lib/jobRegistry/{projectSchedules,projectController}.test.ts
   interaction:
     name: React, gateway and types
     runs-on: ubuntu-latest
@@ -98,6 +98,7 @@ jobs:
           echo "$(date -u +%FT%TZ) INFO Running the combined sender suite"
           node_modules/.bin/vitest run --config vitest.config.ts --maxWorkers=2 tests/unit/ui/playground-chat-tab.test.tsx tests/unit/ui/playground-unsent.test.tsx
           node --import tsx/esm --import ./tests/_setup/isolateDataDir.ts --test --test-force-exit tests/unit/codex-power-rejection.test.ts
+          node --import tsx/esm --import ./tests/_setup/isolateDataDir.ts --test --test-concurrency=1 --test-force-exit tests/unit/cli/launch/claude-delegation-recovery.test.ts tests/unit/cli/claude-tasks.test.ts tests/unit/cli/claude-tasks-evidence.test.ts tests/unit/playground-followup-queue.test.ts tests/unit/playground-recovery.test.ts
           npm run typecheck:core -- --incremental false
   windows:
     name: Windows PowerShell 7 controller
@@ -121,4 +122,4 @@ jobs:
         run: |
           Write-Host "$(Get-Date -Format o) INFO Verifying Windows controller with PowerShell $($PSVersionTable.PSVersion)"
           if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'PowerShell 7 required' }
-          node --import tsx/esm --import ./tests/_setup/isolateDataDir.ts --test --test-concurrency=1 --test-force-exit --test-name-pattern="worker starts an installed adapter|the local Claude controller" tests/unit/lib/jobRegistry/projectSchedules.test.ts tests/unit/lib/jobRegistry/projectController.test.ts
+          node --import tsx/esm --import ./tests/_setup/isolateDataDir.ts --test --test-concurrency=1 --test-force-exit --test-name-pattern="worker starts an installed adapter|the local Claude controller|the worker grants only" tests/unit/lib/jobRegistry/projectSchedules.test.ts tests/unit/lib/jobRegistry/projectController.test.ts
