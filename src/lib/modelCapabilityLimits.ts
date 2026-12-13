@@ -52,7 +52,7 @@ interface LimitSourceRows {
     maxInputTokens?: unknown;
     maxOutputTokens?: unknown;
   } | null;
-  spec: Pick<ModelSpec, "contextWindow" | "maxOutputTokens"> | undefined;
+  spec: Pick<ModelSpec, "contextWindow" | "maxInputTokens" | "maxOutputTokens"> | undefined;
   authoritativeContextWindow: number | null;
 }
 
@@ -100,6 +100,7 @@ export function pickMaxInputTokens(
     [registryNumber(rows.registryModel?.maxInputTokens), "registry"],
     [rows.authoritativeContextWindow, "static-authoritative"],
     [rows.synced?.limit_input, "synced"],
+    [rows.spec?.maxInputTokens, "spec"],
     [contextWindow.value, contextWindow.kind],
   ]);
   if (candidate.value === null || contextWindow.value === null) return candidate;

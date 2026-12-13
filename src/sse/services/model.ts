@@ -1,3 +1,4 @@
+import { getCodexWireEfforts } from "@/shared/reasoning/codexEfforts";
 // Re-export from open-sse with localDb integration
 import { isReservedComboName } from "@/lib/combos/autoNames";
 import { getStoredAutoComboByName, resolveStoredAutoCombo } from "@/lib/combos/storedAutoCombo";
@@ -23,7 +24,11 @@ import {
 } from "@omniroute/open-sse/services/model.ts";
 import { getLearnedReasoningEffortForModel } from "@omniroute/open-sse/services/learnedReasoningEffortCaps.ts";
 import { REGISTRY } from "@omniroute/open-sse/config/providerRegistry.ts";
-import { splitGpt62ReasoningSelector } from "@omniroute/open-sse/config/gpt62Models.ts";
+import {
+  GPT_6_3_ASTRA,
+  splitCodexGptReasoningSelector,
+  splitGpt62ReasoningSelector,
+} from "@omniroute/open-sse/config/gpt62Models.ts";
 import { isUnverifiedCheaperInferenceBatchVariant } from "@omniroute/open-sse/config/providers/registry/cheaperinference/modelPolicy.ts";
 import {
   ANTIGRAVITY_MODEL_ALIASES,
@@ -177,7 +182,11 @@ function resolveRegistryModelIdAndEffort(
   }
 
   const selector =
-    providerId === "openai" || providerId === "codex" ? splitGpt62ReasoningSelector(modelId) : null;
+    providerId === "codex"
+      ? splitCodexGptReasoningSelector(modelId)
+      : providerId === "openai"
+        ? splitGpt62ReasoningSelector(modelId)
+        : null;
   const lookupId = selector ? `${selector.baseModel}-${selector.effort}` : modelId;
   for (const candidate of registryModels) {
     if (typeof candidate?.id !== "string" || !lookupId.startsWith(candidate.id)) continue;
@@ -475,6 +484,25 @@ function resolveGeneratedClaudeEffortVariant(
   return null;
 }
 
+function applyCodexThinkingMetadata(
+  metadata: RuntimeModelMeta,
+  providerId: string,
+  resolvedModelId: string,
+  synced: boolean
+) {
+  if (providerId !== "codex") return;
+  // A pooled model may come from a different account. The selected account checks effort.
+  if (resolvedModelId === GPT_6_3_ASTRA) {
+    metadata.supportedThinkingEfforts = getCodexWireEfforts(
+      metadata.supportedThinkingEfforts ?? [],
+      resolvedModelId
+    );
+  } else if (synced && splitCodexGptReasoningSelector(resolvedModelId)) {
+    // An exact suffixed ID can exist even when it advertises no reasoning levels.
+    metadata.supportedThinkingEfforts ??= [];
+  }
+}
+
 async function lookupModelMeta(
   providerId: string,
   modelId: string,
@@ -570,6 +598,7 @@ async function lookupModelMeta(
       registryMatch,
       compatOverrideMatch
     );
+    applyCodexThinkingMetadata(metadata, providerId, resolvedModelId, Boolean(syncedMatch));
     if (effort) metadata.resolvedThinkingEffort = effort;
     applyInferredTargetFormat(metadata, syncedMatch, registryMatch, providerId, resolvedModelId);
 

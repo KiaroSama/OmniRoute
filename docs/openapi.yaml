@@ -430,6 +430,49 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+  /api/playground/queue-scope:
+    get:
+      x-internal: true
+      tags:
+        - Playground
+      summary: Check account bindings for Playground follow-ups
+      description: Returns opaque session and account bindings for active connections. Does not send a prompt or grant inference access.
+      security:
+        - ManagementSessionAuth: []
+      parameters:
+        - name: provider
+          in: query
+          required: true
+          schema:
+            type: string
+            pattern: "^[a-zA-Z0-9_.-]{1,120}$"
+      responses:
+        "200":
+          description: Private, uncached selection for the signed-in dashboard session
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ownerId, provider, accounts]
+                properties:
+                  ownerId: { type: string }
+                  provider: { type: string }
+                  accounts:
+                    type: array
+                    items:
+                      type: object
+                      required: [connectionId, accountId, name, available]
+                      properties:
+                        connectionId: { type: string }
+                        accountId: { type: string }
+                        name: { type: string }
+                        available: { type: boolean }
+        "400":
+          description: Missing or invalid provider
+        "401":
+          description: Sign in to the dashboard
+        "503":
+          description: Account metadata unavailable
   /api/playground/presets:
     get:
       tags:
@@ -3690,6 +3733,35 @@ paths:
           description: Management authentication required
         "500":
           description: Sanitized error
+
+  /api/playground/codex-power:
+    get:
+      tags: [Playground]
+      summary: Preview Codex power settings for the signed-in dashboard
+      description: Reads local discovery for the selected account or the eligible rotation pool. Optional settings require current account evidence.
+      x-internal: true
+      parameters:
+        - name: model
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: X-OmniRoute-Connection
+          in: header
+          required: false
+          description: Use only the selected permitted connection
+          schema:
+            type: string
+            maxLength: 256
+      responses:
+        "200":
+          description: Common settings and an opaque revision for revalidation
+        "400":
+          description: Unsupported selection
+        "401":
+          description: Dashboard sign-in required
+        "503":
+          description: Local metadata unavailable
 
   /api/settings:
     get:
@@ -8051,6 +8123,75 @@ paths:
           description: Sync initialized
 
   # ─── Background Jobs (local-only administration) ───────────────
+
+  /api/jobs/projects:
+    get:
+      tags: [System]
+      summary: Read local project schedules or approved result evidence
+      description: Requires a verified dashboard session on the local machine. Limits results to its owner.
+      x-internal: true
+      x-loopback-only: true
+      parameters:
+        - name: evidence
+          in: query
+          schema:
+            type: string
+            pattern: "^[a-f0-9]{32}$"
+      responses:
+        "200":
+          description: Project schedules and online runners, or one result summary
+        "403":
+          description: Local session required
+        "404":
+          description: Evidence unavailable
+        "503":
+          description: Project schedules unavailable
+    post:
+      tags: [System]
+      summary: Preview or manage an approved local project schedule
+      description: Runs only through an authorized local launcher. Saves and resumes require approval.
+      x-internal: true
+      x-loopback-only: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action:
+                  type: string
+                  enum: [preview, save, pause, resume, test, remove]
+                approved:
+                  type: boolean
+                revision:
+                  type: integer
+                id:
+                  type: string
+                reviewId:
+                  type: string
+                  pattern: "^[a-f0-9]{32}$"
+                  description: Required for resume or removal when the last run awaits review. Must match its result ID.
+                cron:
+                  type: string
+                timezone:
+                  type: string
+                plan:
+                  type: object
+      responses:
+        "200":
+          description: Next three run times or schedule ID
+        "400":
+          description: Invalid schedule or missing approval
+        "403":
+          description: Local session required
+        "409":
+          description: Schedule or runner state changed
+        "413":
+          description: Request too large
+        "415":
+          description: JSON required
 
   /api/jobs:
     get:
@@ -16551,6 +16692,165 @@ paths:
       responses:
         "200":
           description: OK
+  /api/v1/native-media:
+    post:
+      tags:
+        - V1 Files
+      summary: Preflight, prepare, commit or release a scoped original media selection
+      description: >-
+        Requires an authenticated key with Files and Messages access. Check and prepare
+        require the exact model, prompt and session IDs, question and ordered file descriptors.
+        Prepare also requires the current check decision and SHA-256 for each file.
+        Commit and release take only a selection ID. Use the same connection pin
+        through check, prepare, upload, commit and Messages.
+      parameters:
+        - in: header
+          name: x-omniroute-connection
+          description: Required when more than one permitted account can serve this model.
+          schema: { type: string }
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [action, sessionId, promptId, model, question, files]
+                  additionalProperties: false
+                  properties:
+                    action: { type: string, enum: [check] }
+                    sessionId: { type: string, minLength: 1, maxLength: 256 }
+                    promptId: { type: string, minLength: 1, maxLength: 256 }
+                    model: { type: string, minLength: 1, maxLength: 256 }
+                    question: { type: string, minLength: 1, maxLength: 32768 }
+                    files:
+                      type: array
+                      minItems: 1
+                      maxItems: 2
+                      items:
+                        type: object
+                        required: [mime, size]
+                        additionalProperties: false
+                        properties:
+                          mime: { type: string, enum: [audio/mpeg, video/mp4] }
+                          size: { type: integer, minimum: 1 }
+                - type: object
+                  required: [action, sessionId, promptId, model, question, files, decision]
+                  additionalProperties: false
+                  properties:
+                    action: { type: string, enum: [prepare] }
+                    decision:
+                      type: object
+                      additionalProperties: false
+                      required: [version, token, validUntil]
+                      properties:
+                        version: { type: integer, enum: [1] }
+                        token: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
+                        validUntil: { type: integer, format: int64, minimum: 1 }
+                    sessionId: { type: string, minLength: 1, maxLength: 256 }
+                    promptId: { type: string, minLength: 1, maxLength: 256 }
+                    model: { type: string, minLength: 1, maxLength: 256 }
+                    question: { type: string, minLength: 1, maxLength: 32768 }
+                    files:
+                      type: array
+                      minItems: 1
+                      maxItems: 2
+                      items:
+                        type: object
+                        required: [mime, size, sha256]
+                        additionalProperties: false
+                        properties:
+                          mime: { type: string, enum: [audio/mpeg, video/mp4] }
+                          size: { type: integer, minimum: 1 }
+                          sha256: { type: string, pattern: "^[a-f0-9]{64}$" }
+                - type: object
+                  required: [action, selectionId]
+                  additionalProperties: false
+                  properties:
+                    action: { type: string, enum: [commit, release] }
+                    selectionId: { type: string, format: uuid }
+      responses:
+        "200":
+          description: >-
+            Check returns the required operations, limits and a signed decision
+            for this owner, turn and ordered selection. Prepare returns selectionId
+            and expiresAt in Unix milliseconds. Commit and release return selectionId.
+            Only verified operations permit user files. A legacy available result
+            cannot authorize a transfer.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  selectionId: { type: string, format: uuid }
+                  expiresAt: { type: integer, format: int64 }
+                  evidenceExpiresAt: { type: integer, format: int64 }
+                  decision:
+                    type: object
+                    additionalProperties: false
+                    required: [version, token, validUntil]
+                    properties:
+                      version: { type: integer, enum: [1] }
+                      token: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
+                      validUntil: { type: integer, format: int64, minimum: 1 }
+                  operations:
+                    type: object
+                    required: [inlineAudio, audioFile, videoUpload, hostedVideo, mixed]
+                    additionalProperties:
+                      type: string
+                      enum: [available, verified, unverified, unsupported]
+                  limits:
+                    type: object
+                    properties:
+                      maxFiles: { type: integer }
+                      maxBytes:
+                        type: integer
+                        description: The smaller of the HTTP upload limit and the per-file media limit.
+                      maxTotalBytes: { type: integer }
+                      maxEncodedBytes: { type: integer }
+                      maxDurationSeconds: { type: [number, "null"] }
+                      mimeTypes:
+                        type: array
+                        items: { type: string, enum: [audio/mpeg, video/mp4] }
+        "409":
+          description: Select a single permitted account or reselect after a destination change
+        "422":
+          description: The requested operation is unverified or unsupported
+        default:
+          description: Anthropic error with a native media reason
+    put:
+      tags:
+        - V1 Files
+      summary: Stream one original into an authenticated, prepared selection
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: header
+          name: x-omniroute-connection
+          description: The same connection pin supplied at preflight.
+          schema: { type: string }
+        - in: header
+          name: x-omni-selection-id
+          required: true
+          schema: { type: string, format: uuid }
+        - in: header
+          name: x-omni-file-index
+          required: true
+          schema: { type: integer, minimum: 0, maximum: 1 }
+      requestBody:
+        required: true
+        content:
+          audio/mpeg:
+            schema: { type: string, format: binary }
+          video/mp4:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: The server verified this ordinal and returns selectionId
+        default:
+          description: Anthropic error with a native media reason
   /api/v1/files:
     get:
       tags:

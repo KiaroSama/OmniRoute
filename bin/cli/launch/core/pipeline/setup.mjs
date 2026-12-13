@@ -3,6 +3,7 @@
 // -> saved model preferences and settings. The result `L` is what every later step reads.
 
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 
 import { LaunchError } from "../../contract.mjs";
 import { buildSafeCliLaunchEnv } from "../../../launch-env.mjs";
@@ -105,6 +106,9 @@ function assertSupported(adapter, platform, flags) {
       hint: `supported: ${caps.platforms.join(", ")}`,
     });
   }
+  if (flags.maxDelegation && tool !== "claude") {
+    throw new LaunchError("UsageError", "--max-delegation requires interactive Claude Code.");
+  }
   if (flags.profile && !caps.supportsProfile) {
     throw new LaunchError("UsageError", `${tool} does not support --profile`);
   }
@@ -154,6 +158,9 @@ function settingsFor(flags, env, flagModel) {
     ...(flags.tag ? { tag: String(flags.tag) } : {}),
     summary: flags.summary !== false && env.OMNIROUTE_LAUNCH_SUMMARY !== "0",
     privateMode: Boolean(flags.private),
+    ...(flags.maxDelegation
+      ? { delegationPlugin: fileURLToPath(new URL("../../../claude-delegation/", import.meta.url)) }
+      : {}),
   };
 }
 
@@ -203,6 +210,19 @@ export async function prepareLaunch(toolId, io) {
     ...savedChoices(io, tool, contextKey),
     settings: settingsFor(flags, env, flagModel),
   };
+  if (tool === "claude") {
+    const { taskPreference, pluginFor } = await import("../claudeTasks.mjs");
+    if (flags.persistentTasks ?? taskPreference(io.dataDir)) {
+      if (env.CLAUDE_CONFIG_DIR) baseEnv.CLAUDE_CONFIG_DIR = env.CLAUDE_CONFIG_DIR;
+      try {
+        L.settings.taskPlugin = pluginFor(passthrough.args, io.cwd, io.dataDir);
+        if (/^[a-f0-9]{32}$/.test(env.OMNIROUTE_ACTIVITY_OWNER ?? ""))
+          L.settings.taskPlugin.activityOwner = env.OMNIROUTE_ACTIVITY_OWNER;
+      } catch {
+        io.warn("Persistent tasks inactive. Reinstall the packaged plugin.");
+      }
+    }
+  }
   L.pickInput = pickInputFor(L, isInteractive(io));
   return L;
 }

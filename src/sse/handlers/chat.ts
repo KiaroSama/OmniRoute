@@ -1,7 +1,14 @@
+import { mediaIntents } from "@/lib/nativeMedia/intent";
+import { mediaErrorResponse } from "@/lib/nativeMedia/errors";
+import { mediaGateway } from "@/lib/nativeMedia/codex";
+import { MediaError } from "@omniroute/open-sse/handlers/chatCore/nativeMediaContract.ts";
 import { getComboPreflightModelInfo } from "./chat/comboPreflightModelInfo.ts";
 import { requiresQoderHttpTransport } from "@omniroute/open-sse/services/qoderCapabilities";
+import { resolveCodexAdvertisedVersion } from "@omniroute/open-sse/config/codexClient.ts";
+import { isAstraSlug } from "@omniroute/open-sse/config/gpt62Models.ts";
 import { randomUUID } from "crypto";
 import { resolveChatRequestBody } from "./requestBody";
+import { queueDispatch, type QueueDispatch } from "@/lib/playground/accountBinding";
 import { getComboCredentialAvailability } from "./comboCredentialAvailability.ts";
 import * as chatAdmission from "./chatAdmission.ts";
 import { buildClientRawRequest, resolveDispatchClientRawRequest } from "./chat/clientRawRequest.ts";
@@ -421,7 +428,12 @@ async function handleChatImplementation(...args: Parameters<typeof handleAdmitte
   const peerRejection = rejectPeerRequest(request?.headers, log.warn, errorResponse);
   if (peerRejection) return peerRejection;
 
-  return runWithConnectionSlot(signal, () => handleAdmittedChat(...args), log);
+  try {
+    return await runWithConnectionSlot(signal, () => handleAdmittedChat(...args), log);
+  } finally {
+    const intent = mediaIntents.get(request);
+    if (intent?.cancelIfIdle) await intent.cancelIfIdle();
+  }
 }
 
 async function handleAdmittedChat(
@@ -453,6 +465,7 @@ async function handleAdmittedChat(
     });
   }
 
+  const mediaIntent = mediaIntents.get(request);
   if ((body = rejectPayload(body, request, reqId)) instanceof Response) return body;
   // Only the server's policy resolver may attach execution directives or route traces.
   // Discard lookalike JSON fields supplied by callers before evaluating any rule.
@@ -476,7 +489,7 @@ async function handleAdmittedChat(
     return logHandlerRejection(errorResponse(HTTP_STATUS.BAD_REQUEST, "messages: Expected array"), {
       path: new URL(request.url).pathname,
       model: typeof body?.model === "string" && body.model ? body.model : "-",
-      requestBody: body ?? null,
+      requestBody: mediaIntent ? null : (body ?? null),
       apiKeyId: null,
       apiKeyName: null,
       correlationId: reqId,
@@ -489,7 +502,7 @@ async function handleAdmittedChat(
       {
         path: new URL(request.url).pathname,
         model: typeof body?.model === "string" && body.model ? body.model : "-",
-        requestBody: body ?? null,
+        requestBody: mediaIntent ? null : (body ?? null),
         apiKeyId: null,
         apiKeyName: null,
         correlationId: reqId,
@@ -509,7 +522,7 @@ async function handleAdmittedChat(
       {
         path: new URL(request.url).pathname,
         model: typeof body?.model === "string" && body.model ? body.model : "-",
-        requestBody: body ?? null,
+        requestBody: mediaIntent ? null : (body ?? null),
         apiKeyId: null,
         apiKeyName: null,
         correlationId: reqId,
@@ -523,7 +536,7 @@ async function handleAdmittedChat(
       {
         path: new URL(request.url).pathname,
         model: typeof body?.model === "string" && body.model ? body.model : "-",
-        requestBody: body ?? null,
+        requestBody: mediaIntent ? null : (body ?? null),
         apiKeyId: null,
         apiKeyName: null,
         correlationId: reqId,
@@ -552,7 +565,7 @@ async function handleAdmittedChat(
       {
         path: new URL(request.url).pathname,
         model: "-",
-        requestBody: body ?? null,
+        requestBody: mediaIntent ? null : (body ?? null),
         apiKeyId: null,
         apiKeyName: null,
         correlationId: reqId,
@@ -603,7 +616,9 @@ async function handleAdmittedChat(
     }
   }
 
-  const deferredClientRawBody = chatAdmission.captureDeferredClientRawBody(body);
+  const deferredClientRawBody = chatAdmission.captureDeferredClientRawBody(
+    mediaIntent ? null : body
+  );
 
   // T01 — Accept-header streaming opt-in (#302 / #5305). A bare `Accept:
   // text/event-stream` with `stream` omitted opts a curl/httpx-style client into
@@ -696,7 +711,9 @@ async function handleAdmittedChat(
     log.debug("AUTH", "No API key provided (local mode)");
   }
 
-  const internalUsageCommandResponse = await handleInternalUsageCommand(request, body);
+  const internalUsageCommandResponse = mediaIntent
+    ? null
+    : await handleInternalUsageCommand(request, body);
   if (internalUsageCommandResponse) {
     recordTelemetry(telemetry);
     return internalUsageCommandResponse;
@@ -715,7 +732,7 @@ async function handleAdmittedChat(
     return logHandlerRejection(errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model"), {
       path: new URL(request.url).pathname,
       model: "-",
-      requestBody: body ?? null,
+      requestBody: mediaIntent ? null : (body ?? null),
       apiKeyId: null,
       apiKeyName: null,
       correlationId: reqId,
@@ -732,7 +749,7 @@ async function handleAdmittedChat(
       {
         path: new URL(request.url).pathname,
         model: modelStr,
-        requestBody: body ?? null,
+        requestBody: mediaIntent ? null : (body ?? null),
         apiKeyId: null,
         apiKeyName: null,
         correlationId: reqId,
@@ -747,7 +764,7 @@ async function handleAdmittedChat(
     return logHandlerRejection(errorResponse(HTTP_STATUS.BAD_REQUEST, endpointMismatch), {
       path: new URL(request.url).pathname,
       model: modelStr,
-      requestBody: body ?? null,
+      requestBody: mediaIntent ? null : (body ?? null),
       apiKeyId: null,
       apiKeyName: null,
       correlationId: reqId,
@@ -759,6 +776,8 @@ async function handleAdmittedChat(
   const sessionId = externalSessionId || generateStableSessionId(body);
   const sessionAffinityKey = extractSessionAffinityKey(body, request.headers) || sessionId;
   const requestedConnectionId = request.headers.get("x-omniroute-connection")?.trim() || null;
+  const queueGuard = await queueDispatch(request, requestedConnectionId);
+  if (queueGuard instanceof Response) return queueGuard;
   if (sessionId) {
     touchSession(sessionId);
   }
@@ -776,7 +795,7 @@ async function handleAdmittedChat(
     return logHandlerRejection(policy.rejection, {
       path: new URL(request.url).pathname,
       model: modelStr,
-      requestBody: body ?? null,
+      requestBody: mediaIntent ? null : (body ?? null),
       apiKeyId: policy.apiKeyInfo?.id ?? null,
       apiKeyName: policy.apiKeyInfo?.name ?? null,
       correlationId: reqId,
@@ -846,7 +865,7 @@ async function handleAdmittedChat(
       return previousResponseNotFoundRejection({
         path: new URL(request.url).pathname,
         model: modelStr,
-        requestBody: body ?? null,
+        requestBody: mediaIntent ? null : (body ?? null),
         apiKeyId: apiKeyInfo?.id ?? null,
         apiKeyName: apiKeyInfo?.name ?? null,
         correlationId: reqId,
@@ -873,7 +892,7 @@ async function handleAdmittedChat(
     void logAdmissionRejection(admissionRejection, {
       path: new URL(request.url).pathname,
       model: typeof body?.model === "string" && body.model ? body.model : "-",
-      requestBody: body ?? null,
+      requestBody: mediaIntent ? null : (body ?? null),
       apiKeyId: apiKeyInfo?.id ?? null,
       apiKeyName: apiKeyInfo?.name ?? null,
       correlationId: reqId,
@@ -895,6 +914,24 @@ async function handleAdmittedChat(
     ).input;
   }
 
+  let mediaLease: Awaited<ReturnType<typeof mediaGateway.claim>> | undefined;
+  if (mediaIntent) {
+    if (
+      !apiKeyInfo?.id ||
+      managedLease ||
+      (apiKeyInfo.allowedEndpoints?.length && !apiKeyInfo.allowedEndpoints.includes("files"))
+    ) {
+      return mediaErrorResponse(
+        new MediaError("unsupported", "Use a key with Files and Messages access.", 403)
+      );
+    }
+    try {
+      mediaLease = await mediaGateway.claim(apiKeyInfo.id, request, modelStr, mediaIntent);
+      mediaIntent.cancelIfIdle = mediaLease.cancelIfIdle;
+    } catch (error) {
+      return mediaErrorResponse(error);
+    }
+  }
   // Guardrail pre-call pipeline — prompt injection, PII masking, and future custom rules.
   telemetry.startPhase("validate");
   const preCallGuardrails = await guardrailRegistry.runPreCallHooks(body, {
@@ -926,7 +963,7 @@ async function handleAdmittedChat(
       {
         path: new URL(request.url).pathname,
         model: modelStr,
-        requestBody: body ?? null,
+        requestBody: mediaIntent ? null : (body ?? null),
         apiKeyId: apiKeyInfo?.id ?? null,
         apiKeyName: apiKeyInfo?.name ?? null,
         correlationId: reqId,
@@ -977,14 +1014,16 @@ async function handleAdmittedChat(
   const clientConversationHeader = request.headers.get("x-omniroute-session-id")?.trim() || null;
   let conversationId: string | null = null;
   try {
-    ({ conversationId } = await resolveConversationId({
-      body: body as Record<string, unknown>,
-      model: modelStr,
-      apiKeyId: apiKeyInfo?.id ?? null,
-      clientSessionIdHeader: clientConversationHeader,
-      clientSessionId: resolveClientSessionId(request.headers, body),
-      correlationId: reqId,
-    }));
+    if (!mediaLease) {
+      ({ conversationId } = await resolveConversationId({
+        body: body as Record<string, unknown>,
+        model: modelStr,
+        apiKeyId: apiKeyInfo?.id ?? null,
+        clientSessionIdHeader: clientConversationHeader,
+        clientSessionId: resolveClientSessionId(request.headers, body),
+        correlationId: reqId,
+      }));
+    }
   } catch (error) {
     // Best-effort tracking: a DB hiccup here must not turn an otherwise-working
     // chat request into a hard failure. Downstream conversationId consumers
@@ -1046,7 +1085,7 @@ async function handleAdmittedChat(
     return logHandlerRejection(errorResponse(hookResponse.status, hookResponse.body as any), {
       path: new URL(request.url).pathname,
       model: modelStr,
-      requestBody: body ?? null,
+      requestBody: mediaIntent ? null : (body ?? null),
       apiKeyId: apiKeyInfo?.id ?? null,
       apiKeyName: apiKeyInfo?.name ?? null,
       correlationId: reqId,
@@ -1110,6 +1149,32 @@ async function handleAdmittedChat(
   reasoningDecision = reasoningRouting.reasoningDecision;
   requestRoutingTags = reasoningRouting.requestRoutingTags;
 
+  // A sealed turn has one destination. No combo, cache, memory, bridge or retry path
+  // may turn its failure into an unrelated response.
+  if (mediaLease) {
+    if (
+      resolvedModelStr !== policyModel ||
+      body.model !== policyModel ||
+      videoBridgeLog ||
+      modalityBridgeHeader
+    ) {
+      return mediaErrorResponse(
+        new MediaError(
+          "integrity_failed",
+          "The selected route changed. Select the files again.",
+          409
+        )
+      );
+    }
+    const budget = rejectIfMeteredBudgetExceeded(apiKeyInfo?.id, "codex", resolvedModelStr);
+    if (budget) return budget;
+    try {
+      return await mediaLease.dispatch(body, signal ?? request.signal);
+    } catch (error) {
+      return mediaErrorResponse(error);
+    }
+  }
+
   const autoRouting = await resolveAutoRoutingState(resolvedModelStr);
   if (autoRouting.response) return autoRouting.response;
 
@@ -1119,6 +1184,7 @@ async function handleAdmittedChat(
   if (comboRouting instanceof Response) return comboRouting;
   let { combo } = comboRouting;
   if (combo) {
+    if (queueGuard) return queueGuard.denied();
     const { comboPolicyName, isVirtualAutoCombo } = comboRouting;
     if (reasoningDecision) {
       const filtered = filterReasoningCombo(combo, reasoningDecision);
@@ -1544,6 +1610,7 @@ async function handleAdmittedChat(
         telemetry,
         {
           ...failoverOptions,
+          queueGuard,
           sessionId,
           sessionAffinityKey,
           forceLiveComboTest: isComboLiveTest,
@@ -1595,6 +1662,16 @@ function readEmptyStreamSiblingRecoveryFlag(): boolean {
   }
 }
 
+function astraCallerOptions(
+  provider: string,
+  model: string,
+  request: { headers?: Record<string, string> | null } | null
+) {
+  return provider === "codex" && isAstraSlug(model)
+    ? { codexClientVersion: resolveCodexAdvertisedVersion(request?.headers) }
+    : {};
+}
+
 /** Handle one resolved model through gates, credentials, and retry/fallback. */
 async function handleSingleModelChat(
   body: any,
@@ -1605,6 +1682,7 @@ async function handleSingleModelChat(
   apiKeyInfo: any = null,
   telemetry: any = null,
   runtimeOptions: {
+    queueGuard?: QueueDispatch | null;
     emergencyFallbackTried?: boolean;
     providerFailoverPending?: boolean; // another provider of this model is queued (providerFailover.ts)
     forceLiveComboTest?: boolean;
@@ -1689,6 +1767,7 @@ async function handleSingleModelChat(
   // to combo flow. This handles the case where the auto-fuzzy match in
   // resolveModelOrError found a combo but the main handler's combo lookup missed it.
   if ("combo" in resolved && resolved.combo) {
+    if (runtimeOptions.queueGuard) return runtimeOptions.queueGuard.denied();
     const redirectCombo = resolved.combo;
     const redirectPolicy = getRedirectComboPolicy(request, apiKeyInfo, modelStr, resolved);
     if (redirectPolicy.rejection) return redirectPolicy.rejection;
@@ -2051,6 +2130,7 @@ async function handleSingleModelChat(
           ownerConnectionId: museOwner?.connectionId,
           options: {
             ...availabilityOptions,
+            ...astraCallerOptions(provider, model, clientRawRequest),
             connectionRestrictionSources: restrictions.sources,
             requireToolCalling: requiresQoderHttpTransport(body),
             sessionKey: museOwner ? null : occupancySessionKey,
@@ -2263,6 +2343,11 @@ async function handleSingleModelChat(
         releaseOAuthSession();
         agyLease.release(leaseId);
       };
+      const queueGuard = runtimeOptions.queueGuard;
+      if (queueGuard && !queueGuard.accepts(provider, credentials)) {
+        releaseAttempt();
+        return queueGuard.denied();
+      }
       if (agy.on) agy.attempted.add(credentials.connectionId);
       // #10348: redact the account prefix by default. Gated on the narrow
       // AUTH_LOG_INCLUDE_ACCOUNT_ID flag (default off) rather than the broad
@@ -2444,9 +2529,31 @@ async function handleSingleModelChat(
           ? { ...preferredFailoverSettings, enabled: false }
           : preferredFailoverSettings
       );
+      if (request?.headers?.has("x-omniroute-power-revision")) {
+        const { powerTurnCurrent, powerRejected } =
+          await import("@/lib/playground/codexPowerPreview");
+        if (
+          !(await powerTurnCurrent(
+            request,
+            modelStr,
+            provider,
+            effectiveModel,
+            credentials.connectionId,
+            requestBody
+          ))
+        ) {
+          releaseAttempt();
+          return powerRejected();
+        }
+      }
       const transportRejection = await authorizeRequiredApiKeyStream(requestSignal, releaseAttempt);
       if (transportRejection) return transportRejection;
       // 4. Execute chat via core after breaker gate checks (with optional TLS tracking)
+      if (queueGuard && !queueGuard.accepts(provider, refreshedCredentials)) {
+        releaseAttempt();
+        return queueGuard.denied();
+      }
+      const museCheck = museOwner && muse.museBeforeUpstreamAttempt(museOwner, credentials);
       if (telemetry) telemetry.startPhase("connect");
       let execution: Awaited<ReturnType<typeof dispatchChatWithAffinityEviction>>;
       try {
@@ -2498,8 +2605,9 @@ async function handleSingleModelChat(
             previousResponseResumed: runtimeOptions.previousResponseResumed,
             fallbackAttempts: runtimeOptions.fallbackAttempts,
             requestUpstreamStartTimeoutMs: preferredDeadline.timeoutMs,
-            beforeUpstreamAttempt:
-              museOwner && muse.museBeforeUpstreamAttempt(museOwner, credentials),
+            beforeUpstreamAttempt: queueGuard
+              ? queueGuard.beforeAttempt(provider, museCheck)
+              : museCheck,
             forcedConnectionId: hasForcedConnection ? forcedConnectionId : null, // #14116
             allowedConnections: effectiveAllowedConnections,
           },

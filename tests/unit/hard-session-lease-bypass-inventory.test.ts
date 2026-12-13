@@ -126,6 +126,9 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     // Fal inference uses the scoped quota-preflight resolver; existing-job reads
     // cannot dispatch. Ownership, connection limits and later-message budgets are route-tested.
     "src/lib/fal/runtime.ts": 1,
+    // Native media rejects managed keys at preparation and Messages admission.
+    // Quota preflight is pinned to the single permitted OAuth connection (class B).
+    "src/lib/nativeMedia/codex.ts": 1,
     "src/lib/images/adobeFireflyEdit.ts": 1,
     // PR #11390: second site is the generic derived-provider listing fallback —
     // read-only key presence probe used to decide whether a configured chat
@@ -425,6 +428,9 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     // `museSessionIsOwned` deciding whether provider failover may change provider.
     "src/sse/handlers/chat/museOwnership.ts": 2,
     "src/sse/handlers/chatHelpers.ts": 1,
+    // After quota preflight, Astra rechecks the catalog for the already selected
+    // connection. This state read (class C) cannot select or dispatch to a new account.
+    "src/sse/services/astraInventory.ts": 1,
     "src/sse/services/auth.ts": 4,
   },
 };

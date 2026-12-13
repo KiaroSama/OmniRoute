@@ -1,0 +1,124 @@
+name: Combined release verification
+on:
+  push:
+    branches: ["test/omniroute-recheck-20261213"]
+permissions:
+  contents: read
+jobs:
+  package:
+    name: Linux release, installed CLI and worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - name: Expand Virtual Memory (Native 10GB Swap)
+        run: |
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile /swapfile
+          sudo fallocate -l 10G /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=10240
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "24"
+          cache: npm
+      - uses: ./.github/actions/npm-ci-retry
+        with:
+          cache: "false"
+      - name: Build Next.js app and CLI bundle
+        run: npm run build:release
+        env:
+          NODE_OPTIONS: "--max-old-space-size=10240"
+          OMNIROUTE_BUILD_MEMORY_MB: "10240"
+          OMNIROUTE_USE_TURBOPACK: "0"
+      - name: Build CLI API bundle, validate and pack
+        run: |
+          npm run build:cli-api
+          npm run check:pack-artifact
+          npm pack
+        env:
+          # The build branch is a fork merge line, not an ancestor of the release branch.
+          OMNIROUTE_ALLOW_CANARY_BUILD: "1"
+      - name: Install the release outside the source tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "$(date -u +%FT%TZ) INFO Installing the release in a clean directory"
+          h=$(mktemp -d "$RUNNER_TEMP/مرور بسته XXXXX")
+          echo "PROOF_HOME=$h" >> "$GITHUB_ENV"
+          printf '{"private":true}' > "$h/package.json"
+          npm install --prefix "$h" --ignore-scripts --omit=dev --no-audit --no-fund "$(realpath omniroute-*.tgz)"
+          cd "$h"
+          test -s node_modules/omniroute/dist/scheduled-claude.mjs
+          node node_modules/omniroute/bin/omniroute.mjs --version
+      - name: Run the worker against the installed controller with fake charges
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "$(date -u +%FT%TZ) INFO Using the installed controller in the worker fixture"
+          python3 - <<'PYEND'
+          from pathlib import Path
+          p = Path('tests/helpers/scheduledClaude.ts')
+          source = p.read_text(encoding='utf-8')
+          prefix = source[:source.index('  const pkg = ')]
+          suffix = source[source.index('  const script = '):]
+          p.write_text(prefix + """  const installed = process.env.PROOF_HOME!;
+            const { mkdirSync } = await import("node:fs");
+            mkdirSync(folder, { recursive: true });
+            symlinkSync(join(installed, "node_modules"), join(folder, "node_modules"), "dir");
+          """ + suffix, encoding='utf-8')
+          PYEND
+          node --import tsx/esm --import ./tests/_setup/isolateDataDir.ts --test --test-concurrency=1 --test-force-exit --test-name-pattern="worker starts an installed adapter|the local Claude controller" tests/unit/lib/jobRegistry/{projectSchedules,projectController}.test.ts
+  interaction:
+    name: React, gateway and types
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "24"
+          cache: npm
+      - uses: ./.github/actions/npm-ci-retry
+        with:
+          cache: "false"
+      - name: Verify both Playground components and gateway admission
+        run: |
+          set -euo pipefail
+          echo "$(date -u +%FT%TZ) INFO Running the combined sender suite"
+          node_modules/.bin/vitest run --config vitest.config.ts --maxWorkers=2 tests/unit/ui/playground-chat-tab.test.tsx tests/unit/ui/playground-unsent.test.tsx
+          node --import tsx/esm --import ./tests/_setup/isolateDataDir.ts --test --test-force-exit tests/unit/codex-power-rejection.test.ts
+          npm run typecheck:core -- --incremental false
+  windows:
+    name: Windows PowerShell 7 controller
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "24"
+          cache: npm
+      - uses: ./.github/actions/npm-ci-retry
+        with:
+          cache: "false"
+      - name: Run the installed adapter and worker with Unicode paths
+        shell: pwsh
+        run: |
+          Write-Host "$(Get-Date -Format o) INFO Verifying Windows controller with PowerShell $($PSVersionTable.PSVersion)"
+          if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'PowerShell 7 required' }
+          node --import tsx/esm --import ./tests/_setup/isolateDataDir.ts --test --test-concurrency=1 --test-force-exit --test-name-pattern="worker starts an installed adapter|the local Claude controller" tests/unit/lib/jobRegistry/projectSchedules.test.ts tests/unit/lib/jobRegistry/projectController.test.ts

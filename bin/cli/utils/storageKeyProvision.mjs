@@ -14,6 +14,21 @@ const NATIVE_AGY_SUBCOMMANDS = new Map([
   ["usage", "agy"],
 ]);
 
+// The optional review client has its own private files and never opens the server database.
+export function isReviewCommand(args) {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (GLOBAL_VALUE_FLAGS.has(arg)) {
+      i++;
+      continue;
+    }
+    if (GLOBAL_SWITCHES.has(arg) || GLOBAL_VALUE_FLAGS.has(arg.split("=", 1)[0])) continue;
+    if (arg === "--") return args[i + 1] === "review";
+    return arg === "review";
+  }
+  return false;
+}
+
 function matchNativeAgyCommand(command, subcommand) {
   return subcommand && NATIVE_AGY_SUBCOMMANDS.get(command) === subcommand ? command : null;
 }
@@ -51,9 +66,35 @@ export function getNativeAgyCommand(argv) {
  */
 export function shouldProvisionStorageKey(argv) {
   const args = Array.isArray(argv) ? argv.slice(2) : [];
+  if (isReviewCommand(args)) return false;
   // Bare `omniroute` runs the default `serve` command.
   if (args.length === 0) return true;
+  if (
+    args[0] === "launch" &&
+    args[1] === "claude" &&
+    ((args.length === 4 && args[2] === "--task-control") ||
+      (args.length === 3 && args[2].startsWith("--task-control=")))
+  )
+    return false;
   if (args.some((arg) => INFO_FLAGS.has(arg))) return false;
   if (INFO_COMMANDS.has(args[0])) return false;
+  // Local forks never read encrypted server storage, even with global output flags.
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (GLOBAL_VALUE_FLAGS.has(arg)) {
+      i++;
+      continue;
+    }
+    if (GLOBAL_SWITCHES.has(arg) || GLOBAL_VALUE_FLAGS.has(arg.split("=", 1)[0])) continue;
+    if (arg === "--" && args[i + 1] === "fork") return false;
+    if (arg === "fork") return false;
+    break;
+  }
   return getNativeAgyCommand(argv) === null;
+}
+
+/** Operational commands require a supported runtime even when they never open server storage. */
+export function shouldValidateCliRuntime(argv) {
+  const args = Array.isArray(argv) ? argv.slice(2) : [];
+  return !args.some((arg) => INFO_FLAGS.has(arg)) && !INFO_COMMANDS.has(args[0]);
 }

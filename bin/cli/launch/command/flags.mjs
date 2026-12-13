@@ -22,6 +22,8 @@ const bool = (opts, key) => Boolean(opts[key]);
  * Readers returning undefined leave the key out.
  */
 const FLAG_FIELDS = [
+  ["persistentTasks", pass],
+  ["taskControl", pass],
   ["model", pass],
   ["provider", pass],
   ["pick", bool],
@@ -49,6 +51,8 @@ const FLAG_FIELDS = [
   ["tag", pass],
   ["summary", (opts) => opts.summary !== false],
   ["setDefault", bool],
+  ["maxDelegation", pass],
+  ["delegationProfile", pass],
   ["private", bool],
   ["budget", pass],
   ["budgetFallback", pass],
@@ -120,6 +124,21 @@ function assertNoExtra(extra, legacy) {
 }
 
 function flagsFromOpts(opts) {
+  if (
+    opts.delegationProfile !== undefined &&
+    (!opts.maxDelegation ||
+      !/^[A-Za-z0-9_.-]{1,128}@[1-9][0-9]{0,14}$/.test(opts.delegationProfile))
+  )
+    throw new LaunchError(
+      "UsageError",
+      "Use --delegation-profile id@revision with --max-delegation."
+    );
+  if (opts.maxDelegation && (opts.persistentTasks || opts.taskControl !== undefined)) {
+    throw new LaunchError(
+      "UsageError",
+      "Use --max-delegation separately from persistent tasks and task controls."
+    );
+  }
   const flags = {};
   for (const [key, read] of FLAG_FIELDS) {
     const value = read(opts, key);

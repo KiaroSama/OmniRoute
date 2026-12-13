@@ -1,3 +1,4 @@
+import { GPT_6_3_ASTRA, GPT_6_3_ASTRA_EFFORTS } from "@omniroute/open-sse/config/gpt62Models.ts";
 import { z } from "zod";
 
 const effortSchema = z
@@ -29,11 +30,12 @@ export function readCodexReasoningMetadata(record: Record<string, unknown>): {
   };
 }
 
-/**
- * Ultra in the Codex catalog is a client-side delegation preset. The Responses
- * wire enum rejects it; do not advertise a new API alias that only fails or silently
- * becomes Max. Keep the original catalog metadata and legacy aliases intact.
- */
-export function getCodexWireEfforts(efforts: readonly string[]): string[] {
-  return efforts.filter((effort) => effort !== "ultra");
+/** Preserve client modes in metadata while keeping them out of fixed API selections. */
+export function getCodexWireEfforts(efforts: readonly string[], modelId?: string): string[] {
+  const astra = modelId?.replace(/^(?:cx|codex)\//, "") === GPT_6_3_ASTRA;
+  return efforts.filter((effort) =>
+    astra
+      ? GPT_6_3_ASTRA_EFFORTS.some((value) => value === effort)
+      : effort !== "ultra" && effort !== "persistent"
+  );
 }

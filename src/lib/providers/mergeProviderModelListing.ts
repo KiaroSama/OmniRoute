@@ -1,3 +1,4 @@
+import { GPT_6_3_ASTRA } from "@omniroute/open-sse/config/gpt62Models.ts";
 /**
  * Pure merge of registry / synced / custom model rows for the provider detail
  * dashboard (and thus Test All targets). Server-confirmed authoritative catalogs
@@ -57,6 +58,22 @@ function dedupeById(models: ProviderListingModel[]): ProviderListingModel[] {
   return Array.from(deduped.values());
 }
 
+function visibleCodexModel(model: ProviderListingModel) {
+  return (
+    model.id !== GPT_6_3_ASTRA || (model.visibility !== "hide" && model.supportedInApi !== false)
+  );
+}
+
+function codexVariants(models: ProviderListingModel[]) {
+  return appendSyncedEffortVariants(
+    models.filter(visibleCodexModel).map((model) => ({ ...model, owned_by: "codex" }))
+  );
+}
+
+function visibleLiveAstra(model?: ProviderListingModel) {
+  return model?.discoverySource === "live" && visibleCodexModel(model);
+}
+
 export function mergeProviderModelListing(
   input: MergeProviderModelListingInput
 ): ProviderListingModel[] {
@@ -102,19 +119,22 @@ export function mergeProviderModelListing(
     // Codex is exclusive since #15132, but the tier variants #13224 derives from the
     // account's own discovered reasoning levels are live data, not static aliases:
     // keep them, as /v1/models does.
-    return input.providerId === "codex"
-      ? appendSyncedEffortVariants(
-          exclusiveMerged.map((model) => ({ ...model, owned_by: "codex" }))
-        )
-      : exclusiveMerged;
+    return input.providerId === "codex" ? codexVariants(exclusiveMerged) : exclusiveMerged;
   }
 
   const syncedById = new Map(synced.map((model) => [model.id, model]));
-  const builtInModels = input.registryModels.map((model) => ({
-    ...model,
-    ...(input.providerId === "codex" ? syncedById.get(model.id) : {}),
-    source: "system",
-  }));
+  const builtInModels = input.registryModels
+    .filter(
+      (model) =>
+        input.providerId !== "codex" ||
+        model.id !== GPT_6_3_ASTRA ||
+        visibleLiveAstra(syncedById.get(model.id))
+    )
+    .map((model) => ({
+      ...model,
+      ...(input.providerId === "codex" ? syncedById.get(model.id) : {}),
+      source: "system",
+    }));
   const registryIds = new Set(builtInModels.map((model) => model.id));
   const syncedExtras = synced
     .filter((model) => model.id && !registryIds.has(model.id))
@@ -134,7 +154,5 @@ export function mergeProviderModelListing(
   const merged = dedupeById(
     mergeModelsWithCustomPrecedence([...builtInModels, ...syncedExtras], normalizedCustom)
   );
-  return input.providerId === "codex"
-    ? appendSyncedEffortVariants(merged.map((model) => ({ ...model, owned_by: "codex" })))
-    : merged;
+  return input.providerId === "codex" ? codexVariants(merged) : merged;
 }
