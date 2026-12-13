@@ -118,13 +118,24 @@ export function accountEnv(
 ): Record<string, string> {
   return {
     HOME: home,
-    // agy keeps its sign-in in tokenFile(home), not the shared keyring.
-    ...(platform === "win32"
-      ? // The SSH marker on Windows trips the location eligibility check even
-        // with a valid token; USERPROFILE alone selects the account's file.
-        { USERPROFILE: home }
-      : { SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0" }),
+    ...(platform === "win32" ? { USERPROFILE: home } : {}),
+    // HOME and USERPROFILE alone still select the shared Windows keyring.
+    SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0",
   };
+}
+
+export const AGY_SIGN_IN_REQUIRED =
+  "This ACP profile needs a fresh sign-in. Use Import auth and sign in to the same account again without deleting the connection.";
+
+export function requiresAgySignIn(
+  connection: { authType?: unknown; providerSpecificData?: unknown } | null | undefined,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  const data = connection?.providerSpecificData as
+    { agyHome?: unknown; agyStorage?: unknown } | null | undefined;
+  // Legacy OAuth rows can provision a home on first use. CLI-owned rows have no other sign-in.
+  if (data?.agyHome == null || data.agyHome === "") return connection?.authType === "none";
+  return !isAgyAccountHomeId(data.agyHome) || (platform === "win32" && data.agyStorage !== "file");
 }
 
 /** Make a home for an account being added: `{ id, home }`. */

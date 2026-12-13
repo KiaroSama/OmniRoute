@@ -14,6 +14,7 @@ import path from "node:path";
 
 const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "omniroute-agy-acp-accounts-"));
 process.env.DATA_DIR = TEST_DATA_DIR;
+process.env.AGY_CLI_ACCOUNTS_DIR = path.join(TEST_DATA_DIR, "agy-homes");
 
 const core = await import("../../src/lib/db/core.ts");
 const providersDb = await import("../../src/lib/db/providers.ts");
@@ -49,6 +50,7 @@ test("creates a connection that points at the account home and holds no token", 
   assert.equal(specific.transport, "acp");
   assert.equal(specific.agyHome, HOME_ID);
   assert.equal(specific.authMethod, "acp-login");
+  assert.equal(specific.agyStorage, "file");
 
   // The row reads back from the database with the transport intact: the resolver
   // chooses ACP from this field, so losing it would silently route over HTTP.
@@ -67,6 +69,143 @@ test("refuses a second ACP connection for the same account", async () => {
       }),
     isAgyError("duplicate_account", 409)
   );
+});
+
+test("a fresh CLI sign-in repairs an unisolated home without creating a second row", async () => {
+  const email = "repair@example.test";
+  const old = await providersDb.createProviderConnection({
+    provider: "agy-acp",
+    authType: "none",
+    email,
+    name: "Work",
+    isActive: false,
+    priority: 7,
+    testStatus: "error",
+    lastError: "Old CLI error",
+    providerSpecificData: {
+      transport: "acp",
+      agyHome: "1111222233334444",
+      authMethod: "acp-login",
+      agyTier: "Previous plan",
+      agyTierId: "previous",
+      autoSync: false,
+    },
+  });
+  const homeId = "aaaabbbb12345678";
+  await assert.rejects(
+    () => persistAgyAcpConnection({ email, homeId: "bbbbcccc12345678" }, "linux"),
+    isAgyError("duplicate_account", 409)
+  );
+  const health = await import("../../src/lib/credentialHealth/cache.ts");
+  health.setCredentialHealth(
+    String(old.id),
+    "agy-acp",
+    "error",
+    "Previous sign-in",
+    "reauth_required"
+  );
+  const limits = await import("../../src/lib/db/providerLimits.ts");
+  const models = await import("../../src/lib/db/models.ts");
+  const id = String(old.id);
+  const before = await providersDb.getProviderConnectionById(id);
+  const snapshots = await import("../../src/lib/db/quotaSnapshots.ts");
+  snapshots.saveQuotaSnapshot({
+    connection_id: id,
+    provider: "agy-acp",
+    window_key: "gemini_weekly",
+    remaining_percentage: 0,
+    is_exhausted: 1,
+    next_reset_at: null,
+    window_duration_ms: null,
+    raw_data: null,
+  });
+  assert.equal(snapshots.getLatestQuotaSnapshotsForConnection(id).length, 1);
+  limits.setProviderLimitsCache(id, {
+    plan: "Trial",
+    quotas: { gemini_weekly: { remainingPercentage: 1 } },
+    message: null,
+    fetchedAt: new Date(0).toISOString(),
+  });
+  await models.replaceSyncedAvailableModelsForConnection("agy-acp", id, [
+    { id: "old", name: "Old profile", source: "imported" },
+  ]);
+  const repaired = await persistAgyAcpConnection({ email: email.toUpperCase(), homeId }, "win32");
+  assert.equal(repaired.id, old.id);
+  assert.equal(repaired.reconnected, true);
+  assert.equal(repaired.name, "Work");
+  assert.equal(repaired.priority, before?.priority);
+  assert.equal(repaired.isActive, false);
+  assert.ok(!repaired.lastError);
+  assert.equal(health.getCredentialHealth(id), undefined);
+  assert.equal(limits.getProviderLimitsCache(id), null);
+  assert.deepEqual(snapshots.getLatestQuotaSnapshotsForConnection(id), []);
+  assert.ok(snapshots.getQuotaSnapshots({ connectionId: id, since: "1970-01-01" }).length >= 2);
+  assert.deepEqual(await models.getSyncedAvailableModelsForConnection("agy-acp", id), []);
+  assert.equal((await providersDb.getProviderConnectionById(id))?.syncedModelsAt ?? null, null);
+  const data = repaired.providerSpecificData as Record<string, unknown>;
+  assert.equal(data.agyHome, homeId);
+  assert.equal(data.agyStorage, "file");
+  assert.equal(data.autoSync, false);
+  assert.equal(data.agyTier, undefined);
+  assert.equal(data.agyTierId, undefined);
+  await assert.rejects(
+    () => persistAgyAcpConnection({ email, homeId: "aaaabbbb87654321" }, "win32"),
+    isAgyError("duplicate_account", 409)
+  );
+});
+
+test("a fresh sign-in repairs a CLI-owned row with an invalid home", async () => {
+  const email = "repair-home@example.test";
+  const row = await providersDb.createProviderConnection({
+    provider: "agy-acp",
+    authType: "none",
+    email,
+    name: "Broken profile",
+    providerSpecificData: { transport: "acp", agyHome: "invalid!", agyStorage: "file" },
+  });
+  const repaired = await persistAgyAcpConnection({ email, homeId: "abcdef89" });
+  assert.equal(repaired.id, row.id);
+  assert.equal(homeIdOfAuth(repaired), "abcdef89");
+});
+
+test("a CLI-owned row missing its home can sign back in without losing its id", async () => {
+  const email = "missing-home@example.test";
+  const row = await providersDb.createProviderConnection({
+    provider: "agy-acp",
+    authType: "none",
+    email,
+    name: "Missing profile",
+  });
+  const repaired = await persistAgyAcpConnection({ email, homeId: "abcdef90" });
+  assert.equal(repaired.id, row.id);
+  assert.equal(repaired.reconnected, true);
+  assert.equal(homeIdOfAuth(repaired), "abcdef90");
+});
+
+test("a failed catalog reset rolls back the ACP home change", async () => {
+  const row = await persistAgyAcpConnection({ homeId: "abababab", email: "rollback@example.test" });
+  const id = String(row.id);
+  const models = await import("../../src/lib/db/models.ts");
+  await models.replaceSyncedAvailableModelsForConnection("agy-acp", id, [
+    { id: "old", name: "Old" },
+  ]);
+  const db = core.getDbInstance();
+  db.exec(`CREATE TEMP TRIGGER fail_acp_reset BEFORE DELETE ON key_value
+    WHEN OLD.namespace = 'syncedAvailableModels' BEGIN SELECT RAISE(ABORT, 'synthetic catalog failure'); END;`);
+  try {
+    await assert.rejects(
+      persistAgyAcpOAuthConnection({
+        existing: row,
+        tokenData: { email: row.email, accessToken: "fixture" },
+      }),
+      /synthetic catalog failure/
+    );
+  } finally {
+    db.exec("DROP TRIGGER fail_acp_reset");
+  }
+  assert.equal(homeIdOfAuth(await providersDb.getProviderConnectionById(id)), "abababab");
+  const saved = await models.getSyncedAvailableModelsForConnection("agy-acp", id);
+  assert.equal(saved[0]?.id, "old");
 });
 
 test("refuses to shadow a connection that imports a token", async () => {
@@ -194,6 +333,24 @@ test("a rolled-back connection write removes its unreferenced home", async (t) =
   assert.equal(fs.existsSync(home), false);
 });
 
+test("a skipped ACP probe cannot activate an unverified connection", async () => {
+  const { testSingleConnection } = await import("../../src/app/api/providers/[id]/test/route.ts");
+  const row = await providersDb.createProviderConnection({
+    provider: "agy-acp",
+    authType: "none",
+    isActive: false,
+    name: "Unverified",
+    providerSpecificData: { transport: "acp", agyHome: "abcdef80" },
+  });
+  const id = String(row.id);
+  const result = await testSingleConnection(id, undefined, {
+    allowLocalSpawn: false,
+    allowLocalRuntimeProbe: false,
+  });
+  assert.equal("skipped" in result && result.skipped, true);
+  assert.equal((await providersDb.getProviderConnectionById(id))?.isActive, false);
+});
+
 test("native quota refresh requires trusted local access", async () => {
   const { GET } = await import("../../src/app/api/usage/[connectionId]/route.ts");
   const connection = await persistAgyAcpConnection({
@@ -255,6 +412,8 @@ test("a browser exchange writes the token into a home and stores no credential",
     const specific = connection.providerSpecificData as Record<string, unknown>;
     assert.equal(specific.transport, "acp");
     const homeId = specific.agyHome as string;
+    assert.equal(specific.agyStorage, "file");
+    assert.equal(specific.authMethod, "oauth");
     assert.match(homeId, /^[a-z0-9]{16}$/);
     assert.equal(connection.authType, "none");
     assert.ok(!connection.accessToken, "the row holds no token; the CLI file does");
@@ -276,6 +435,54 @@ test("a browser exchange writes the token into a home and stores no credential",
     else process.env.AGY_CLI_ACCOUNTS_DIR = previous;
     fs.rmSync(homes, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
+});
+
+test("browser sign-in matches a CLI-owned row by email and leaves its previous home intact", async () => {
+  const homeId = "beef1234";
+  const previous = homeOf(homeId);
+  assert.ok(previous);
+  fs.mkdirSync(previous, { recursive: true });
+  const row = await persistAgyAcpConnection({ homeId, email: "same@example.test" });
+  const reconnected = await persistAgyAcpOAuthConnection({
+    tokenData: { email: "SAME@example.test", accessToken: "fixture", refreshToken: "fixture" },
+  });
+  assert.equal(reconnected.id, row.id);
+  assert.notEqual(homeIdOfAuth(reconnected), homeId);
+  assert.equal(fs.existsSync(previous), true);
+  assert.deepEqual(fs.readdirSync(previous), []);
+});
+
+test("a delayed legacy adoption cannot run in a second home after sign-in", async () => {
+  const row = await persistAgyAcpConnection({ homeId: "deadbeef", email: "adoption@example.test" });
+  const { adoptOAuthTokenHome } = await import("../../open-sse/executors/agyCliExecutor.ts");
+  const homes = process.env.AGY_CLI_ACCOUNTS_DIR!;
+  fs.mkdirSync(homes, { recursive: true });
+  const before = fs.readdirSync(homes);
+  const adopted = await adoptOAuthTokenHome({
+    connectionId: String(row.id),
+    accessToken: "fixture",
+  });
+  assert.equal(adopted, null);
+  assert.deepEqual(fs.readdirSync(homes), before);
+  assert.equal(
+    homeIdOfAuth(await providersDb.getProviderConnectionById(String(row.id))),
+    "deadbeef"
+  );
+});
+
+test("an explicit browser re-auth cannot replace a different account", async () => {
+  const row = await persistAgyAcpConnection({ homeId: "abcd1234", email: "owner@example.test" });
+  await assert.rejects(
+    () =>
+      persistAgyAcpOAuthConnection({
+        existing: row,
+        tokenData: { email: "other@example.test", accessToken: "fixture" },
+      }),
+    isAgyError("account_mismatch", 409)
+  );
+  const stored = await providersDb.getProviderConnectionById(String(row.id));
+  assert.equal(homeIdOfAuth(stored), "abcd1234");
+  assert.equal(stored?.email, "owner@example.test");
 });
 
 test("a re-auth converts the existing row in place instead of forking it", async () => {

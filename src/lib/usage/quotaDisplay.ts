@@ -1,5 +1,7 @@
 import { getQuotaCacheState, type QuotaCacheEntry } from "@/domain/quotaCacheState";
 import { getAllProviderLimitsCache, type ProviderLimitsCacheEntry } from "@/lib/db/providerLimits";
+import { AGY_SIGN_IN_REQUIRED } from "@omniroute/open-sse/services/agyCliPlatform.ts";
+import { getAgyAccountProfiles } from "@/lib/db/providers/agyAccountHome";
 import {
   getQuotaDisplaySnapshots,
   type QuotaDisplaySnapshot,
@@ -103,7 +105,38 @@ export function getProviderLimitsDisplayMap(): Record<string, ProviderLimitsCach
     if (!known.has(id) || entry.provider === "codex") continue;
     appendRuntimeSnapshots(snapshots, id, entry);
   }
-  return projectQuotaDisplay(caches, snapshots);
+  if (!known.size) return caches;
+  const cutoffs = new Map<string, number>();
+  for (const profile of getAgyAccountProfiles()) {
+    if (!known.has(profile.id)) continue;
+    const entry = caches[profile.id];
+    if (profile.needsSignIn) {
+      cutoffs.set(profile.id, Infinity);
+      if (entry) {
+        caches[profile.id] = {
+          quotas: {},
+          plan: null,
+          message: AGY_SIGN_IN_REQUIRED,
+          fetchedAt: entry.fetchedAt,
+        };
+      }
+      continue;
+    }
+    const signedInAt = Date.parse(profile.importedAt ?? "");
+    if (!Number.isFinite(signedInAt)) continue;
+    cutoffs.set(profile.id, signedInAt);
+    if (entry && Date.parse(entry.fetchedAt) < signedInAt) delete caches[profile.id];
+  }
+  // Old snapshots stay in history but must not restore the previous home's quota.
+  return projectQuotaDisplay(
+    caches,
+    cutoffs.size
+      ? snapshots.filter((row) => {
+          const cutoff = cutoffs.get(row.connection_id);
+          return cutoff === undefined || Date.parse(row.created_at) >= cutoff;
+        })
+      : snapshots
+  );
 }
 function appendRuntimeSnapshots(
   snapshots: QuotaDisplaySnapshot[],

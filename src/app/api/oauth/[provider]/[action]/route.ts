@@ -16,6 +16,7 @@ import {
   findExistingOAuthConnectionMatch,
 } from "@/lib/oauth/connectionPersistence";
 import { persistAgyAcpOAuthConnection } from "@/lib/oauth/utils/agyAcpAccounts";
+import { AgyAuthFileError } from "@/lib/oauth/utils/agyAuthImport";
 import { createDeviceFlowTicket, getDeviceFlowTicketStatus } from "@/lib/oauth/deviceFlowTickets";
 import {
   createProviderConnection,
@@ -44,6 +45,7 @@ import {
 } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
+import { AUTHZ_HEADER_PEER_LOCALITY } from "@/server/authz/headers";
 import {
   isQwenworkProvider,
   qwenworkEnterpriseDomainSchema,
@@ -606,7 +608,13 @@ export async function POST(
         const existing = await getProviderConnections({ provider });
         // Codex accounts sharing an email require workspaceId/chatgptUserId
         // agreement to be treated as the same account (#7737).
-        match = findExistingOAuthConnectionMatch(existing, provider, tokenData, connectionId);
+        if (provider === "agy-acp" && connectionId) {
+          match = existing.find((row) => row.id === connectionId);
+          if (!match)
+            return NextResponse.json({ error: "ACP connection not found" }, { status: 404 });
+        } else {
+          match = findExistingOAuthConnectionMatch(existing, provider, tokenData, connectionId);
+        }
       }
       if (provider === "agy-acp") {
         // The ACP executor spawns `agy` in the connection's home, so the token
@@ -631,7 +639,13 @@ export async function POST(
       // Auto sync to Cloud if enabled
       // A connection added here has no catalog until its first sync; the
       // scheduler only reaches it on the next six-hour tick.
-      triggerAutoModelSync(connection);
+      if (provider !== "agy-acp") triggerAutoModelSync(connection);
+      else if (
+        connection.isActive !== false &&
+        request.headers.get(AUTHZ_HEADER_PEER_LOCALITY) === "loopback"
+      ) {
+        triggerAutoModelSync(connection, { mode: "import" });
+      }
       await syncToCloudIfEnabled();
 
       return NextResponse.json({
@@ -1052,6 +1066,12 @@ export async function POST(
 
     return NextResponse.json({ error: "Unknown action" }, { status: 400 });
   } catch (error) {
+    if (error instanceof AgyAuthFileError) {
+      return NextResponse.json(
+        { error: sanitizeErrorMessage(error), code: error.code },
+        { status: error.status }
+      );
+    }
     console.error("OAuth POST error:", error);
     const detail = sanitizeErrorMessage(error instanceof Error ? error.message : String(error));
     return NextResponse.json({ error: detail || "Internal server error" }, { status: 500 });

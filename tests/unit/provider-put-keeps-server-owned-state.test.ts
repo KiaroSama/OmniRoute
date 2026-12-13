@@ -109,6 +109,34 @@ test("PUT cannot inject server-owned keys the server never stored", async () => 
   assert.equal(psd.apiKeyHealth?.primary.status, "warning");
 });
 
+test("an old dashboard form cannot restore a previous ACP profile after reauthentication", async () => {
+  const current = {
+    agyHome: "bbbbbbbb",
+    agyStorage: "file",
+    agyTier: "Paid Pro",
+    importedAt: "2026-12-13T00:00:00Z",
+  };
+  const row = await providers.createProviderConnection({
+    provider: "agy-acp",
+    authType: "none",
+    name: "ACP",
+    providerSpecificData: current,
+  });
+  const id = String(row.id);
+  await put(id, {
+    providerSpecificData: {
+      agyHome: "aaaaaaaa",
+      agyStorage: "old",
+      agyTier: "Trial",
+      agyTierId: "old-tier",
+      importedAt: "2026-01-01T00:00:00Z",
+      autoSync: false,
+    },
+  });
+  const stored = (await providers.getProviderConnectionById(id))?.providerSpecificData;
+  assert.deepEqual(stored, { ...current, autoSync: false });
+});
+
 test("PUT with a replaced primary key still clears the stored primary health", async () => {
   const id = await seed();
   await put(id, { apiKey: "synthetic-replacement-key", providerSpecificData: {} });

@@ -23,7 +23,15 @@ import fs from "node:fs";
 import os from "node:os";
 import { spawn, type ChildProcess } from "node:child_process";
 
-import { inAccount, childEnv, agySpawnSpec, agyHomeOf, findAgyBinary } from "../agyCliPlatform.ts";
+import {
+  AGY_SIGN_IN_REQUIRED,
+  agyHomeOf,
+  agySpawnSpec,
+  childEnv,
+  findAgyBinary,
+  inAccount,
+  requiresAgySignIn,
+} from "../agyCliPlatform.ts";
 import { hasUsableAgyAccountHome } from "../agyTransport.ts";
 import {
   parseAntigravityQuotaSummary,
@@ -298,9 +306,10 @@ export function adaptAgyUsageGroups(groups: unknown[]): unknown[] {
  */
 export function buildAgyCliUsage(raw: string, plan?: string): AgyCliUsage {
   const { groups, plan: envelopePlan } = extractAgyUsageGroups(raw);
+  const currentPlan = envelopePlan?.trim() || plan;
   const summary = parseAntigravityQuotaSummary(
     { groups: adaptAgyUsageGroups(groups) },
-    plan || envelopePlan
+    currentPlan
   );
 
   const mappedGroups = summary.groups.map((group) => ({
@@ -321,7 +330,7 @@ export function buildAgyCliUsage(raw: string, plan?: string): AgyCliUsage {
   ) as AgyCliUsage["quotas"];
 
   return {
-    plan: plan || envelopePlan || "Unknown",
+    plan: currentPlan || "Unknown",
     quotaGroups: mappedGroups,
     quotas,
     quotaSource: "agyUsage",
@@ -342,10 +351,11 @@ export async function readAgyUsage(
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const env = options.env ?? process.env;
   const runner = options.run ?? spawnAgyUsage;
-  const version = await agyVersion(binary, { ...options, env });
-  const args = agyUsageArgs(version, timeoutMs);
-  const stdout = await runInAccount(options.home, () => runner({ binary, args, timeoutMs, env }));
-  return buildAgyCliUsage(stdout);
+  return runInAccount(options.home, async () => {
+    const version = await agyVersion(binary, { ...options, env });
+    const args = agyUsageArgs(version, timeoutMs);
+    return buildAgyCliUsage(await runner({ binary, args, timeoutMs, env }));
+  });
 }
 
 /** The binary for this account, or the actionable failure. */
@@ -458,8 +468,24 @@ export async function getAgyCliUsage(
   options: ReadAgyUsageOptions = {}
 ): Promise<AgyCliUsage> {
   const settings = (recordOf(connection.providerSpecificData) ?? {}) as JsonRecord;
-  const plan = typeof settings.agyTier === "string" ? settings.agyTier : undefined;
-  if (!hasUsableAgyAccountHome(connection)) {
+  const usableHome = hasUsableAgyAccountHome(connection);
+  if (
+    connection.provider?.toLowerCase() === "agy-acp" &&
+    (!usableHome || requiresAgySignIn(connection))
+  ) {
+    return cliUsageUnavailable(undefined, AGY_SIGN_IN_REQUIRED);
+  }
+  const explicitTier = typeof settings.agyTier === "string" ? settings.agyTier.trim() : undefined;
+  // OAuth-signed rows carry the raw tier (`g1-pro-tier`); the chip should read a
+  // plan name instead of Unknown even when the CLI envelope omits one.
+  const rawPlan =
+    explicitTier ||
+    (typeof settings.tier === "string" && settings.tier
+      ? settings.tier.replace(/-tier$/, "").replace(/-/g, " ")
+      : undefined);
+  // `g1-pro-tier` is the plan id; the badge reads better with the product name.
+  const plan = rawPlan?.replace(/^g1 /, "Google AI ");
+  if (!usableHome) {
     return cliUsageUnavailable(plan, "agy: this connection has no valid account home.");
   }
   const home = agyHomeOf(connection, options.env ?? process.env);

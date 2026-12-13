@@ -76,6 +76,35 @@ test("the catalog is read once per connection and cached", async () => {
   assert.equal(other.models.length, 5);
 });
 
+test("discovery follows a new home even when the connection id and cache time stay the same", async () => {
+  const { currentHome, homeOf } = await import("../../open-sse/services/agyCliPlatform.ts");
+  const homes: Array<string | null> = [];
+  const options = {
+    connectionId: "reconnected",
+    provider: "agy-acp",
+    binary: "/fake/agy",
+    run: async () => {
+      homes.push(currentHome());
+      return homes.length === 1 ? "first\tFirst" : "second\tSecond";
+    },
+  };
+  const first = { agyHome: "11111111", agyStorage: "file" };
+  const second = { agyHome: "22222222", agyStorage: "file" };
+  clearAgyModelCache(options.connectionId);
+  await readAgyCliModels({ ...options, providerSpecificData: first });
+  if (process.platform === "win32") {
+    const legacy = await readAgyCliModels({
+      ...options,
+      providerSpecificData: { agyHome: first.agyHome },
+    });
+    assert.deepEqual(legacy.models, []);
+    assert.match(legacy.failure ?? "", /sign-in/i);
+  }
+  const result = await readAgyCliModels({ ...options, providerSpecificData: second });
+  assert.deepEqual(homes, [homeOf(first.agyHome), homeOf(second.agyHome)]);
+  assert.equal(result.models[0].id, "second");
+});
+
 test("an explicit refresh bypasses the cache", async () => {
   clearAgyModelCache();
   let calls = 0;
@@ -124,12 +153,34 @@ test("dedicated ACP model reads require a registered home", async () => {
   }
 });
 
+test("discovery keeps new CLI models and adds missing catalog models without duplicates", () => {
+  const live = [{ id: "new-model", name: "Live" }];
+  assert.deepEqual(
+    toDiscoveryModels(live, [
+      { id: "new-model", name: "Stale" },
+      { id: "gemini-4-carbon", name: "Carbon" },
+      { id: "gemini-4-neon-xhigh", name: "Neon" },
+    ]),
+    [
+      { id: "new-model", name: "Live", offeredByAccount: true },
+      { id: "gemini-4-carbon", name: "Carbon" },
+      { id: "gemini-4-neon-xhigh", name: "Neon" },
+    ]
+  );
+  assert.equal(live.length, 1, "the per-account cache stays CLI-only");
+});
+
 test("the discovery response keeps the CLI's ids and names", () => {
-  assert.deepEqual(toDiscoveryModels(parseAgyModelsOutput(REAL_MODELS)), [
-    { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
-    { id: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
-    { id: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
-    { id: "gemini-pro-orchestrator-high", name: "Orchestrator (Pro) (High)" },
-    { id: "claude-opus-5-5", name: "Claude Opus 5.5" },
-  ]);
+  const models = toDiscoveryModels(parseAgyModelsOutput(REAL_MODELS));
+  assert.ok(models.every((model) => model.offeredByAccount === true));
+  assert.deepEqual(
+    models.map(({ id, name }) => [id, name]),
+    [
+      ["gemini-4-neon-high", "Gemini 4 Neon (High)"],
+      ["gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"],
+      ["gemini-4-neon-medium", "Gemini 4 Neon (Medium)"],
+      ["gemini-pro-orchestrator-high", "Orchestrator (Pro) (High)"],
+      ["claude-opus-5-5", "Claude Opus 5.5"],
+    ]
+  );
 });

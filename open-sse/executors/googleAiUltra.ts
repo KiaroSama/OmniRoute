@@ -111,17 +111,39 @@ function toolSignature(source: Json): string | null {
     : null;
 }
 
+function isToolResultPart(value: unknown): boolean {
+  const part = record(value);
+  if (part.type === "text") return typeof part.text === "string";
+  return part.type === "image" && (typeof part.data === "string" || typeof part.uri === "string");
+}
+
+function toolResultValue(content: unknown): unknown {
+  if (Array.isArray(content)) {
+    if (!content.length) return "[]";
+    const parts = content.flatMap((item) =>
+      record(item).type === "image_url" ? (imageContent(item) ?? []) : [item]
+    );
+    if (!parts.every(isToolResultPart)) return JSON.stringify(parts);
+    if (parts.some((item) => record(item).type === "image")) return parts;
+  } else if (content && typeof content === "object") {
+    return content;
+  }
+  const text = coerceText(content);
+  const first = text.trimStart()[0];
+  if (first !== "{" && first !== "[") return text;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    // Interactions reserves arrays for typed content, not arbitrary lists returned by tools.
+    if (Array.isArray(parsed) && (!parsed.length || !parsed.every(isToolResultPart))) return text;
+    return parsed;
+  } catch {
+    return text;
+  }
+}
+
 function functionResult(message: Json, names: Map<string, string>): Json {
   const callId = String(message.tool_call_id ?? "");
-  const text = coerceText(message.content);
-  let result: unknown = text;
-  if (text.trim().startsWith("{") || text.trim().startsWith("[")) {
-    try {
-      result = JSON.parse(text);
-    } catch {
-      result = text;
-    }
-  }
+  const result = toolResultValue(message.content);
   const step: Json = { type: "function_result", call_id: callId, result };
   const name = names.get(callId) || message.name;
   if (typeof name === "string" && name) step.name = name;

@@ -55,7 +55,7 @@ import { retireUnreportedQuotaWindows } from "@/domain/quotaSnapshotPersistence"
 // verification state, Alibaba free-tier quota state, custom header origins). A form loaded earlier carries
 // stale copies, so PUT keeps the stored value and ignores whatever the client sends.
 const SERVER_OWNED_PSD_KEY =
-  /^(apiKeyHealth|verification(Url|At|CooldownUntil)|alibaba(No)?Free.*|customHeaderOverrideNames)$/;
+  /^(apiKeyHealth|verification(Url|At|CooldownUntil)|alibaba(No)?Free.*|customHeaderOverrideNames|agy(Home|Storage|Tier|TierId))$/;
 
 function keepServerOwnedPsd(
   merged: Record<string, unknown>,
@@ -347,6 +347,12 @@ export async function PUT(request: Request, { params }: { params: Promise<{ id: 
       }
       const mergedPsd = { ...existingPsd, ...incomingPsd };
       keepServerOwnedPsd(mergedPsd, existingPsd);
+      if (existing.provider === "agy-acp") {
+        for (const key of ["importedAt", "authMethod", "tier"]) {
+          if (Object.hasOwn(existingPsd, key)) mergedPsd[key] = existingPsd[key];
+          else delete mergedPsd[key];
+        }
+      }
       if (existing.provider === "qwenwork-enterprise") {
         delete mergedPsd.enterpriseHost;
         if (typeof existingPsd.enterpriseHost === "string") {
@@ -457,12 +463,19 @@ export async function PUT(request: Request, { params }: { params: Promise<{ id: 
     }
 
     const updated = await updateProviderConnection(id, updateData, {
+      expectedProviderSpecificData:
+        existing.provider === "agy-acp" && updateData.providerSpecificData
+          ? (existing.providerSpecificData ?? {})
+          : undefined,
       disabledMediaKinds:
         rawIncomingPsd?.disabledKinds === undefined
           ? undefined
           : getDisabledMediaKinds(rawIncomingPsd),
       mediaServiceChange: mediaService,
     });
+    if (!updated && existing.provider === "agy-acp") {
+      return NextResponse.json({ error: "Connection changed. Reload and retry." }, { status: 409 });
+    }
 
     // A new key starts with a clean quota state: the old key's exhausted snapshot must not pause
     // it, in this process (cache entry) or after a restart (snapshot hydration). History stays.

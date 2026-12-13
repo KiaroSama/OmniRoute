@@ -3015,7 +3015,10 @@ async function handleSingleModelWithProfile(
       // Combo targets never emergency-hop: the combo is the operator's fallback policy
       // (target-level orchestration plus the global fallback #689 after it), and a
       // per-target hop burns extra upstream calls against exhausted providers (#1731).
-      const emergencyHopAllowed = !runtimeOptions.providerFailoverPending && !comboName;
+      const emergencyHopAllowed =
+        !runtimeOptions.providerFailoverPending &&
+        !comboName &&
+        !(provider === "agy-acp" && hasForcedConnection);
       if (!runtimeOptions.emergencyFallbackTried && emergencyHopAllowed) {
         const fallbackDecision = await resolveEmergencyFallbackDecision(
           Number(result.status || 0),

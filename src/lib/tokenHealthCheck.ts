@@ -19,6 +19,10 @@ import { getCachedProviderConnectionById } from "@/lib/db/readCache";
 import { getSettings } from "@/lib/db/settings";
 import { resolveGuardedProxyConfig } from "@/lib/tokenHealthCheckProxyGuard";
 import * as tokenRefresh from "@omniroute/open-sse/services/tokenRefresh.ts";
+import {
+  AGY_SIGN_IN_REQUIRED,
+  requiresAgySignIn,
+} from "@omniroute/open-sse/services/agyCliPlatform.ts";
 import { createProviderLimiter } from "@/lib/providerConcurrencyLimiter";
 import { ROTATION_LOCK_GROUP } from "@omniroute/open-sse/services/refreshSerializer.ts";
 import { isTransientRefreshError } from "@omniroute/open-sse/services/tokenRefresh/transientError.ts";
@@ -42,6 +46,7 @@ import {
 import { waitForGoogleRefreshSlot } from "@/lib/tokenHealthGoogleGap";
 
 const LOG_PREFIX = "[HealthCheck]";
+
 const TRUE_ENV_VALUES = new Set(["1", "true", "yes", "on"]);
 const TICK_MS = 60 * 1000; // sweep interval: every 60 seconds (restored — #7719 dropped the const but kept two call sites)
 const DEFAULT_BATCH_SIZE = 20;
@@ -527,6 +532,7 @@ export async function sweep(): Promise<number> {
       // #11488: web-cookie rows (auth_type 'cookie') were never swept — a dead
       // cookie stayed "active" until a live request failed against it.
       ...(await getProviderConnections({ authType: "cookie" })),
+      ...(await getProviderConnections({ provider: "agy-acp", authType: "none" })),
     ];
 
     if (!connections || connections.length === 0) return 0;
@@ -763,6 +769,34 @@ export async function checkConnection(conn: any) {
     return;
   }
 
+  if (!tokenRefresh.supportsTokenRefresh(conn.provider)) {
+    const stale = conn.provider === "agy-acp" && requiresAgySignIn(conn);
+    const lastCheck = Date.parse(conn.lastHealthCheckAt ?? "");
+    if (
+      (!stale || conn.errorCode === "agy_acp_cli_signed_out") &&
+      Date.now() - lastCheck < intervalMin * 60_000
+    )
+      return;
+    const now = new Date().toISOString();
+    const patch: Record<string, unknown> = { lastHealthCheckAt: now };
+    if (stale) {
+      patch.testStatus = "error";
+      patch.lastError = AGY_SIGN_IN_REQUIRED;
+      patch.lastErrorAt = now;
+      patch.errorCode = "agy_acp_cli_signed_out";
+    } else if (
+      !conn.testStatus &&
+      conn.provider === "agy-acp" &&
+      conn.providerSpecificData?.agyHome
+    ) {
+      patch.testStatus = "active";
+    }
+    await updateProviderConnection(conn.id, patch, {
+      expectedProviderSpecificData: conn.provider === "agy-acp" ? getPsd(conn) : undefined,
+    });
+    return;
+  }
+
   if (!conn.refreshToken || typeof conn.refreshToken !== "string") {
     if (isGitHubAccessTokenOnlyConnection(conn)) {
       const now = new Date().toISOString();
@@ -956,15 +990,6 @@ export async function checkConnection(conn: any) {
     log(
       `${LOG_PREFIX} Retrying expired ${conn.provider}/${getConnectionLogLabel(conn)} (attempt ${retryCount + 1}/${EXPIRED_RETRY_MAX})`
     );
-  }
-
-  if (!tokenRefresh.supportsTokenRefresh(conn.provider)) {
-    const now = new Date().toISOString();
-    await updateProviderConnection(conn.id, { lastHealthCheckAt: now });
-    log(
-      `${LOG_PREFIX} Skipping ${conn.provider}/${getConnectionLogLabel(conn)} (refresh unsupported)`
-    );
-    return;
   }
 
   const intervalMs = intervalMin * 60 * 1000;

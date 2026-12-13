@@ -13,6 +13,17 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-exec-db-"));
+process.env.DATA_DIR = dataDir;
+process.env.AGY_CLI_ACCOUNTS_DIR = path.join(dataDir, "homes");
+process.env.OMNIROUTE_AGY_AUTOINSTALL = "0";
+const core = await import("../../src/lib/db/core.ts");
+const providers = await import("../../src/lib/db/providers.ts");
+test.after(() => {
+  core.resetDbInstance();
+  fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
+
 /** A fake agy that answers one prompt with fixed text over ACP. */
 const FAKE_AGY = `import readline from "node:readline";
 const write = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
@@ -122,6 +133,7 @@ test("the agy-acp provider type answers through ACP with no environment marker",
         AGY_CLI_TRANSPORT: undefined,
         AGY_PATH: fake.path,
         AGY_BRIDGE_START_TIMEOUT_MS: "10000",
+        AGY_CLI_ACCOUNTS_DIR: path.join(workDir, "homes"),
         HOME: workDir,
         USERPROFILE: workDir,
         LOCALAPPDATA: workDir,
@@ -137,7 +149,9 @@ test("the agy-acp provider type answers through ACP with no environment marker",
             model: "gemini-3-pro",
             body: userMessage("what does a.txt say?"),
             stream: false,
-            credentials: credentials({ providerSpecificData: { agyHome: account.id } }),
+            credentials: credentials({
+              providerSpecificData: { agyHome: account.id, agyStorage: "file" },
+            }),
           });
           const response = "response" in result ? result.response : result;
           assert.equal(response.status, 200);
@@ -155,6 +169,32 @@ test("the agy-acp provider type answers through ACP with no environment marker",
   }
 });
 
+test("an old Windows home never reaches the CLI in either response mode", async (t) => {
+  if (process.platform !== "win32") return t.skip("Windows migration");
+  const fake = installFakeAgy();
+  try {
+    await withEnv(
+      { AGY_PATH: fake.path, AGY_CLI_ACCOUNTS_DIR: path.dirname(fake.path) },
+      async () => {
+        const { executeViaAgyCli } = await import("../../open-sse/executors/agyCliExecutor.ts");
+        for (const stream of [false, true]) {
+          const { response } = await executeViaAgyCli({
+            model: "gemini-4-carbon",
+            provider: "agy-acp",
+            body: userMessage("hello"),
+            stream,
+            credentials: credentials({ providerSpecificData: { agyHome: "11112222" } }),
+          });
+          assert.equal(response.status, 409);
+          assert.match(await response.text(), /sign-in/i);
+        }
+      }
+    );
+  } finally {
+    fake.cleanup();
+  }
+});
+
 test("a token-holding agy-acp row without a home adopts one on first use", async () => {
   const fake = installFakeAgy();
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-exec-adopt-"));
@@ -168,7 +208,6 @@ test("a token-holding agy-acp row without a home adopts one on first use", async
         HOME: workDir,
         USERPROFILE: workDir,
         LOCALAPPDATA: workDir,
-        DATA_DIR: workDir,
         AGY_CLI_ACCOUNTS_DIR: homes,
       },
       async () => {
@@ -176,12 +215,18 @@ test("a token-holding agy-acp row without a home adopts one on first use", async
         const acp = await import("../../open-sse/services/agyCliAcp.ts");
         const executor = new AntigravityExecutor({ provider: "agy-acp" });
         try {
-          // The shape the OAuth route used to leave behind: a token, no home.
+          const row = await providers.createProviderConnection({
+            provider: "agy-acp",
+            authType: "oauth",
+            name: "Legacy",
+            providerSpecificData: { clientProfile: "cli" },
+          });
           const result = await executor.execute({
             model: "gemini-3-pro",
             body: userMessage("what does a.txt say?"),
             stream: false,
             credentials: credentials({
+              connectionId: String(row.id),
               refreshToken: "r",
               providerSpecificData: { clientProfile: "cli" },
             }),
@@ -190,6 +235,9 @@ test("a token-holding agy-acp row without a home adopts one on first use", async
           assert.equal(response.status, 200);
           const ids = fs.readdirSync(homes);
           assert.equal(ids.length, 1, "a home was adopted for the token");
+          const stored = await providers.getProviderConnectionById(String(row.id));
+          const { homeIdOfAuth } = await import("../../open-sse/services/agyCliPlatform.ts");
+          assert.equal(homeIdOfAuth(stored), ids[0]);
           const tokenFile = path.join(
             homes,
             ids[0],
@@ -332,7 +380,7 @@ test(
       process.env.USERPROFILE = workDir;
       process.env.HOME = workDir;
       delete process.env.AGY_PATH;
-      await withEnv({ AGY_CLI_TRANSPORT: "acp" }, async () => {
+      await withEnv({ AGY_CLI_TRANSPORT: "acp", OMNIROUTE_AGY_AUTOINSTALL: "0" }, async () => {
         const { AntigravityExecutor } = await import("../../open-sse/executors/antigravity.ts");
         const acp = await import("../../open-sse/services/agyCliAcp.ts");
         const executor = new AntigravityExecutor();

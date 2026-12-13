@@ -49,6 +49,7 @@ import { LOCAL_PROVIDERS } from "@/shared/constants/providers";
 import { pickCodexConnectionForUser } from "@/lib/oauth/utils/codexConnectionSelection";
 import { isMicrosoftDesignerWebRetiredProviderId } from "@/shared/constants/designerWebRetirement";
 import { reconcileCodexUsageHistory } from "./providers/usageIdentityReconciliation";
+import { resetChangedAgyHome } from "./providers/agyAccountHome";
 import { isRuntimeRetiredProviderId } from "@/shared/constants/providerRetirement";
 import { applyCodexChildCooldownClearOnUpdate } from "./providers/codexAccountState";
 import { sameQwenworkEnterpriseIdentity } from "@/lib/providers/qwenworkIdentity";
@@ -1200,6 +1201,7 @@ export async function updateProviderConnection(
       merged,
     });
     _updateConnectionRow(db, id, encryptConnectionFields({ ...merged }));
+    resetChangedAgyHome(id, existingCamel, merged);
     const committedFence = opts?.onCodexFenceCommitted ? readCodexConnectionFence(id) : null;
     return { existing, merged, committedFence };
   })();

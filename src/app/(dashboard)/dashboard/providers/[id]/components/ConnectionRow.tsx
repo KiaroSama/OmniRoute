@@ -201,13 +201,13 @@ export default function ConnectionRow({
   const locale = useLocale();
   const timeZone = useDisplayTimeZone();
   const emailsVisible = useEmailPrivacyStore((s) => s.emailsVisible);
-  const displayName = isOAuth
-    ? pickDisplayValue(
-        [connection.name, connection.email, connection.displayName],
-        emailsVisible,
-        t("oauthAccount")
-      )
-    : connection.name;
+  // CLI-owned rows (agy-acp `none`) carry the email as their name without `isOAuth`;
+  // pickDisplayValue leaves non-email names untouched.
+  const displayName = pickDisplayValue(
+    [connection.name, connection.email, connection.displayName],
+    emailsVisible,
+    isOAuth ? t("oauthAccount") : ""
+  );
   const maskedApiKey = !isOAuth && connection.apiKey ? formatApiKeyLast4(connection.apiKey) : null;
   const applyCodexAuthLabel = providerText(t, "applyCodexAuthLocal", "Apply auth");
   const exportCodexAuthLabel = providerText(t, "exportCodexAuthFile", "Export auth");
@@ -305,17 +305,19 @@ export default function ConnectionRow({
   const quotaPanelSupported =
     supportsProviderQuota(String(connection.provider || ""), connection) &&
     isProviderQuotaVisible(connection);
-  // Subscription/plan label from the usage cache (claude tier, antigravity
-  // tier, grok subscription, …). Codex keeps its dedicated badge above. The
-  // badge is quota-derived, so it disappears together with the quota strip
-  // when the connection opts out or the provider has no usage API.
-  const planLabel =
-    quotaPanelSupported &&
-    !codexPlanLabel &&
-    typeof quotaCache?.plan === "string" &&
-    quotaCache.plan.trim()
-      ? quotaCache.plan.trim()
-      : null;
+  const reportedPlan = typeof quotaCache?.plan === "string" ? quotaCache.plan.trim() : "";
+  const settings = connection.providerSpecificData;
+  const sessionPlan =
+    connection.provider === "agy-acp" &&
+    settings?.agyStorage === "file" &&
+    typeof settings.agyTier === "string"
+      ? settings.agyTier.trim()
+      : "";
+  const plan =
+    connection.provider === "agy-acp" && (!reportedPlan || reportedPlan === "Unknown")
+      ? sessionPlan
+      : reportedPlan;
+  const planLabel = quotaPanelSupported && !codexPlanLabel ? plan : null;
   // #dario: this control is now a full mode selector (native/CLIProxyAPI/
   // Dario/fallback), not a binary toggle — cliproxyapiEnabled/
   // onToggleCliproxyapiMode are kept on the props interface for any other
@@ -846,8 +848,7 @@ export default function ConnectionRow({
             <span className="hidden sm:inline">{t("retest")}</span>
           </Button>
           {isChatGpt && <ChatGptManageUsageButton />}
-          {/* T12: Manual token refresh for OAuth accounts */}
-          {onRefreshToken && (
+          {onRefreshToken && connection.provider !== "agy-acp" && (
             <Button
               size="sm"
               variant="ghost"

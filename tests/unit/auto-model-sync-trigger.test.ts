@@ -22,15 +22,12 @@ const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "omniroute-auto-mode
 process.env.DATA_DIR = TEST_DATA_DIR;
 
 const core = await import("../../src/lib/db/core.ts");
-const { triggerAutoModelSync } = await import(
-  "../../src/lib/providerModels/autoModelSyncTrigger.ts"
-);
-const { getModelSyncInternalBaseUrl } = await import(
-  "../../src/shared/services/modelSyncScheduler.ts"
-);
-const { waitForConnectionFollowUps, getPendingConnectionFollowUpCount } = await import(
-  "../../src/lib/providers/connectionFollowUps.ts"
-);
+const { triggerAutoModelSync } =
+  await import("../../src/lib/providerModels/autoModelSyncTrigger.ts");
+const { getModelSyncInternalBaseUrl } =
+  await import("../../src/shared/services/modelSyncScheduler.ts");
+const { waitForConnectionFollowUps, getPendingConnectionFollowUpCount } =
+  await import("../../src/lib/providers/connectionFollowUps.ts");
 
 test.after(async () => {
   await waitForConnectionFollowUps(2000);
@@ -82,6 +79,28 @@ test("an agy connection syncs without any per-connection flag", async () => {
   );
   await waitForConnectionFollowUps(2000);
   assert.equal(calls.length, 2);
+});
+
+test("a new ACP home syncs immediately even if the old home's import is still pending", async () => {
+  const { calls, syncFn } = recorder();
+  const sync = (agyHome: string) =>
+    triggerAutoModelSync(
+      {
+        id: "acp-reconnected",
+        provider: "agy-acp",
+        providerSpecificData: { autoSync: true, agyHome },
+      },
+      { syncFn, mode: "import" }
+    );
+  assert.equal(sync("aaaaaaaa"), true);
+  assert.equal(sync("bbbbbbbb"), true);
+  assert.equal(sync("bbbbbbbb"), false);
+  await waitForConnectionFollowUps(2000);
+  assert.deepEqual(
+    calls.map(({ id }) => id),
+    ["acp-reconnected", "acp-reconnected"]
+  );
+  assert.equal(sync("bbbbbbbb"), false);
 });
 
 test("an explicit autoSync:false is honoured even for agy", async () => {

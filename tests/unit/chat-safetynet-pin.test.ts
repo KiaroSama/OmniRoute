@@ -33,6 +33,14 @@ test("safety-net combo redirect forwards the caller's connection pin", () => {
   }
 });
 
+test("a direct ACP pin cannot take the emergency hop to a different provider", () => {
+  const guard = blockBetween(
+    "const emergencyHopAllowed",
+    "const fallbackDecision = await resolveEmergencyFallbackDecision"
+  );
+  assert.match(guard, /!\(provider === "agy-acp" && hasForcedConnection\)/);
+});
+
 test("emergency fallback still clears the connection pin", () => {
   const found = assignments(
     blockBetween("EMERGENCY_FALLBACK", "no strategy for emergency fallback")

@@ -1,6 +1,7 @@
 import { splitCodexReasoningSuffix } from "@omniroute/open-sse/executors/codex/reasoningSuffix.ts";
 import { resolveAntigravityModelId } from "@omniroute/open-sse/config/antigravityModelAliases.ts";
 import { isRegisteredImageModel } from "@omniroute/open-sse/config/imageRegistry";
+import { getRegisteredProviderEffortBaseModelId } from "@omniroute/open-sse/utils/registeredEffortVariants.ts";
 import { isModelAdvertisedByConnection } from "@/domain/connectionModelRules";
 import { getAzureDeployments, isAzureOpenAIProvider } from "@/domain/azureDeployments";
 import { isSelfHostedChatProvider } from "@/shared/constants/providers";
@@ -102,7 +103,16 @@ function recordConnectionInventories(
 ): void {
   for (const [connectionId, models] of Object.entries(byConnection)) {
     if (!Array.isArray(models) || models.length === 0) continue;
-    const ids = new Set(models.map((m) => m.id));
+    const ids = new Set<string>();
+    for (const model of models) {
+      if (providerId === "agy-acp") {
+        if (!model.offeredByAccount) continue;
+        const base = getRegisteredProviderEffortBaseModelId(providerId, model.id);
+        if (base) ids.add(base);
+      }
+      ids.add(model.id);
+    }
+    if (!ids.size) continue;
     if (isPerAccountCatalogProvider(providerId)) recordPerAccountInventory(connectionId, ids, acc);
     else acc.advertised.set(connectionId, ids);
   }

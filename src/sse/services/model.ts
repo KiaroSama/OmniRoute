@@ -587,8 +587,6 @@ async function lookupModelMeta(
     applyInferredTargetFormat(metadata, syncedMatch, registryMatch, providerId, resolvedModelId);
 
     const chatAvailable = isChatAvailable(available, providerId, resolvedModelId, syncedMatch);
-    // Tell the caller WHY a live-catalog provider refused the id: a registered
-    // model the account lacks is a plan/tier restriction, not a typo.
     const offeredIds = syncedModels
       .map((model) => model.id)
       .filter(Boolean)
@@ -597,9 +595,11 @@ async function lookupModelMeta(
     const unavailableReason =
       chatAvailable || !liveCatalog.authoritative
         ? undefined
-        : registryMatch
-          ? `It is a known ${providerId} model, but this account's live catalog reports it disabled (usually a paid-plan restriction). The account offers: ${offeredText}.`
-          : `The account's live catalog only offers: ${offeredText}.`;
+        : providerId === "agy-acp"
+          ? `The active ACP catalog only offers: ${offeredText}.`
+          : registryMatch
+            ? `It is a known ${providerId} model, but this account's live catalog reports it disabled (usually a paid-plan restriction). The account offers: ${offeredText}.`
+            : `The account's live catalog only offers: ${offeredText}.`;
     return { modelId: resolvedModelId, metadata, available: chatAvailable, unavailableReason };
   } catch {
     return { modelId, metadata: {}, available: isChatAvailable(true, providerId, modelId) };

@@ -35,6 +35,8 @@ export function isAntigravityFamily(provider: unknown): boolean {
 
 function readEffortAddress(address: string, target: Target | null | undefined) {
   const [provider, model, extra] = address.split("/");
+  // Dedicated ACP resolves effort in its own session, never from an HTTP account's offers.
+  if (provider === "agy-acp" || target?.providerId === "agy-acp") return null;
   if (
     !isAntigravityFamily(provider) ||
     extra !== undefined ||
@@ -57,7 +59,8 @@ async function loadFreshNativeAccounts(provider: string) {
   return Promise.all(
     connections.flatMap((connection) => {
       const { id, provider: storedProvider } = connection;
-      if (typeof id !== "string" || !isAntigravityFamily(storedProvider)) return [];
+      if (typeof id !== "string" || (storedProvider !== "agy" && storedProvider !== "antigravity"))
+        return [];
       const stored = String(storedProvider);
       return getFreshAntigravityModelsForConnection(id).then((models) => ({
         connectionId: id,

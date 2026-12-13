@@ -188,7 +188,70 @@ test("a failed reading is backed off, and a success clears it", async () => {
   assert.equal(third.message, undefined);
 });
 
-test("the plan the connection already stored is kept when the report has none", () => {
+test("a current CLI plan beats a cached tier from an earlier sign-in", () => {
+  const report = JSON.parse(REAL_USAGE);
+  report._meta = { plan: "Google AI Pro" };
+  const reading = buildAgyCliUsage(JSON.stringify(report), "Google AI Pro · Trial");
+  assert.equal(reading.plan, "Google AI Pro");
+});
+
+test("both CLI probes run in the selected account and preserve its exact plan", async () => {
+  const { currentHome, homeOf } = await import("../../open-sse/services/agyCliPlatform.ts");
+  const homes: Array<string | null> = [];
+  const agyHome = "abcd1234";
+  const usage = await getAgyCliUsage(
+    { provider: "agy-acp", providerSpecificData: { agyHome, agyStorage: "file" } },
+    {
+      binary: "/fake/agy-isolated",
+      run: async ({ args }) => {
+        homes.push(currentHome());
+        if (args.includes("--version")) return "1.5.30";
+        return JSON.stringify({ ...JSON.parse(REAL_USAGE), _meta: { plan: "Paid Pro" } });
+      },
+    }
+  );
+  assert.deepEqual(homes, [homeOf(agyHome), homeOf(agyHome)]);
+  assert.equal(usage.plan, "Paid Pro");
+});
+
+test("an unverified Windows home returns no cached plan or quota", async (t) => {
+  if (process.platform !== "win32") return t.skip("Windows migration");
+  let calls = 0;
+  const usage = await getAgyCliUsage(
+    { provider: "agy-acp", providerSpecificData: { agyHome: "abc12345", agyTier: "Trial" } },
+    {
+      binary: "/fake/old-profile",
+      run: async () => {
+        calls++;
+        return REAL_USAGE;
+      },
+    }
+  );
+  assert.equal(calls, 0);
+  assert.match(usage.message ?? "", /sign-in/i);
+  assert.equal(usage.plan, "Unknown");
+  assert.deepEqual(usage.quotas, {});
+});
+
+test("a missing ACP home cannot supply a cached tier", async () => {
+  let calls = 0;
+  const usage = await getAgyCliUsage(
+    { provider: "agy-acp", providerSpecificData: { agyTier: "Trial" } },
+    {
+      binary: "/fake/missing-profile",
+      run: async () => {
+        calls++;
+        return REAL_USAGE;
+      },
+    }
+  );
+  assert.equal(calls, 0);
+  assert.equal(usage.plan, "Unknown");
+  assert.deepEqual(usage.quotas, {});
+  assert.match(usage.message ?? "", /home|sign-in/i);
+});
+
+test("a missing plan stays unknown", () => {
   const usage = buildAgyCliUsage(REAL_USAGE);
   assert.equal(usage.plan, "Unknown");
 });

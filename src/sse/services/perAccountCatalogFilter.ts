@@ -9,7 +9,7 @@ import { resolveAntigravityModelId } from "@omniroute/open-sse/config/antigravit
  * `agy` connections are served from the same account pool as `antigravity`, and a model can
  * be advertised only by them (Gemini 4 Argon), so both inventories are judged together.
  */
-const PER_ACCOUNT_CATALOG_PROVIDERS = new Set(["antigravity", "agy"]);
+const PER_ACCOUNT_CATALOG_PROVIDERS = new Set(["antigravity", "agy", "agy-acp"]);
 
 export function isPerAccountCatalogProvider(providerId: unknown): boolean {
   return typeof providerId === "string" && PER_ACCOUNT_CATALOG_PROVIDERS.has(providerId);

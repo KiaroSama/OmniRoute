@@ -10,6 +10,7 @@ import { REGISTRY } from "../../open-sse/config/providers/index.ts";
 import { agyModelId } from "../../open-sse/executors/agyCliExecutor.ts";
 import { resolveAgyTransport } from "../../open-sse/services/agyTransport.ts";
 import { OAUTH_PROVIDERS } from "../../src/shared/constants/providers/oauth.ts";
+import { isSupportedUsageConnection } from "../../src/lib/usage/providerLimits.ts";
 
 test("agy-acp is a distinct provider that shares the antigravity executor", () => {
   const entry = REGISTRY["agy-acp"];
@@ -36,6 +37,31 @@ test("an agy-acp model prefix is stripped before the CLI sees it", () => {
   assert.equal(agyModelId("agy-acp/gemini-4-hydrogen-high"), "gemini-4-hydrogen-high");
   assert.equal(agyModelId("agy/gemini-4-hydrogen-high"), "gemini-4-hydrogen-high");
   assert.equal(agyModelId("gemini-4-hydrogen-high"), "gemini-4-hydrogen-high");
+});
+
+test("an agy-acp row with a usable home reports usage whichever way it signed in", () => {
+  const home = "0123456789abcdef";
+  for (const authType of ["none", "oauth"]) {
+    assert.equal(
+      isSupportedUsageConnection({
+        id: `acp-${authType}`,
+        provider: "agy-acp",
+        authType,
+        providerSpecificData: { transport: "acp", agyHome: home },
+      }),
+      true,
+      authType
+    );
+  }
+  assert.equal(
+    isSupportedUsageConnection({
+      id: "acp-no-home",
+      provider: "agy-acp",
+      authType: "oauth",
+      providerSpecificData: { transport: "acp" },
+    }),
+    false
+  );
 });
 
 test("the provider catalog carries a display entry", () => {

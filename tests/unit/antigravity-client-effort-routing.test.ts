@@ -101,6 +101,18 @@ test("Claude Messages selects a fresh native tier while fixed entries stay fixed
   assert.ok(!(await readProjected()).some(({ id }) => id === "claude-opus-5-5"));
   process.env.ANTIGRAVITY_CLIENT_EFFORT_MODELS = "1";
   const alias = "antigravity/claude-opus-5-5";
+  assert.equal(
+    await resolveAntigravityClientEffortRoute(
+      "agy-acp/gemini-4-hydrogen",
+      { output_config: { effort: "high" } },
+      "claude",
+      null,
+      { connectionId: "dedicated-acp" },
+      true
+    ),
+    null,
+    "an HTTP account's virtual effort must never redirect or reject a dedicated CLI request"
+  );
   assert.deepEqual(
     await getAdvertisedAntigravityClientEfforts(alias, null, { connectionId: high }),
     {

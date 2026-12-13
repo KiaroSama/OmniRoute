@@ -112,11 +112,8 @@ test("start spawns `agy acp --login` in a new home and returns the link", async 
     assert.deepEqual(calls[0].args, ["acp", "--login"]);
     const { home } = onlyHome(dir);
     assert.equal(calls[0].env.HOME, home);
-    if (process.platform === "win32") {
-      assert.equal(calls[0].env.SSH_CONNECTION, undefined);
-    } else {
-      assert.equal(calls[0].env.SSH_CONNECTION, "127.0.0.1 0 127.0.0.1 0");
-    }
+    if (process.platform === "win32") assert.equal(calls[0].env.USERPROFILE, home);
+    assert.equal(calls[0].env.SSH_CONNECTION, "127.0.0.1 0 127.0.0.1 0");
     assert.equal(calls[0].env.AGY_CLI_DISABLE_AUTO_UPDATE, "true");
 
     cancelAgyLogin(started.loginId);

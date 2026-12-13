@@ -2,6 +2,7 @@ import {
   releaseRecoveredAccountGate,
   syncCodexQuotaObservation,
 } from "@/lib/db/providers/codexAccountRecovery";
+import { assertCurrentAgyHome, expectedAgyHome } from "@/lib/db/providers/agyAccountHome";
 import { syncCodexWorkspaceInfoIfNeeded } from "@/lib/usage/codexWorkspaceSync";
 import { syncCodexPlanFromUsage } from "@/lib/usage/codexPlanSync";
 import {
@@ -203,8 +204,8 @@ export function notifyProviderUsageRecorded(
   provider: string | null | undefined,
   connectionId: string | null | undefined
 ): void {
-  if ((provider !== "antigravity" && provider !== "agy" && provider !== "agy-acp") || !connectionId)
-    return;
+  // This event has no trusted peer locality. Dedicated ACP refreshes on local reads and scheduler ticks.
+  if ((provider !== "antigravity" && provider !== "agy") || !connectionId) return;
   scheduleProviderLimitsPostUsageRefresh(connectionId);
 }
 
@@ -277,7 +278,9 @@ export function isSupportedUsageConnection(connection: ProviderConnectionLike | 
   if (!connection?.provider) return false;
 
   if (connection.provider === "agy-acp") {
-    return connection.authType === "none" && supportsProviderQuota(connection.provider, connection);
+    // Both sign-in flavours (`none` from the CLI login, legacy `oauth` rows that were
+    // later given a home) read quota through the CLI account home; the home is the gate.
+    return supportsProviderQuota(connection.provider, connection);
   }
   if (connection.authType === "oauth") {
     return supportsProviderQuota(connection.provider, connection);
@@ -1079,6 +1082,7 @@ async function fetchLiveProviderLimitsWithOptions(
         includePlan: true,
       })) as JsonRecord
     );
+    assertCurrentAgyHome(connectionId, expectedAgyHome(connection));
     if (isRecord(usage.quotas)) {
       setQuotaCache(
         connectionId,
@@ -1323,7 +1327,7 @@ function cacheReadObservedAt(
   usage: JsonRecord,
   readStartedAt: string
 ): string | undefined {
-  const timedProvider = ["codex", "codex-app-server"].includes(connection.provider);
+  const timedProvider = ["codex", "codex-app-server", "agy-acp"].includes(connection.provider);
   return timedProvider && usage._stale !== true ? readStartedAt : undefined;
 }
 
@@ -1397,7 +1401,8 @@ export async function fetchAndPersistProviderLimits(
       source,
       cacheReadObservedAt(connection, usage, readStartedAt)
     );
-    const previous = getProviderLimitsCache(connectionId);
+    const agyHome = expectedAgyHome(connection);
+    const previous = agyHome === undefined ? getProviderLimitsCache(connectionId) : null;
     const cache = mergeProviderLimitsCacheEntry(connection.provider, newCache, previous);
 
     if (cache === previous && newCache.message) {
@@ -1409,8 +1414,12 @@ export async function fetchAndPersistProviderLimits(
       connectionId,
       cache,
       appServerBinding,
-      appServerAccountKey
+      appServerAccountKey,
+      agyHome
     );
+    if (agyHome !== undefined && stored.fetchedAt !== cache.fetchedAt) {
+      return { connection, usage: { ...stored }, cache: stored };
+    }
     if (
       typeof stored.resetCreditRedemptionAvailable === "boolean" ||
       typeof cache.resetCreditRedemptionAvailable === "boolean"
@@ -1443,18 +1452,32 @@ async function fetchUsageCacheForSync(
   const forceRefresh =
     source === "manual" || shouldRefreshProviderLimitsCache(connection, existingCache || undefined);
   const readStartedAt = new Date().toISOString();
-  const { usage, codexFence, appServerBinding, appServerAccountKey } =
-    await fetchLiveProviderLimitsWithOptions(connection.id, {
-      forceRefresh,
-      allowAgyCli,
-    });
+  const {
+    connection: observed,
+    usage,
+    codexFence,
+    appServerBinding,
+    appServerAccountKey,
+  } = await fetchLiveProviderLimitsWithOptions(connection.id, {
+    forceRefresh,
+    allowAgyCli,
+  });
+  const agyHome = expectedAgyHome(observed);
   const nextCache = toProviderLimitsCacheEntry(
     usage,
     source,
     cacheReadObservedAt(connection, usage, readStartedAt)
   );
-  const cache = mergeProviderLimitsCacheEntry(connection.provider, nextCache, existingCache);
-  return { connectionId: connection.id, cache, codexFence, appServerBinding, appServerAccountKey };
+  const previous = agyHome === undefined ? existingCache : null;
+  const cache = mergeProviderLimitsCacheEntry(connection.provider, nextCache, previous);
+  return {
+    connectionId: connection.id,
+    cache,
+    codexFence,
+    appServerBinding,
+    appServerAccountKey,
+    agyHome,
+  };
 }
 
 export async function syncAllProviderLimits(
@@ -1485,7 +1508,7 @@ export async function syncAllProviderLimits(
 
   const recordResult = (connectionId: string, result: PromiseSettledResult<FetchedLimitsCache>) => {
     if (result.status === "fulfilled") {
-      const { cache, codexFence, appServerBinding, appServerAccountKey } = result.value;
+      const { cache, codexFence, appServerBinding, appServerAccountKey, agyHome } = result.value;
       const previous = getProviderLimitsCache(connectionId);
       if (cache === previous) {
         caches[connectionId] = cache;
@@ -1497,6 +1520,7 @@ export async function syncAllProviderLimits(
         codexFence,
         appServerBinding,
         appServerAccountKey,
+        agyHome,
       });
       caches[connectionId] = cache;
       return;

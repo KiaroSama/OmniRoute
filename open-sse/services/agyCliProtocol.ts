@@ -245,6 +245,17 @@ export function configModelSelection(
   const values = selectValues(config.options);
   const requested = selection?.model || model;
   const exact = values.find((option) => option.value === requested);
+  const effort = selection?.effort;
+  const variants = exact
+    ? []
+    : values.filter(
+        ({ value }) =>
+          value.startsWith(`${requested}-`) &&
+          EFFORT_ORDER.includes(value.slice(requested.length + 1))
+      );
+  const variant = effort
+    ? variants.find(({ value }) => value === `${requested}-${effort}`)
+    : (variants.find(({ value }) => value === config.currentValue) ?? variants[0]);
   const prefixed = values
     .filter(
       (option) =>
@@ -252,7 +263,7 @@ export function configModelSelection(
         EFFORT_ORDER.includes(model.slice(option.value.length + 1))
     )
     .sort((a, b) => b.value.length - a.value.length)[0];
-  const target = exact || prefixed;
+  const target = exact || variant || prefixed;
   if (!target) return null;
   const suffix = model.startsWith(`${target.value}-`) ? model.slice(target.value.length + 1) : "";
   return {
@@ -262,6 +273,20 @@ export function configModelSelection(
     // takes the level off the suffix.
     effort: requested === target.value ? selection?.effort || suffix : suffix,
   };
+}
+
+// A missing or empty selector on older CLIs cannot establish model availability.
+export function unadvertisedModel(options: unknown, model: string): string[] | null {
+  const config = configSelect(options, "model");
+  if (!config) return null;
+  const values = selectValues(config.options);
+  if (!values.length) return null;
+  const known = values.some(
+    ({ value }) =>
+      value === model ||
+      EFFORT_ORDER.some((level) => model === `${value}-${level}` || value === `${model}-${level}`)
+  );
+  return known ? null : values.map((option) => option.value);
 }
 
 /** The advertised effort nearest to the one asked for. */

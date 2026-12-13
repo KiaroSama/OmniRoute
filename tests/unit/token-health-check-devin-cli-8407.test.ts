@@ -97,3 +97,60 @@ test("checkConnection leaves an import-only devin-desktop connection active (#82
     "import-only devin-desktop must not be marked no_refresh_token"
   );
 });
+
+test("the sweep never certifies an old Windows ACP sign-in", async (t) => {
+  if (process.platform !== "win32") return t.skip("Windows migration");
+  await resetStorage();
+  const connection = await providersDb.createProviderConnection({
+    provider: "agy-acp",
+    authType: "none",
+    name: "Legacy ACP",
+    isActive: true,
+    testStatus: "active",
+    providerSpecificData: { transport: "acp", agyHome: "0123456789abcdef" },
+  });
+  await tokenHealthCheck.checkConnection(connection);
+  const updated = await providersDb.getProviderConnectionById(getCreatedConnectionId(connection));
+  assert.notEqual(updated?.testStatus, "active");
+  assert.match(String(updated?.lastError), /sign-in/i);
+  assert.equal(updated?.isActive, true);
+});
+
+test("a broken or missing CLI-owned home cannot keep active status", async () => {
+  await resetStorage();
+  for (const agyHome of ["invalid!", ""]) {
+    const connection = await providersDb.createProviderConnection({
+      provider: "agy-acp",
+      authType: "none",
+      name: agyHome || "Missing home",
+      providerSpecificData: { transport: "acp", agyHome, agyStorage: "file" },
+      isActive: true,
+      testStatus: "active",
+    });
+    await tokenHealthCheck.checkConnection(connection);
+    const updated = await providersDb.getProviderConnectionById(getCreatedConnectionId(connection));
+    assert.equal(updated?.testStatus, "error");
+    assert.equal(updated?.errorCode, "agy_acp_cli_signed_out");
+  }
+});
+
+test("the sweep reaches a CLI-owned none row and stamps it active on first sight", async () => {
+  await resetStorage();
+  const connection = await providersDb.createProviderConnection({
+    provider: "agy-acp",
+    authType: "none",
+    name: "ACP CLI account",
+    providerSpecificData: { transport: "acp", agyHome: "0123456789abcdef", agyStorage: "file" },
+    isActive: true,
+  });
+  const id = getCreatedConnectionId(connection);
+  const before = await providersDb.getProviderConnectionById(id);
+  assert.equal(before?.testStatus ?? null, null);
+
+  process.env.HEALTHCHECK_STAGGER_MS = "0";
+  await tokenHealthCheck.sweep();
+
+  const after = await providersDb.getProviderConnectionById(id);
+  assert.equal(after?.testStatus, "active", "a fresh CLI-owned row must not stay status-less");
+  assert.ok(after?.lastHealthCheckAt);
+});

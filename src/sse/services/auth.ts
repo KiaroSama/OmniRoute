@@ -21,6 +21,7 @@ import {
 } from "./geminiProjectBlock.ts";
 import { isCooldownRetrySkipRefusalsEnabled } from "./cooldownAwareRetry.ts";
 import { isPerAccountCatalogProvider } from "./perAccountCatalogFilter.ts";
+import { requiresAgySignIn } from "@omniroute/open-sse/services/agyCliPlatform.ts";
 import { describeUpstreamFailure } from "@/shared/utils/upstreamError";
 import { isRequestScopedMisalignmentRefusal } from "@omniroute/open-sse/utils/providerSafety.ts";
 import { isMusePolicyRefusal } from "@omniroute/open-sse/services/musePolicyRefusal.ts";
@@ -1215,7 +1216,13 @@ export async function getProviderCredentials(
 
     const activeInventoryConnections = (Array.isArray(connectionsRaw) ? connectionsRaw : [])
       .map(createLazyConnectionView)
-      .filter((conn) => conn.id.length > 0);
+      .filter(
+        (conn) =>
+          conn.id.length > 0 &&
+          (conn.provider !== "agy-acp" ||
+            conn.id === forcedConnectionId ||
+            !requiresAgySignIn(conn))
+      );
     let connections = filterConnectionsForServiceKind(
       activeInventoryConnections,
       options.serviceKind

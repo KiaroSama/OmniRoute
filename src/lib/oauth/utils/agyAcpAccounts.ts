@@ -15,6 +15,9 @@
  */
 import { randomBytes } from "node:crypto";
 
+import { removeCredentialHealth } from "@/lib/credentialHealth/cache";
+import { getQuotaCacheState } from "@/domain/quotaCacheState";
+import { retireUnreportedQuotaWindows } from "@/domain/quotaSnapshotPersistence";
 import {
   createProviderConnection,
   getRawProviderConnections,
@@ -26,6 +29,7 @@ import {
   homeIdOfAuth,
   homeOf,
   newHome,
+  requiresAgySignIn,
   writeAccountToken,
 } from "@omniroute/open-sse/services/agyCliPlatform.ts";
 
@@ -46,19 +50,79 @@ export type CreateAgyAcpConnectionOptions = {
  * removing it, and keep it when the database cannot answer.
  */
 export async function persistAgyAcpConnection(
-  options: CreateAgyAcpConnectionOptions
+  options: CreateAgyAcpConnectionOptions,
+  platform: NodeJS.Platform = process.platform
 ): Promise<Record<string, unknown>> {
   try {
-    return await createAgyAcpConnection(options);
+    return await createAgyAcpConnection(options, platform);
   } catch (error) {
-    const rows = await getRawProviderConnections({ provider: "agy-acp" }, undefined, undefined, [
-      "provider_specific_data",
-    ]).catch(() => null);
-    if (rows?.every((row) => homeIdOfAuth(row) !== options.homeId)) {
-      discardAccountHome(options.homeId);
-    }
+    await discardUnregisteredHome(options.homeId);
     throw error;
   }
+}
+
+async function discardUnregisteredHome(homeId: string) {
+  const rows = await getRawProviderConnections({ provider: "agy-acp" }, undefined, undefined, [
+    "provider_specific_data",
+  ]).catch(() => null);
+  if (rows?.every((row) => homeIdOfAuth(row) !== homeId)) discardAccountHome(homeId);
+}
+
+async function reconnectAgyAccount(
+  existing: Record<string, unknown>,
+  homeId: string,
+  authMethod: "acp-login" | "oauth"
+): Promise<Record<string, unknown>> {
+  const previous = (existing.providerSpecificData ?? {}) as Record<string, unknown>;
+  const settings: Record<string, unknown> = {
+    autoSync: true,
+    ...previous,
+    transport: "acp",
+    clientProfile: "cli",
+    agyHome: homeId,
+    agyStorage: "file",
+    authMethod,
+    importedAt: new Date().toISOString(),
+  };
+  delete settings.agyTier;
+  delete settings.agyTierId;
+  delete settings.tier;
+  const id = String(existing.id);
+  const updated = await updateProviderConnection(
+    id,
+    {
+      authType: "none",
+      accessToken: null,
+      refreshToken: null,
+      idToken: null,
+      expiresAt: null,
+      tokenExpiresAt: null,
+      providerSpecificData: settings,
+      testStatus: "active",
+      lastHealthCheckAt: null,
+      lastError: null,
+      lastErrorAt: null,
+      lastErrorType: null,
+      lastErrorSource: null,
+      errorCode: null,
+      rateLimitedUntil: null,
+      backoffLevel: 0,
+    },
+    { expectedProviderSpecificData: previous }
+  );
+  if (!updated) {
+    throw new AgyAuthFileError(
+      "Connection changed during sign-in. Retry.",
+      409,
+      "connection_changed"
+    );
+  }
+  removeCredentialHealth(id);
+  const state = getQuotaCacheState();
+  retireUnreportedQuotaWindows(id, "agy-acp", {}, state.cache.get(id) ?? null);
+  state.cache.delete(id);
+  state.healthyUntil.delete(id);
+  return updated;
 }
 
 /**
@@ -68,7 +132,8 @@ export async function persistAgyAcpConnection(
  * existing account, and two rows would silently route to the same CLI sign-in.
  */
 async function createAgyAcpConnection(
-  options: CreateAgyAcpConnectionOptions
+  options: CreateAgyAcpConnectionOptions,
+  platform: NodeJS.Platform
 ): Promise<Record<string, unknown>> {
   const home = homeOf(options.homeId);
   if (!home) {
@@ -86,13 +151,22 @@ async function createAgyAcpConnection(
   const existing = await findExistingAgyConnection(email);
   if (existing) {
     if (
+      existing.provider === "agy-acp" &&
+      existing.id &&
+      homeIdOfAuth(existing) !== options.homeId &&
+      requiresAgySignIn(existing, platform)
+    ) {
+      const updated = await reconnectAgyAccount(existing, options.homeId, "acp-login");
+      return { ...updated, reconnected: true };
+    }
+    if (
       isAgyAcpConnection({
         provider: String(existing.provider || "agy"),
         providerSpecificData: existing.providerSpecificData as Record<string, unknown>,
       })
     ) {
       throw new AgyAuthFileError(
-        "This account already has an ACP connection. Remove it before signing it in again.",
+        "This account already has an ACP connection. Use the existing connection.",
         409,
         "duplicate_account"
       );
@@ -104,19 +178,29 @@ async function createAgyAcpConnection(
     );
   }
 
+  return createSignedInAccount(options.homeId, email, options.name);
+}
+
+function createSignedInAccount(
+  homeId: string,
+  email: string,
+  name?: string,
+  authMethod: "acp-login" | "oauth" = "acp-login"
+) {
   return createProviderConnection({
     provider: "agy-acp",
-    // ACP connections keep every credential out of the database; the CLI signed in.
     authType: "none",
-    name: options.name?.trim() || email || "Antigravity CLI (ACP)",
+    name: name?.trim() || email,
     email,
     isActive: true,
+    testStatus: "active",
     providerSpecificData: {
       transport: "acp",
-      agyHome: options.homeId,
+      agyHome: homeId,
+      agyStorage: "file",
       clientProfile: "cli",
       autoSync: true,
-      authMethod: "acp-login",
+      authMethod,
       importedAt: new Date().toISOString(),
     },
   });
@@ -137,8 +221,8 @@ export async function persistAgyAcpOAuthConnection(options: {
   /** The email-matched (or explicitly chosen) row to convert, if any. */
   existing?: Record<string, unknown> | null;
 }): Promise<Record<string, unknown>> {
-  const { tokenData, existing } = options;
-  const email = String(tokenData.email ?? "").trim();
+  const { tokenData } = options;
+  const email = typeof tokenData.email === "string" ? tokenData.email.trim() : "";
   if (!email) {
     throw new AgyAuthFileError(
       "agy signed in but the token names no account, so the connection cannot be matched to one.",
@@ -147,12 +231,29 @@ export async function persistAgyAcpOAuthConnection(options: {
     );
   }
 
-  const existingHomeId = homeIdOfAuth(existing);
-  const homeId = existingHomeId || newHome().id;
-  const home = homeOf(homeId);
-  if (!home) {
-    throw new AgyAuthFileError("The account home is not one OmniRoute made.", 400, "invalid_home");
+  const existing = options.existing ?? (await findExistingAgyConnection(email));
+  if (existing && existing.provider !== "agy-acp") {
+    throw new AgyAuthFileError(
+      "This account is already connected through another transport.",
+      409,
+      "existing_token_connection"
+    );
   }
+  if (
+    existing &&
+    String(existing.email ?? "")
+      .trim()
+      .toLowerCase() !== email.toLowerCase()
+  ) {
+    throw new AgyAuthFileError(
+      "Sign in with the account that owns this connection.",
+      409,
+      "account_mismatch"
+    );
+  }
+
+  // A fresh home leaves the current sign-in intact until the database accepts the change.
+  const { id: homeId, home } = newHome();
 
   const expiresIn = Number(tokenData.expiresIn);
   const token = {
@@ -170,52 +271,10 @@ export async function persistAgyAcpOAuthConnection(options: {
       id_token_email: email,
       writer_id: randomBytes(32).toString("base64url"),
     });
+    if (existing?.id) return await reconnectAgyAccount(existing, homeId, "oauth");
+    return await createSignedInAccount(homeId, email, String(tokenData.name ?? ""), "oauth");
   } catch (error) {
-    if (!existingHomeId) discardAccountHome(homeId);
-    throw error;
-  }
-
-  const settings = {
-    ...((existing?.providerSpecificData as Record<string, unknown> | null | undefined) ?? {}),
-    transport: "acp",
-    agyHome: homeId,
-    clientProfile: "cli",
-    autoSync: true,
-    authMethod: existing ? "oauth" : "acp-login",
-  };
-  try {
-    if (existing?.id) {
-      return await updateProviderConnection(String(existing.id), {
-        authType: "none",
-        accessToken: null,
-        refreshToken: null,
-        expiresAt: null,
-        tokenExpiresAt: null,
-        providerSpecificData: settings,
-        testStatus: "active",
-        lastError: null,
-        lastErrorAt: null,
-        lastErrorType: null,
-        lastErrorSource: null,
-        errorCode: null,
-        rateLimitedUntil: null,
-        backoffLevel: 0,
-      });
-    }
-    return await createProviderConnection({
-      provider: "agy-acp",
-      authType: "none",
-      name: String(tokenData.name ?? "").trim() || email,
-      email,
-      isActive: true,
-      providerSpecificData: {
-        ...settings,
-        authMethod: "acp-login",
-        importedAt: new Date().toISOString(),
-      },
-    });
-  } catch (error) {
-    if (!existingHomeId) discardAccountHome(homeId);
+    await discardUnregisteredHome(homeId);
     throw error;
   }
 }

@@ -79,6 +79,95 @@ test("non-Antigravity cache entry is returned verbatim (junk quota key survives)
   assert.deepEqual(entry.quotas, quotas);
 });
 
+test("late ACP quota reads cannot overwrite the new home's balance", async () => {
+  const row = await providersDb.createProviderConnection({
+    provider: "agy-acp",
+    name: "Reconnected",
+    authType: "none",
+    providerSpecificData: { agyHome: "bbbbbbbb", agyStorage: "file" },
+  });
+  const id = String(row.id);
+  const live = { ...cacheEntry({}), plan: "Paid Pro", fetchedAt: new Date(2000).toISOString() };
+  const old = { ...cacheEntry({}), plan: "Trial" };
+  providerLimitsDb.setProviderLimitsCache(id, live, undefined, undefined, "bbbbbbbb");
+  assert.throws(
+    () => providerLimitsDb.setProviderLimitsCache(id, old, undefined, undefined, "aaaaaaaa"),
+    { status: 409 }
+  );
+  const published = { [id]: old };
+  providerLimitsDb.setProviderLimitsCacheBatch(
+    [{ connectionId: id, entry: old, agyHome: "aaaaaaaa" }],
+    published
+  );
+  assert.deepEqual(published, {});
+  const delayed = providerLimitsDb.setProviderLimitsCache(
+    id,
+    old,
+    undefined,
+    undefined,
+    "bbbbbbbb"
+  );
+  assert.equal(delayed.plan, "Paid Pro");
+  const sameProfile = { [id]: old };
+  providerLimitsDb.setProviderLimitsCacheBatch(
+    [{ connectionId: id, entry: old, agyHome: "bbbbbbbb" }],
+    sameProfile
+  );
+  assert.equal(sameProfile[id].plan, "Paid Pro");
+  assert.equal(providerLimitsDb.getProviderLimitsCache(id)?.plan, "Paid Pro");
+});
+
+test("a CLI-owned row without a home cannot display a previous plan or balance", async () => {
+  const row = await providersDb.createProviderConnection({
+    provider: "agy-acp",
+    authType: "none",
+    name: "Missing profile",
+  });
+  const id = String(row.id);
+  providerLimitsDb.setProviderLimitsCache(id, {
+    ...cacheEntry({ gemini_weekly: { remainingPercentage: 75 } }),
+    plan: "Trial",
+  });
+  const blocked = (await providerLimits.getSanitizedCachedProviderLimitsMap())[id];
+  assert.match(blocked.message ?? "", /sign-in/i);
+  assert.equal(blocked.plan, null);
+  assert.deepEqual(blocked.quotas, {});
+});
+
+test("a Windows ACP profile never displays another sign-in's cached tier or quota", async (t) => {
+  if (process.platform !== "win32") return t.skip("Windows migration");
+  const conn = await providersDb.createProviderConnection({
+    provider: "agy-acp",
+    authType: "none",
+    name: "ACP",
+    isActive: true,
+    providerSpecificData: { agyHome: "abcd1234" },
+  });
+  const id = String(conn.id);
+  const old = { ...cacheEntry({ gemini_weekly: { remainingPercentage: 50 } }), plan: "Trial" };
+  providerLimitsDb.setProviderLimitsCache(id, old);
+  const blocked = (await providerLimits.getSanitizedCachedProviderLimitsMap())[id];
+  assert.match(blocked.message ?? "", /sign-in/i);
+  assert.equal(blocked.plan, null);
+  assert.deepEqual(blocked.quotas, {});
+  await providersDb.updateProviderConnection(id, {
+    providerSpecificData: {
+      agyHome: "abcd5678",
+      agyStorage: "file",
+      importedAt: new Date(1000).toISOString(),
+    },
+  });
+  assert.equal(providerLimitsDb.getProviderLimitsCache(id), null);
+  providerLimitsDb.setProviderLimitsCache(id, old);
+  assert.equal((await providerLimits.getSanitizedCachedProviderLimitsMap())[id], undefined);
+  providerLimitsDb.setProviderLimitsCache(id, {
+    ...old,
+    plan: "Paid Pro",
+    fetchedAt: new Date(2000).toISOString(),
+  });
+  assert.equal((await providerLimits.getSanitizedCachedProviderLimitsMap())[id].plan, "Paid Pro");
+});
+
 test("Antigravity cache entry is still sanitized (non-user-callable quota key dropped)", async () => {
   const conn = await providersDb.createProviderConnection({
     provider: "antigravity",

@@ -5,6 +5,7 @@ import { getAuditRequestContext, logAuditEvent } from "@/lib/compliance/index";
 import { getProviderAuditTarget } from "@/lib/compliance/providerAudit";
 import { AgyAuthFileError } from "@/lib/oauth/utils/agyAuthImport";
 import { persistAgyAcpConnection } from "@/lib/oauth/utils/agyAcpAccounts";
+import { triggerAutoModelSync } from "@/lib/providerModels/autoModelSyncTrigger";
 import { sanitizeProviderSpecificDataForResponse } from "@/lib/providers/requestDefaults";
 import { AgyLoginError, finishAgyLogin } from "@omniroute/open-sse/services/agyCliLogin.ts";
 import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error";
@@ -54,12 +55,14 @@ export async function POST(request: Request) {
     const signedIn = await finishAgyLogin(loginId, code);
     // The helper owns the invariant: a row that is written keeps its home, a
     // refused create removes the sign-in the CLI already stored there.
-    const connection = await persistAgyAcpConnection({
+    const { reconnected, ...connection } = await persistAgyAcpConnection({
       homeId: signedIn.homeId,
       email: signedIn.email,
       name,
     });
 
+    const created = reconnected !== true;
+    if (connection.isActive !== false) triggerAutoModelSync(connection, { mode: "import" });
     logAuditEvent({
       action: "provider.credentials.imported",
       actor: "admin",
@@ -70,17 +73,14 @@ export async function POST(request: Request) {
       requestId: auditContext.requestId,
       metadata: {
         provider: connection.provider ?? "agy-acp",
-        created: true,
+        created,
         source: "acp-login",
-        email: signedIn.email,
-        // The home id is not a credential: the sign-in stays in it, under the CLI.
-        agyHome: signedIn.homeId,
       },
     });
 
     return NextResponse.json({
       connection: sanitizeConnectionForResponse(connection),
-      created: true,
+      created,
     });
   } catch (error) {
     if (error instanceof AgyLoginError || error instanceof AgyAuthFileError) {

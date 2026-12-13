@@ -34,6 +34,7 @@ import {
   selectValues,
   systemAppend,
   turnFailure,
+  unadvertisedModel,
   userTurnParts,
 } from "../../open-sse/services/agyCliAcp.ts";
 import { AGENT_ERROR_CORES, CREDITS_CORE } from "../../open-sse/services/agyAgentText.ts";
@@ -248,6 +249,22 @@ test("the longest matching prefix wins, so a model name with a dash is not trunc
 test("an unadvertised model selects nothing, so the caller's choice is not faked", () => {
   assert.equal(configModelSelection(configOptions, "gpt-9"), null);
   assert.equal(configModelSelection([], "gemini-3.8-flash"), null);
+});
+
+test("a missing family is reported with the offered models", () => {
+  const offered = unadvertisedModel(configOptions, "gemini-4-neon-high");
+  assert.deepEqual(offered, ["gemini-4-argon", "gemini-3.8-flash"]);
+  // A bare id is that family's entry: the advertised base stands in for it.
+  assert.deepEqual(unadvertisedModel(configOptions, "gemini-4-neon"), [
+    "gemini-4-argon",
+    "gemini-3.8-flash",
+  ]);
+});
+
+test("an advertised family is not reported, bare or suffixed", () => {
+  assert.equal(unadvertisedModel(configOptions, "gemini-3.8-flash-high"), null);
+  assert.equal(unadvertisedModel(configOptions, "gemini-4-argon"), null);
+  assert.equal(unadvertisedModel([], "gpt-9"), null, "no model config cannot judge");
 });
 
 test("closestEffort picks the nearest advertised level", () => {

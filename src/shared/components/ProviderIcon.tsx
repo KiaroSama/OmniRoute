@@ -131,6 +131,7 @@ const KNOWN_SVGS = new Set([
   "gitlawb",
   "gitlawb-gmi",
   "google",
+  "google-ai-ultra-hermes",
   "grok",
   "groq",
   "hcnsec",
@@ -343,7 +344,7 @@ const THEMED_SVGS: Record<string, { light: string; dark: string }> = {
 
 const PROVIDER_ICON_ALIASES: Record<string, string> = {
   // Legacy id for Ultra connections that predate the Hermes rename.
-  "google-ai-ultra": "gemini",
+  "google-ai-ultra": "google-ai-ultra-hermes",
   "opencode-go": "opencode",
   "opencode-zen": "opencode",
   "opencode-server": "opencode",

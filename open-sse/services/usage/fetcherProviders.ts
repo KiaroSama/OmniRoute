@@ -25,6 +25,7 @@ export const USAGE_FETCHER_PROVIDERS = [
   "antigravity",
   "agy",
   "agy-acp",
+  "google-ai-ultra-hermes",
   "claude",
   "anthropic",
   "codex",

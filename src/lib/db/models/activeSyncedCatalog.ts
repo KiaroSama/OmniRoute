@@ -8,6 +8,8 @@ import {
 } from "@omniroute/open-sse/config/providerRegistry";
 import { getSearchProvider } from "@omniroute/open-sse/config/searchRegistry.ts";
 import { resolveAntigravityModelId } from "@omniroute/open-sse/config/antigravityModelAliases.ts";
+import { getRegisteredProviderEffortBaseModelId } from "@omniroute/open-sse/utils/registeredEffortVariants.ts";
+import { requiresAgySignIn } from "@omniroute/open-sse/services/agyCliPlatform.ts";
 import { getAzureDeployments, isAzureOpenAIProvider } from "@/domain/azureDeployments";
 import { isModelExcludedByConnection } from "@/domain/connectionModelRules";
 import {
@@ -62,11 +64,7 @@ export type ProviderCatalogReconciliation = {
   excludedProviders: string[];
 };
 
-type ProviderConnectionRef = {
-  id: string;
-  provider: string;
-  syncedModelsAt: string | null;
-};
+type ProviderConnectionRef = ConnectionAdmissionRef & { provider: string };
 
 function resolveStoredProviderId(aliasOrId: string): string {
   const normalized = aliasOrId.trim();
@@ -91,9 +89,8 @@ function resolveStoredProviderId(aliasOrId: string): string {
  * persist catalogs under `agy:` and the IDE card under `antigravity:`.
  */
 const CATALOG_SIBLING_IDS: Record<string, string[]> = {
-  antigravity: ["agy", "agy-acp"],
-  agy: ["antigravity", "agy-acp"],
-  "agy-acp": ["agy", "antigravity"],
+  antigravity: ["agy"],
+  agy: ["antigravity"],
 };
 
 function catalogLookupIds(storedProviderId: string): string[] {
@@ -115,26 +112,11 @@ function unionModels(groups: SyncedAvailableModel[][]): SyncedAvailableModel[] {
 function readConnectionRef(connection: unknown): ProviderConnectionRef | null {
   if (!connection || typeof connection !== "object") return null;
 
-  const record = connection as {
-    id?: unknown;
-    provider?: unknown;
-    syncedModelsAt?: unknown;
-  };
-
-  if (
-    typeof record.id !== "string" ||
-    record.id.length === 0 ||
-    typeof record.provider !== "string" ||
-    record.provider.length === 0
-  ) {
-    return null;
-  }
-
-  return {
-    id: record.id,
-    provider: record.provider,
-    syncedModelsAt: typeof record.syncedModelsAt === "string" ? record.syncedModelsAt : null,
-  };
+  const record = connection as Record<string, unknown>;
+  if (typeof record.provider !== "string" || !record.provider) return null;
+  if (record.provider === "agy-acp" && requiresAgySignIn(record)) return null;
+  const ref = readConnectionAdmissionRef(record);
+  return ref ? { ...ref, provider: record.provider } : null;
 }
 
 function collectModelsForConnections(
@@ -371,7 +353,7 @@ async function loadConnectionCatalog(storedProviderId: string): Promise<Connecti
       { provider: storedProviderId, isActive: true },
       undefined,
       undefined,
-      ["id", "provider", "synced_models_at", "provider_specific_data"]
+      ["id", "provider", "auth_type", "synced_models_at", "provider_specific_data"]
     ),
     getSyncedAvailableModelsByConnection(storedProviderId),
   ]);
@@ -383,7 +365,7 @@ async function loadConnectionCatalog(storedProviderId: string): Promise<Connecti
   const admitted = admitSyncedModelsByConnection(
     storedProviderId,
     modelsByConnection,
-    connections.flatMap((connection) => readConnectionAdmissionRef(connection) ?? [])
+    activeConnections
   );
 
   return {
@@ -489,10 +471,8 @@ function groupListableConnections(connections: unknown[]) {
     const ids = connectionIdsByProvider.get(connection.provider) ?? new Set<string>();
     ids.add(connection.id);
     connectionIdsByProvider.set(connection.provider, ids);
-    const admissionRef = readConnectionAdmissionRef(rawConnection);
-    if (!admissionRef) continue;
     const refs = admissionRefsByProvider.get(connection.provider) ?? [];
-    refs.push(admissionRef);
+    refs.push(connection);
     admissionRefsByProvider.set(connection.provider, refs);
   }
   return { connectionIdsByProvider, admissionRefsByProvider };
@@ -543,11 +523,7 @@ function appendEffortAliases(
     overrides: Array<{ id?: string }>;
   }
 ): void {
-  if (
-    !freshConnectionIds ||
-    (providerId !== "antigravity" && providerId !== "agy" && providerId !== "agy-acp")
-  )
-    return;
+  if (!freshConnectionIds || (providerId !== "antigravity" && providerId !== "agy")) return;
   // Keep per-account evidence until the alias builder has filtered eligible tiers.
   // The first row for a fixed ID is not necessarily the row that supports API use.
   const fresh = [...connectionIds]
@@ -585,6 +561,7 @@ export async function getAllActiveSyncedModels(
     const connections = await getRawProviderConnections({ isActive: true }, undefined, undefined, [
       "id",
       "provider",
+      "auth_type",
       "synced_models_at",
       "provider_specific_data",
     ]);
@@ -724,9 +701,12 @@ export async function reconcileProvidersWithActiveSyncedCatalog(
     const declaredLiveIds = Array.isArray(registryModel?.liveCatalogIds)
       ? registryModel.liveCatalogIds
       : [];
-    const modelIsLive = catalog.models.some(
-      (model) => liveModelIds.includes(model.id) || declaredLiveIds.includes(model.id)
-    );
+    const modelIsLive = catalog.models.some((model) => {
+      if (liveModelIds.includes(model.id) || declaredLiveIds.includes(model.id)) return true;
+      if (canonicalProvider !== "agy-acp") return false;
+      const base = getRegisteredProviderEffortBaseModelId(canonicalProvider, model.id);
+      return base !== null && candidateIds.includes(base);
+    });
     // Cursor auto-router: always allow `auto` / router variants even if a stale live
     // catalog omitted them (AvailableModels / agent list often returns wire id
     // `default` only; listing injects `auto` + cost/balance/intelligence).

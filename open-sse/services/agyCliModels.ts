@@ -14,7 +14,13 @@
  */
 import os from "node:os";
 
-import { findAgyBinary, agyHomeOf, inAccount } from "./agyCliPlatform.ts";
+import {
+  AGY_SIGN_IN_REQUIRED,
+  agyHomeOf,
+  findAgyBinary,
+  inAccount,
+  requiresAgySignIn,
+} from "./agyCliPlatform.ts";
 import { hasUsableAgyAccountHome } from "./agyTransport.ts";
 import { spawnAgyUsage } from "./usage/agyCli.ts";
 
@@ -76,6 +82,9 @@ export async function readAgyCliModels(options: ReadAgyModelsOptions): Promise<A
   if (!hasUsableAgyAccountHome(options)) {
     return { models: [], failure: "agy: this connection has no valid account home." };
   }
+  if (options.provider?.toLowerCase() === "agy-acp" && requiresAgySignIn(options)) {
+    return { models: [], failure: AGY_SIGN_IN_REQUIRED };
+  }
   const home = agyHomeOf(options);
   const now = options.now?.() ?? Date.now();
   const cached = cache.get(options.connectionId);
@@ -123,7 +132,15 @@ export function clearAgyModelCache(connectionId?: string): void {
   else cache.clear();
 }
 
-/** The shape the models route and the discovery response already speak. */
-export function toDiscoveryModels(models: AgyModelEntry[]): JsonRecord[] {
-  return models.map((model) => ({ id: model.id, name: model.name }));
+/** The registry supplements discovery, but never changes the account's cached CLI list. */
+export function toDiscoveryModels(
+  models: readonly AgyModelEntry[],
+  catalog: ReadonlyArray<{ id: string; name?: string }> = []
+): JsonRecord[] {
+  const entries = new Map<string, JsonRecord>();
+  for (const { id, name } of models) entries.set(id, { id, name, offeredByAccount: true });
+  for (const { id, name } of catalog) {
+    if (!entries.has(id)) entries.set(id, { id, name: name || id });
+  }
+  return [...entries.values()];
 }

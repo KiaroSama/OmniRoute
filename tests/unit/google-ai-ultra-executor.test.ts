@@ -97,6 +97,78 @@ test("a tool-calling history opens with the skip signature and carries the steps
   ]);
 });
 
+test("tool output containing a JSON list is text, not a list of media parts", async () => {
+  const calls = stubFetch(() => Response.json({ status: "completed", steps: [], usage: {} }));
+  const list = '  ["first", "second", null, {"value":3}]\n';
+  await execute({
+    messages: [
+      { role: "tool", tool_call_id: "a", name: "list", content: list },
+      { role: "tool", tool_call_id: "b", content: '[{"path":"a"}]' },
+      { role: "function", tool_call_id: "c", content: "[]" },
+      { role: "tool", tool_call_id: "d", content: '{"values":["first"]}' },
+      { role: "tool", tool_call_id: "e", content: "{incomplete" },
+    ],
+  });
+  assert.deepEqual(calls[0].body.input, [
+    { type: "function_result", call_id: "a", name: "list", result: list },
+    { type: "function_result", call_id: "b", result: '[{"path":"a"}]' },
+    { type: "function_result", call_id: "c", result: "[]" },
+    { type: "function_result", call_id: "d", result: { values: ["first"] } },
+    { type: "function_result", call_id: "e", result: "{incomplete" },
+  ]);
+});
+
+test("streamed replay keeps typed results and never sends string array members", async () => {
+  const calls = stubFetch(() => new Response("data: [DONE]\n\n"));
+  await execute(
+    {
+      messages: [
+        { role: "tool", tool_call_id: "a", content: [{ type: "text", text: '["item"]' }] },
+        { role: "tool", tool_call_id: "b", content: '[{"type":"text","text":"note"}]' },
+        { role: "tool", tool_call_id: "c", content: '[{"type":"image","data":"AAAA"}]' },
+        { role: "tool", tool_call_id: "d", content: '[{"type":"text","text":"ok"},"bad"]' },
+      ],
+    },
+    true
+  );
+  assert.deepEqual(calls[0].body.input, [
+    { type: "function_result", call_id: "a", result: '["item"]' },
+    { type: "function_result", call_id: "b", result: [{ type: "text", text: "note" }] },
+    { type: "function_result", call_id: "c", result: [{ type: "image", data: "AAAA" }] },
+    { type: "function_result", call_id: "d", result: '[{"type":"text","text":"ok"},"bad"]' },
+  ]);
+});
+
+test("tool replay preserves ordinary arrays as JSON text and inline image parts as media", async () => {
+  const calls = stubFetch(() => Response.json({ status: "completed", steps: [], usage: {} }));
+  const parts = [
+    { type: "text", text: "snapshot" },
+    { type: "image", data: "AAAA", mime_type: "image/png" },
+  ];
+  await execute({
+    messages: [
+      { role: "tool", tool_call_id: "list", content: ["one", "two"] },
+      { role: "tool", tool_call_id: "direct", content: parts },
+      { role: "tool", tool_call_id: "object", content: { files: ["a", "b"] } },
+      {
+        role: "tool",
+        tool_call_id: "inline",
+        content: [
+          parts[0],
+          { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+          { type: "image_url", image_url: { url: "https://example.test/ignored.png" } },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(calls[0].body.input, [
+    { type: "function_result", call_id: "list", result: '["one","two"]' },
+    { type: "function_result", call_id: "direct", result: parts },
+    { type: "function_result", call_id: "object", result: { files: ["a", "b"] } },
+    { type: "function_result", call_id: "inline", result: parts },
+  ]);
+});
+
 test("data-url images survive, remote ones are dropped", async () => {
   const calls = stubFetch(
     () =>

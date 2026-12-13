@@ -167,6 +167,46 @@ function listProps(tagged: boolean): Parameters<typeof ConnectionsListPanel>[0] 
   };
 }
 
+describe("ACP account actions", () => {
+  it("shows the session tier until the CLI reports a plan in its usage response", async () => {
+    const props = rowProps({
+      connection: {
+        ...account,
+        provider: "agy-acp",
+        authType: "none",
+        providerSpecificData: {
+          agyHome: "abcd1234",
+          agyStorage: "file",
+          agyTier: "Paid Pro",
+        },
+      },
+      isOAuth: false,
+      isCodex: false,
+      quotaCache: { ...valid, plan: "Unknown" },
+    });
+    const el = await mount(<ConnectionRow {...props} />);
+    expect(el.textContent).toContain("Paid Pro");
+    const fresh = await mount(
+      <ConnectionRow {...props} quotaCache={{ ...valid, plan: "Ultra" }} />
+    );
+    expect(fresh.textContent).toContain("Ultra");
+    expect(fresh.textContent).not.toContain("Paid Pro");
+  });
+
+  it.each([true, false])(
+    "omits manual token refresh for CLI-owned rows (tagged=%s)",
+    async (tagged) => {
+      const props = listProps(tagged);
+      const row = { ...props.connections[0], provider: "agy-acp", authType: "oauth" };
+      const el = await mount(
+        <ConnectionsListPanel {...props} providerId="agy-acp" connections={[row]} />
+      );
+      expect(el.querySelector('[aria-label="retest"]')).not.toBeNull();
+      expect(el.querySelector('[aria-label="tokenShort"]')).toBeNull();
+    }
+  );
+});
+
 describe("#16161 quota row action", () => {
   it.each([true, false])(
     "A10 provides exactly one Codex action when quotaVisible=%s",

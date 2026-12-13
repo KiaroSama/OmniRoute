@@ -34,10 +34,13 @@ import {
 } from "../services/agyCliAcp.ts";
 import type { BridgeTool } from "../services/agyMcpBridge.ts";
 import {
-  inAccount,
+  AGY_SIGN_IN_REQUIRED,
   agyHomeOf,
+  discardAccountHome,
   ensureAgyBinary,
+  inAccount,
   newHome,
+  requiresAgySignIn,
   writeAccountToken,
 } from "../services/agyCliPlatform.ts";
 import { antigravityBodyToMessages } from "../services/agyPromptRender.ts";
@@ -281,44 +284,24 @@ export function agyErrorResponse(error: unknown): Response {
 
 // ── The plan agy reported ───────────────────────────────────────────────────
 
-/** The last tier written per connection, so a turn does not rewrite the row. */
-const persistedTier = new Map<string, string>();
-
-/**
- * Keep the plan agy reports on the connection.
- *
- * The badge is display state, not routing state: the write is best-effort and
- * must never fail a turn. It is skipped when the value already matches what
- * this process last wrote, because the credentials snapshot a turn runs with
- * does not refresh between turns — without the guard every turn would rewrite
- * `provider_specific_data` with the same two keys.
- */
 function persistAgyTier(
   credentials: ProviderCredentials,
+  home: string | null,
   tier: AgyAccountTier | null | undefined
 ): void {
-  if (!tier?.name) return;
-  const connectionId = credentials.connectionId;
-  if (!connectionId) return;
-  const settings = isRecord(credentials.providerSpecificData)
-    ? credentials.providerSpecificData
-    : {};
-  const known = persistedTier.get(connectionId) ?? settings.agyTier;
-  if (typeof known === "string" && known === tier.name) return;
-  // The connection store is registered by src/lib/db/providers.ts; the engine
-  // reaches the database through it instead of importing src/ (boundary
-  // ratchet). A process that never loaded the store simply skips the badge.
-  const store = getRegisteredConnectionStore();
-  if (!store) return;
-  persistedTier.set(connectionId, tier.name);
-  void store
-    .mergeConnectionProviderSpecificData(connectionId, {
-      agyTier: tier.name,
-      ...(tier.id ? { agyTierId: tier.id } : {}),
+  const { connectionId, providerSpecificData } = credentials;
+  if (!connectionId || !tier?.name) return;
+  if (providerSpecificData?.agyTier === tier.name && providerSpecificData.agyTierId === tier.id)
+    return;
+  void getRegisteredConnectionStore()
+    ?.mergeConnectionProviderSpecificData(connectionId, (current) => {
+      // A turn may finish after the same connection has signed in to a new home.
+      if (agyHomeOf({ providerSpecificData: current }) !== home) return null;
+      if (current.agyTier === tier.name && current.agyTierId === tier.id) return null;
+      return { agyTier: tier.name, agyTierId: tier.id };
     })
     .catch(() => {
-      // A failed badge write is not a failed turn; allow the next one to retry.
-      persistedTier.delete(connectionId);
+      // A failed badge write must not fail a completed turn.
     });
 }
 
@@ -378,8 +361,7 @@ export async function connectionProxyEnv(connectionId?: string): Promise<Record<
  * A row created by the browser OAuth route stores a token but no home, and the
  * ACP turn spawns `agy`, which never reads the database. Adopt it on first use:
  * write the token where agy looks for it and record the home on the row so the
- * next turn reuses it. Best-effort on the write-back; a failure only means the
- * next turn adopts again.
+ * next turn reuses it. A concurrent sign-in invalidates the original request.
  */
 export async function adoptOAuthTokenHome(
   credentials: AgyCliRequest["credentials"]
@@ -402,16 +384,22 @@ export async function adoptOAuthTokenHome(
     auth_method: "consumer",
     writer_id: randomBytes(32).toString("base64url"),
   });
-  if (credentials.connectionId) {
-    await getRegisteredConnectionStore()
-      ?.mergeConnectionProviderSpecificData(credentials.connectionId, {
-        transport: "acp",
-        agyHome: id,
-        authMethod: "oauth",
-      })
-      .catch(() => {});
+  const store = getRegisteredConnectionStore();
+  if (!store || !credentials.connectionId) return home;
+  let claimed = false;
+  try {
+    await store.mergeConnectionProviderSpecificData(credentials.connectionId, (current) => {
+      if (current.agyHome) return null;
+      claimed = true;
+      return { transport: "acp", agyHome: id, agyStorage: "file", authMethod: "oauth" };
+    });
+  } catch {
+    // The write may have committed. Never remove a home still referenced by a row.
+    return null;
   }
-  return home;
+  if (claimed) return home;
+  discardAccountHome(id);
+  return null;
 }
 
 /**
@@ -422,8 +410,12 @@ export async function adoptOAuthTokenHome(
  * one sign-in is the multi-account bleed this transport avoids.
  */
 async function agyTurnHome(request: AgyCliRequest, credentials: AgyCliRequest["credentials"]) {
+  const dedicated = request.provider?.toLowerCase() === "agy-acp";
+  if (dedicated && requiresAgySignIn(credentials)) {
+    throw new AgyTurnError(AGY_SIGN_IN_REQUIRED, 409, true);
+  }
   let home = agyHomeOf(credentials);
-  if (request.provider?.toLowerCase() === "agy-acp" && !home) {
+  if (dedicated && !home) {
     home = await adoptOAuthTokenHome(credentials);
     if (!home) {
       throw new AgyTurnError(
@@ -517,7 +509,7 @@ export async function executeViaAgyCli(
     const result = await inAccount(home, () => runAgyPrompt(input));
     checkTurnOutcome(result, choice, input.signal);
     const reply = replyParts(result);
-    persistAgyTier(credentials, result.tier);
+    persistAgyTier(credentials, home, result.tier);
     return {
       response: new Response(JSON.stringify(agyJsonBody(model, reply)), {
         status: 200,
@@ -573,7 +565,7 @@ async function streamAgyTurn(args: {
           })
         );
         checkTurnOutcome(result, choice, signal);
-        persistAgyTier(credentials, result.tier);
+        persistAgyTier(credentials, home, result.tier);
         const reply = replyParts(result);
         if (result.text) reply.parts.shift();
         enqueue(agySseBody(model, reply));

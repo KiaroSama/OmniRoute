@@ -96,13 +96,25 @@ async function requestUsage(connectionId: string): Promise<GoogleAiUltraQuota | 
   const row = (await getProviderConnectionById(connectionId)) as Record<string, unknown> | null;
   if (!row) return null;
   const psd = toRecord(row.providerSpecificData);
-  const persist = async (result: unknown) =>
-    updateProviderCredentials(connectionId, result as Record<string, unknown>);
+  const persist = async (result: unknown): Promise<void> => {
+    await updateProviderCredentials(connectionId, result as Record<string, unknown>);
+  };
+  // Tokens live in the row's own (decrypted) columns; providerSpecificData is the
+  // fallback some imported connections use.
+  const pick = (rowValue: unknown, psdValue: unknown) =>
+    typeof rowValue === "string" && rowValue
+      ? rowValue
+      : typeof psdValue === "string" && psdValue
+        ? psdValue
+        : null;
   const credentials = (force: boolean) => ({
     connectionId,
-    accessToken: typeof psd.accessToken === "string" ? psd.accessToken : null,
-    refreshToken: typeof psd.refreshToken === "string" ? psd.refreshToken : null,
-    expiresAt: force ? 0 : (psd.tokenExpiresAt ?? psd.expiresAt ?? null),
+    accessToken: pick(row.accessToken, psd.accessToken),
+    refreshToken: pick(row.refreshToken, psd.refreshToken),
+    expiresAt: force
+      ? 0
+      : ((row.tokenExpiresAt ?? row.expiresAt ?? psd.tokenExpiresAt ?? psd.expiresAt) as
+          string | number | null),
     providerSpecificData: psd,
   });
 

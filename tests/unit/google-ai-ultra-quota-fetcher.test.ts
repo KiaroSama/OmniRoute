@@ -3,6 +3,29 @@ import assert from "node:assert/strict";
 
 const { parseGoogleAiUltraUsageResponse } =
   await import("../../open-sse/services/googleAiUltraQuotaFetcher.ts");
+const { USAGE_SUPPORTED_PROVIDERS } = await import("../../src/shared/constants/providers.ts");
+const { USAGE_FETCHER_PROVIDERS, getUsageForProvider } =
+  await import("../../open-sse/services/usage.ts");
+const { supportsProviderQuota } = await import("../../src/shared/utils/providerQuotaVisibility.ts");
+const { resetDbInstance } = await import("../../src/lib/db/core.ts");
+
+test.after(() => {
+  resetDbInstance();
+});
+
+test("the provider-limits path reaches google-ai-ultra-hermes", async () => {
+  assert.equal(USAGE_SUPPORTED_PROVIDERS.includes("google-ai-ultra-hermes"), true);
+  assert.equal(USAGE_FETCHER_PROVIDERS.includes("google-ai-ultra-hermes"), true);
+  assert.equal(supportsProviderQuota("google-ai-ultra-hermes"), true);
+
+  // No row for this id: the dispatcher must answer through our case, not the
+  // generic "Usage API not implemented" fallback.
+  const usage = (await getUsageForProvider({
+    id: "missing-ultra-connection",
+    provider: "google-ai-ultra-hermes",
+  })) as { message?: string };
+  assert.match(usage.message ?? "", /Google AI Ultra/);
+});
 
 test("remainingPercentage maps to used percent plus the monthly window", () => {
   const quota = parseGoogleAiUltraUsageResponse({

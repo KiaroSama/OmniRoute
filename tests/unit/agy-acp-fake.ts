@@ -33,6 +33,9 @@ if (mode === "slow-start") {
 } else {
   let sessionId = "session-1";
   let sessionCount = 0;
+  const modelOptions = mode === "effort-variants"
+    ? [{ value: "gemini-4-neon-low" }, { value: "gemini-4-neon-high" }]
+    : [{ value: "gemini-3.8-flash" }, { value: "gemini-4-argon" }];
   let promptCount = 0;
   let nextClientId = 1000;
   const thoughtDefault = mode === "turn-config" ? "low" : "medium";
@@ -143,11 +146,12 @@ if (mode === "slow-start") {
       outputLimit = "512";
       answer({
         sessionId,
+        ...(mode === "account-tier" ? { _meta: { antigravity: { tier: { name: "Paid Pro", id: "pro" } } } } : {}),
         models: { currentModelId: "gemini-3.8-flash", availableModels: [] },
         configOptions: [
           {
             id: "model", type: "select", category: "model", currentValue: "gemini-3.8-flash",
-            options: [{ value: "gemini-3.8-flash" }, { value: "gemini-4-argon" }],
+            options: modelOptions,
           },
           {
             id: "thought_level", type: "select", category: "thought_level", currentValue: thoughtDefault,
@@ -162,7 +166,10 @@ if (mode === "slow-start") {
     if (message.method === "session/resume") {
       if (mode === "no-resume") { fail(message.id, -32602, "unknown session"); return; }
       sessionId = message.params.sessionId;
-      reply(message.id, { sessionId, models: { currentModelId: "gemini-3.8-flash" }, configOptions: [] });
+      reply(message.id, {
+        sessionId, models: { currentModelId: "gemini-3.8-flash" }, configOptions: [],
+        ...(mode === "resume-tier" ? { _meta: { antigravity: { tier: { name: "Ultra", id: "ultra" } } } } : {}),
+      });
       return;
     }
 
@@ -180,7 +187,7 @@ if (mode === "slow-start") {
           {
             id: "model", type: "select", category: "model",
             currentValue: currentModel,
-            options: [{ value: "gemini-3.8-flash" }, { value: "gemini-4-argon" }],
+            options: modelOptions,
           },
           {
             id: "thought_level", type: "select", category: "thought_level",

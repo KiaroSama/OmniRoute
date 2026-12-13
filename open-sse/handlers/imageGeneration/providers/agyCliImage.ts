@@ -17,10 +17,13 @@ import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  accountEnv,
+  AGY_SIGN_IN_REQUIRED,
   agyHomeOf,
   agySpawnSpec,
+  childEnv,
   findAgyBinary,
+  inAccount,
+  requiresAgySignIn,
 } from "../../../services/agyCliPlatform.ts";
 import { adoptOAuthTokenHome } from "../../../executors/agyCliExecutor.ts";
 import { sanitizeErrorMessage } from "../../../utils/error.ts";
@@ -140,13 +143,15 @@ function runAgyImageTurn(opts: RunOptions): Promise<string> {
     "--print-timeout",
     `${Math.ceil(opts.timeoutMs / 1000)}s`,
   ];
-  const env = { ...process.env, ...accountEnv(opts.home), AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
-  const spec = agySpawnSpec(opts.binary, args, process.platform, env);
+  const env = inAccount(opts.home, () =>
+    childEnv(process.env, { AGY_CLI_DISABLE_AUTO_UPDATE: "true" })
+  );
+  const spec = agySpawnSpec(opts.binary, args);
 
   return new Promise((resolve, reject) => {
     const child = spawn(spec.file, spec.args, {
       cwd: opts.workspace,
-      env,
+      env: env as NodeJS.ProcessEnv,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       ...spec.options,
@@ -256,6 +261,15 @@ export async function handleAgyCliImageGeneration({
     });
   }
 
+  if (requiresAgySignIn(credentials)) {
+    return saveImageErrorResult({
+      provider,
+      model,
+      status: 409,
+      startTime,
+      error: AGY_SIGN_IN_REQUIRED,
+    });
+  }
   let home = agyHomeOf(credentials ?? undefined);
   if (!home && credentials) home = await adoptOAuthTokenHome(credentials);
   if (!home) {
