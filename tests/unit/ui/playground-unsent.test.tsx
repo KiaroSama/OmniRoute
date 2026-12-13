@@ -314,107 +314,169 @@ const pinned = {
   params: { ...DEFAULT_PARAMS, effort: "max" },
 };
 const cases = [
-  ["stale", 0],
-  ["account", 0],
-  ["new draft", 0],
-  ["marked", 1],
-  ["regenerate", 1],
-  ["queued", 0],
-  ["Sol", 1],
-  ["disconnect", 1],
-  ["abort", 0],
-  ["tier", 0],
-  ["unmarked", 1],
+  ["direct", "stale", 0],
+  ["direct", "account change", 0],
+  ["direct", "new draft", 0],
+  ["direct", "draft cleared", 0],
+  ["direct", "account unavailable", 0],
+  ["regenerate", "stale", 0],
+  ["queue", "stale", 0],
+  ["queue", "new draft", 0],
+  ["queue", "config during Power", 0],
+  ["queue", "config during account lookup", 0],
+  ["queue", "selection during Power", 0],
+  ["direct", "marked rejection", 1],
+  ["queue", "marked rejection", 1],
+  ["regenerate", "marked rejection", 1],
+  ["direct", "Sol", 1],
+  ["queue", "Sol", 1],
+  ["regenerate", "Sol", 1],
+  ["direct", "ordinary conflict", 1],
+  ["direct", "disconnect", 1],
+  ["queue", "disconnect", 1],
+  ["direct", "abort", 0],
+  ["direct", "unsupported effort", 0],
 ] as const;
+
+function reply(scenario: string) {
+  if (scenario === "disconnect") throw Error("Socket closed");
+  if (scenario === "ordinary conflict") return new Response(null, { status: 409 });
+  if (scenario === "marked rejection")
+    return new Response(null, { status: 409, headers: { "X-OmniRoute-Power-Rejected": "1" } });
+  const frame = {
+    choices: [{ delta: { content: "One answer" }, finish_reason: "stop" }],
+    model: "gpt-6.2-sol",
+    service_tier: "default",
+    usage: {
+      prompt_tokens: 10000,
+      prompt_tokens_details: { cached_tokens: 8000 },
+      completion_tokens: 500,
+    },
+  };
+  return new Response("data: " + JSON.stringify(frame) + "\n\ndata: [DONE]\n\n", {
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
+function mockAdmission(scenario: string) {
+  const gate = Promise.withResolvers<Response>();
+  const lookup = vi.fn(async () => {
+    if (scenario === "config during account lookup") return gate.promise;
+    if (scenario === "account unavailable")
+      return Response.json({
+        ownerId: "owner",
+        provider: "codex",
+        accounts: [{ ...selection, name: "Work", available: false }],
+      });
+    return accounts();
+  });
+  const power = vi.fn(async (init: RequestInit) => {
+    if (
+      [
+        "account change",
+        "selection during Power",
+        "new draft",
+        "draft cleared",
+        "config during Power",
+        "abort",
+      ].includes(scenario)
+    ) {
+      init.signal?.addEventListener("abort", () =>
+        gate.reject(new DOMException("Cancelled", "AbortError"))
+      );
+      return gate.promise;
+    }
+    if (scenario === "stale") return Response.json({ ...preview, revision: "changed" });
+    if (scenario === "unsupported effort") return Response.json({ ...preview, efforts: [] });
+    return Response.json(preview);
+  });
+  const infer = vi.fn(async (_init: RequestInit) => reply(scenario));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init: RequestInit) => {
+      if (url.includes("queue-scope")) return lookup();
+      if (url.includes("codex-power")) return power(init);
+      return infer(init);
+    })
+  );
+  return { gate, lookup, power, infer };
+}
+
+function expectBoundTurn(init: RequestInit) {
+  const headers = new Headers(init.headers);
+  expect(headers.get("X-OmniRoute-Power-Revision")).toBe("first");
+  expect(headers.get("X-OmniRoute-Connection")).toBe("choice");
+  expect(headers.get("X-OmniRoute-Playground-Account")).toBe("epoch");
+  expect(JSON.parse(String(init.body))).toMatchObject({
+    model: config.model,
+    reasoning_effort: "max",
+  });
+}
+
 it.each(cases)(
-  "combined Power and queue handle %s with %i chat attempts",
-  async (scenario, attempts) => {
+  "combined sender %s / %s makes %i chat requests",
+  async (action, scenario, attempts) => {
     const thread = conversation();
     const onMetrics = vi.fn();
-    const held = Promise.withResolvers<Response>();
-    const check = vi.fn(async (init: RequestInit) => {
-      if (["account", "new draft", "abort"].includes(scenario)) {
-        init.signal?.addEventListener("abort", () =>
-          held.reject(new DOMException("Cancelled", "AbortError"))
-        );
-        return held.promise;
-      }
-      if (scenario === "stale" || scenario === "queued")
-        return Response.json({ ...preview, revision: "changed" });
-      if (scenario === "tier") return Response.json({ ...preview, efforts: [] });
-      return Response.json(preview);
-    });
-    const pending = new Set<string>();
+    const { gate, power, infer, lookup } = mockAdmission(scenario);
+    const placeholders = new Set<string>();
     thread.subscribe(() => {
-      const state = thread.getSnapshot();
-      if (state.pendingReply) pending.add(state.pendingReply);
+      const id = thread.getSnapshot().pendingReply;
+      if (id) placeholders.add(id);
     });
-    const chat = vi.fn(async (_init: RequestInit) => {
-      if (scenario === "disconnect") throw Error("Socket closed");
-      if (scenario === "unmarked") return new Response(null, { status: 409 });
-      if (scenario !== "Sol")
-        return new Response(null, { status: 409, headers: { "X-OmniRoute-Power-Rejected": "1" } });
-      const frame = {
-        choices: [{ delta: { content: "One answer" }, finish_reason: "stop" }],
-        model: "gpt-6.2-sol",
-        service_tier: "default",
-        usage: {
-          prompt_tokens: 10000,
-          prompt_tokens_details: { cached_tokens: 8000 },
-          completion_tokens: 500,
-        },
-      };
-      return new Response("data: " + JSON.stringify(frame) + "\n\ndata: [DONE]\n\n", {
-        headers: { "content-type": "text/event-stream" },
-      });
-    });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string, init: RequestInit) => {
-        if (url.includes("queue-scope")) return accounts();
-        if (url.includes("codex-power")) return check(init);
-        return chat(init);
-      })
+    const view = render(
+      <ChatTab thread={thread} configState={pinned} onMetricsUpdate={onMetrics} />
     );
-    render(<ChatTab thread={thread} configState={pinned} onMetricsUpdate={onMetrics} />);
-    if (scenario === "queued") {
+    if (action === "queue") {
       act(() => {
         thread.enqueue(text, { ...selection, context: thread.context() });
       });
-    } else fireEvent.click(screen.getByText(scenario === "regenerate" ? "Regenerate" : "Send"));
-    await waitFor(() => expect(check).toHaveBeenCalledOnce());
-    if (scenario === "account") {
-      act(() => thread.update({ selection: { ...selection, accountId: "different" } }));
-      held.resolve(Response.json(preview));
+    } else fireEvent.click(screen.getByText(action === "regenerate" ? "Regenerate" : "Send"));
+
+    const beforePower =
+      scenario === "config during account lookup" || scenario === "account unavailable";
+    await waitFor(() => expect(beforePower ? lookup : power).toHaveBeenCalledOnce());
+    if (scenario === "selection during Power" || scenario === "account change") {
+      expect(infer).not.toHaveBeenCalled();
+      expect(thread.getSnapshot().loading).toBe(true);
+      act(() =>
+        thread.update({
+          selection: { ...selection, accountId: "different", connectionId: "other" },
+        })
+      );
+      await act(async () => gate.resolve(Response.json(preview)));
     }
-    if (scenario === "new draft") {
-      fireEvent.change(screen.getByRole("textbox"), { target: { value: "Newer text" } });
-      held.resolve(Response.json({ ...preview, revision: "changed" }));
+    if (scenario === "config during account lookup" || scenario === "config during Power") {
+      const changed = { ...pinned, power: { ...preview, revision: "second" } };
+      view.rerender(<ChatTab thread={thread} configState={changed} onMetricsUpdate={onMetrics} />);
+      await act(async () => gate.resolve(beforePower ? accounts() : Response.json(preview)));
+    }
+    if (scenario === "new draft" || scenario === "draft cleared") {
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: "Later text" } });
+      if (scenario === "draft cleared")
+        fireEvent.change(screen.getByRole("textbox"), { target: { value: "" } });
+      await act(async () => gate.resolve(Response.json({ ...preview, revision: "changed" })));
     }
     if (scenario === "abort") fireEvent.click(screen.getByText("Stop"));
     await waitFor(() => expect(thread.getSnapshot().loading).toBe(false));
     const state = thread.getSnapshot();
-    expect(new Headers(check.mock.calls[0][0].headers).get("X-OmniRoute-Connection")).toBe(
-      "choice"
-    );
-    expect(chat).toHaveBeenCalledTimes(attempts);
-    expect(pending.size).toBe(attempts);
-    if (attempts) {
-      const request = chat.mock.calls[0][0];
-      const headers = new Headers(request.headers);
-      expect(headers.get("X-OmniRoute-Power-Revision")).toBe("first");
-      expect(headers.get("X-OmniRoute-Connection")).toBe("choice");
-      expect(headers.get("X-OmniRoute-Playground-Account")).toBe("epoch");
-      expect(JSON.parse(String(request.body))).toMatchObject({
-        model: config.model,
-        reasoning_effort: "max",
-      });
-    }
+    expect(lookup).toHaveBeenCalledOnce();
+    expect(power).toHaveBeenCalledTimes(beforePower ? 0 : 1);
+    if (!beforePower)
+      expect(new Headers(power.mock.calls[0][0].headers).get("X-OmniRoute-Connection")).toBe(
+        "choice"
+      );
+    expect(infer).toHaveBeenCalledTimes(attempts);
+    expect(placeholders.size).toBe(attempts);
+    expect(state.pendingReply).toBeUndefined();
+    if (attempts) expectBoundTurn(infer.mock.calls[0][0]);
     if (scenario === "Sol") {
       expect(state.suspended).toBe(false);
-      expect(state.messages).toHaveLength(4);
-      expect(state.messages[2]).toMatchObject({ content: text, delivery: "applied" });
-      const last = state.messages[3];
+      expect(state.queue).toHaveLength(0);
+      expect(state.messages).toHaveLength(action === "regenerate" ? 2 : 4);
+      if (action !== "regenerate")
+        expect(state.messages[2]).toMatchObject({ content: text, delivery: "applied" });
+      const last = state.messages.at(-1)!;
       expect(last).toMatchObject({
         content: "One answer",
         metrics: { costUsd: null, codexUsage: { credits: 0.245, reportedModel: "gpt-6.2-sol" } },
@@ -425,25 +487,37 @@ it.each(cases)(
     }
     expect(onMetrics).not.toHaveBeenCalled();
     expect(state.suspended).toBe(true);
-    if (scenario === "disconnect" || scenario === "unmarked") {
-      expect(state.draft).toBe(scenario === "disconnect" ? "" : text);
+    if (scenario === "disconnect" || scenario === "ordinary conflict") {
+      const interrupted = scenario === "disconnect";
+      expect(state.draft).toBe(interrupted && action === "direct" ? "" : text);
       expect(state.messages.at(-1)).toMatchObject({
         content: text,
-        delivery: scenario === "disconnect" ? "unknown" : "failed",
+        delivery: interrupted ? "unknown" : "failed",
       });
+      if (action === "queue") expect(state.queue).toMatchObject([{ text, status: "unknown" }]);
       return;
     }
+    const draft =
+      scenario === "new draft" ? "Later text" : scenario === "draft cleared" ? "" : text;
     expect(state).toMatchObject({
       messages: prior,
       responseStatus: 200,
       responseDuration: 42,
-      draft: scenario === "new draft" ? "Newer text" : text,
+      draft,
     });
-    expect(state.pendingReply).toBeUndefined();
-    if (scenario === "queued") {
-      expect(state.queue).toMatchObject([{ text, status: "unsent" }]);
+    if (action === "queue") {
+      expect(state.queue).toHaveLength(1);
+      expect(state.queue[0]).toMatchObject({
+        text,
+        status: "unsent",
+        scope: { connectionId: "choice", accountId: "epoch" },
+      });
       fireEvent.click(screen.getByText("Edit"));
-      expect((screen.getByLabelText("Follow-up 1") as HTMLTextAreaElement).value).toBe(text);
+      const input = screen.getByLabelText("Follow-up 1") as HTMLTextAreaElement;
+      expect(input.value).toBe(text);
+      fireEvent.change(input, { target: { value: "Edited follow-up" } });
+      expect(thread.getSnapshot().editing?.text).toBe("Edited follow-up");
+      expect(infer).toHaveBeenCalledTimes(attempts);
     }
   }
 );
