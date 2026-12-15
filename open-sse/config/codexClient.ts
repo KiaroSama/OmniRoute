@@ -1,6 +1,9 @@
 import { z } from "zod";
 import type { SafeOutboundFetchOptions } from "@/shared/network/safeOutboundFetch";
-import { canStartBackgroundRefresh } from "@/shared/utils/backgroundRefresh";
+import {
+  canStartBackgroundRefresh,
+  canStartClientVersionLookup,
+} from "@/shared/utils/backgroundRefresh";
 import {
   CODEX_CLI_RS_ORIGINATOR,
   DEFAULT_CODEX_CLIENT_VERSION,
@@ -111,7 +114,7 @@ function parseCodexReleaseTag(tagName: unknown): string | null {
   return match ? match[0] : null;
 }
 
-function compareDottedTriple(left: string, right: string): number {
+export function compareDottedTriple(left: string, right: string): number {
   const leftParts = left.split(".").map((part) => Number.parseInt(part, 10));
   const rightParts = right.split(".").map((part) => Number.parseInt(part, 10));
   for (let i = 0; i < 3; i += 1) {
@@ -195,6 +198,15 @@ export function clearCodexClientVersionCache(): void {
 }
 
 export function getCodexClientVersion(): string {
+  return currentCodexClientVersion(true);
+}
+
+/** Read the version used by the HTTP connector without starting a registry lookup. */
+export function peekCodexClientVersion(): string {
+  return currentCodexClientVersion(false);
+}
+
+function currentCodexClientVersion(allowRefresh: boolean): string {
   const override =
     getCliVersionOverride("codex") ||
     getSafeEnvValue(CODEX_VERSION_OVERRIDE_ENV, SAFE_HEADER_TOKEN_PATTERN);
@@ -207,11 +219,13 @@ export function getCodexClientVersion(): string {
     return cachedCodexVersion;
   }
   if (
+    allowRefresh &&
     canStartBackgroundRefresh() &&
     !process.env.NODE_TEST_CONTEXT &&
     !versionCache &&
     !versionInFlight &&
-    Date.now() - versionLookupFailedAt >= CODEX_VERSION_RETRY_AFTER_FAILURE_MS
+    Date.now() - versionLookupFailedAt >= CODEX_VERSION_RETRY_AFTER_FAILURE_MS &&
+    canStartClientVersionLookup("codex-cli")
   ) {
     void resolveCodexClientVersion();
   }

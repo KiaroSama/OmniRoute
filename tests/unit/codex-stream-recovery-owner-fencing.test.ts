@@ -156,6 +156,25 @@ for (const continuation of [false, true]) {
   });
 }
 
+test("a non-replayable request does not reopen after a successful header and broken body", async () => {
+  const connection = await seed();
+  let calls = 0;
+  const deps = dependencies(connection, async () => {
+    if (++calls > 1) return completed();
+    return new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.error(new Error("terminated"));
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } }
+    );
+  });
+  const result = await executeProviderRequest({ ...deps, nonReplayableRequest: true }, "gpt-5.5");
+  await assert.rejects(result.response.text(), /terminated/);
+  assert.equal(calls, 1);
+});
+
 test("a delayed recovery refresh cannot overwrite a replacement owner", async () => {
   const connection = await seed();
   let calls = 0;

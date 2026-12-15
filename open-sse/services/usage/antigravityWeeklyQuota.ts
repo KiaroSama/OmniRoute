@@ -7,7 +7,9 @@
  * fallback when this optional, undocumented RPC is unavailable.
  */
 import { ANTIGRAVITY_RUNTIME_BASE_URLS } from "../../config/antigravityUpstream.ts";
-import { toRecord, toNumber } from "./scalars.ts";
+import { opaqueTokenFingerprint } from "../../utils/opaqueTokenFingerprint.ts";
+import { antigravityRemainingPercentage, isArgonQuotaName } from "../antigravityQuotaFamily.ts";
+import { toRecord } from "./scalars.ts";
 import { type UsageQuota, parseResetTime } from "./quota.ts";
 import { getAntigravityContentHeaders } from "../antigravityHeaders.ts";
 import type { AntigravityClientProfile } from "../antigravityClientProfile.ts";
@@ -55,12 +57,12 @@ const cleanupTimer = setInterval(() => {
 }, QUOTA_CACHE_TTL_MS);
 cleanupTimer.unref?.();
 
-function buildCacheKey(
+export function buildAntigravityUsageCacheKey(
   accessToken: string,
   projectId: string | null | undefined,
   clientProfile: AntigravityClientProfile
 ): string {
-  return `${accessToken.substring(0, 16)}:${projectId || "default"}:${clientProfile}`;
+  return `${opaqueTokenFingerprint(accessToken)}:${projectId ?? ""}:${clientProfile}`;
 }
 
 export async function fetchAntigravityUserQuotaSummaryCached(
@@ -69,15 +71,15 @@ export async function fetchAntigravityUserQuotaSummaryCached(
   clientProfile: AntigravityClientProfile = "cli",
   options: AntigravityQuotaSummaryOptions = {}
 ): Promise<unknown> {
-  const cacheKey = buildCacheKey(accessToken, projectId, clientProfile);
+  const cacheKey = buildAntigravityUsageCacheKey(accessToken, projectId, clientProfile);
   if (!options.forceRefresh) {
     const cached = quotaCache.get(cacheKey);
     if (cached && Date.now() - cached.fetchedAt < QUOTA_CACHE_TTL_MS) return cached.data;
-    const pending = quotaInflight.get(cacheKey);
-    if (pending) return pending;
   } else {
     quotaCache.delete(cacheKey);
   }
+  const pending = quotaInflight.get(cacheKey);
+  if (pending) return pending;
 
   const promise = (async () => {
     const cliFetch = createAntigravityCliFetch(clientProfile, { provider: "antigravity" });
@@ -87,6 +89,7 @@ export async function fetchAntigravityUserQuotaSummaryCached(
           method: "POST",
           headers: getAntigravityContentHeaders(clientProfile, accessToken),
           body: JSON.stringify(projectId ? { project: projectId } : {}),
+          signal: AbortSignal.timeout(10_000),
         });
         if (!response.ok) continue;
         const data = await response.json();
@@ -110,20 +113,9 @@ function extractSummaryGroups(summaryData: unknown): unknown[] {
   return Array.isArray(nested.groups) ? nested.groups : [];
 }
 
-const ARGON_GROUP_PATTERN = /\bargon\b|\bgemini[\s_-]*4\b/i;
-const ARGON_BUCKET_PATTERN = /\bargon\b|gemini-argon-wtu-weekly/i;
-
 function isArgonBucket(rawBucket: unknown): boolean {
-  if (!rawBucket || typeof rawBucket !== "object") return false;
   const bucket = toRecord(rawBucket);
-  return ARGON_BUCKET_PATTERN.test(
-    `${String(bucket.bucketId || "")} ${String(bucket.displayName || "")}`
-  );
-}
-
-function isArgonGroup(text: string, buckets?: unknown[]): boolean {
-  if (ARGON_GROUP_PATTERN.test(text)) return true;
-  return Array.isArray(buckets) && buckets.some(isArgonBucket);
+  return isArgonQuotaName(`${String(bucket.bucketId || "")} ${String(bucket.displayName || "")}`);
 }
 
 function normalizeGroup(
@@ -136,7 +128,7 @@ function normalizeGroup(
 } | null {
   const rawDisplay = String(displayName || id || "").trim();
   const text = `${String(id || "")} ${String(displayName || "")}`.toLowerCase();
-  if (isArgonGroup(text, buckets)) {
+  if (isArgonQuotaName(text) || buckets?.some(isArgonBucket)) {
     return {
       id: "gemini_4_argon",
       displayName: rawDisplay || "Gemini 4 Argon",
@@ -168,13 +160,14 @@ export function detectAntigravityArgonEligibility(
   if (plan === "Ultra" || plan === "GoogleAIPro") return true;
   if (!summaryData || typeof summaryData !== "object") return undefined;
   const groups = extractSummaryGroups(summaryData);
-  if (groups.length === 0) return undefined;
-
+  let observed = false;
   for (const rawGroup of groups) {
     const group = toRecord(rawGroup);
     const buckets = Array.isArray(group.buckets) ? group.buckets : [];
     const normalized = normalizeGroup(group.displayName, group.groupId ?? group.id, buckets);
-    if (normalized?.id !== "gemini_4_argon") continue;
+    if (!normalized) continue;
+    observed = true;
+    if (normalized.id !== "gemini_4_argon") continue;
 
     const hasEnabledBucket =
       buckets.length === 0 ||
@@ -185,7 +178,7 @@ export function detectAntigravityArgonEligibility(
     if (hasEnabledBucket) return true;
   }
 
-  return false;
+  return observed ? false : undefined;
 }
 
 /** Map a summary bucket into a supported quota window. */
@@ -215,24 +208,23 @@ function toQuotaWindow(
   // retrieveUserQuota's flat bucket shape. Accept both so an upstream envelope change
   // cannot silently erase every family window from Provider Quota.
   const remainingData = toRecord(bucket.remaining);
-  const rawFraction = toNumber(remainingData.remainingFraction ?? bucket.remainingFraction, -1);
-  if (rawFraction < 0) return null;
-
-  const remainingFraction = Math.max(0, Math.min(1, rawFraction));
+  const remainingPercentage = antigravityRemainingPercentage({
+    remainingFraction: remainingData.remainingFraction ?? bucket.remainingFraction,
+  });
+  if (remainingPercentage === null) return null;
   const resetAt = parseResetTime(remainingData.resetTime ?? bucket.resetTime);
-  const unlimited = !resetAt && remainingFraction >= 1;
-  const total = 1000;
-  const remaining = Math.round(total * remainingFraction);
+  // Idle accounts can have a full window before the first reset is scheduled.
+  const total = resetAt ? 1000 : 100;
 
   return {
     window,
     quotaGroupId: groupId,
     quotaAggregate: true,
-    used: unlimited ? 0 : Math.max(0, total - remaining),
-    total: unlimited ? 0 : total,
+    used: total - (total * remainingPercentage) / 100,
+    total,
     resetAt,
-    remainingPercentage: unlimited ? 100 : remainingFraction * 100,
-    unlimited,
+    remainingPercentage,
+    unlimited: false,
     fractionReported: true,
     quotaSource: "retrieveUserQuotaSummary",
   };
@@ -278,7 +270,19 @@ export function parseAntigravityQuotaSummary(
     const windows = collectGroupWindows(normalized.id, buckets, quotas);
 
     if (Object.keys(windows).length > 0) {
-      groups.push({ ...normalized, windows, models: [] });
+      const models = new Set<string>();
+      for (const source of [group, ...buckets.map(toRecord)]) {
+        if (source.disabled === true) continue;
+        const listed = source.models ?? source.modelIds ?? source.model_ids;
+        const entries = Array.isArray(listed) ? listed : [source.modelId ?? source.model_id];
+        for (const entry of entries) {
+          const model = toRecord(entry);
+          const id =
+            typeof entry === "string" ? entry : (model.id ?? model.modelId ?? model.model_id);
+          if (typeof id === "string" && id.trim()) models.add(id.trim());
+        }
+      }
+      groups.push({ ...normalized, windows, models: [...models] });
     }
   }
 

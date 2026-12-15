@@ -60,7 +60,7 @@ const containers: Array<{ root: ReturnType<typeof createRoot>; el: HTMLDivElemen
 const puts: Array<Record<string, unknown>> = [];
 const originalFetch = globalThis.fetch;
 
-function stubFetch(maxOutputTokenOverride: number | null) {
+function stubFetch(maxOutputTokenOverride: number | null, supportsVision?: boolean) {
   globalThis.fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
     if (init?.method === "PUT") {
       puts.push(JSON.parse(String(init.body)));
@@ -75,6 +75,7 @@ function stubFetch(maxOutputTokenOverride: number | null) {
             source: "manual",
             apiFormat: "chat-completions",
             supportedEndpoints: ["chat"],
+            supportsVision,
             ...(maxOutputTokenOverride === null ? {} : { maxOutputTokenOverride }),
           },
         ],
@@ -131,14 +132,32 @@ describe("custom models can carry a max-output-tokens override", () => {
     expect(maxOutputInput(el).value).toBe("8192");
   });
 
-  it("sends a typed value as a number", async () => {
-    stubFetch(null);
+  it.each([false, true, undefined])(
+    "sends a numeric limit without changing supportsVision (%s)",
+    async (supportsVision) => {
+      stubFetch(null, supportsVision);
+      const el = await mountAndEdit();
+      expect(maxOutputInput(el).value).toBe("");
+      await act(async () => setInputValue(maxOutputInput(el), "16384"));
+      await clickSave(el);
+      expect(puts).toHaveLength(1);
+      expect(puts[0].maxOutputTokenOverride).toBe(16384);
+      expect(puts[0]).not.toHaveProperty("supportsVision");
+    }
+  );
+
+  it.each([
+    { initial: false, expected: true },
+    { initial: true, expected: null },
+  ])("sends $expected when toggling vision from $initial", async ({ initial, expected }) => {
+    stubFetch(null, initial);
     const el = await mountAndEdit();
-    expect(maxOutputInput(el).value).toBe("");
-    await act(async () => setInputValue(maxOutputInput(el), "16384"));
+    const vision = el.querySelector<HTMLInputElement>("#custom-model-edit-vision-my-model")!;
+    expect(vision.checked).toBe(initial);
+    await act(async () => vision.click());
     await clickSave(el);
     expect(puts).toHaveLength(1);
-    expect(puts[0].maxOutputTokenOverride).toBe(16384);
+    expect(puts[0].supportsVision).toBe(expected);
   });
 
   it("sends null when the field is blank so the override is cleared", async () => {

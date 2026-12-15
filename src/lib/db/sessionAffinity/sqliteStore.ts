@@ -98,7 +98,8 @@ export function getSessionAccountAffinity(
   if (!record) return null;
 
   if (Date.parse(record.expiresAt) <= now) {
-    deleteAffinityKey(key);
+    if (typeof row?.value === "string")
+      deleteSessionAccountAffinityIfValue(sessionKey, provider, row.value);
     return null;
   }
 
@@ -237,7 +238,36 @@ export function cleanupStaleSessionAccountAffinities(
 export const sqliteSessionAffinityStore = {
   driver: "sqlite" as const,
   get: getSessionAccountAffinity,
-  upsert: upsertSessionAccountAffinity,
+  upsert(
+    sessionKey: string,
+    provider: string,
+    connectionId: string,
+    now = Date.now(),
+    ttlMs = 0,
+    accountIdentity?: string,
+    observed?: SessionAccountAffinityRecord | null,
+    mode?: "retry"
+  ): void | SessionAccountAffinityRecord | null {
+    const write = () =>
+      upsertSessionAccountAffinity(sessionKey, provider, connectionId, now, ttlMs, accountIdentity);
+    if (mode !== "retry") return write();
+    let winner: SessionAccountAffinityRecord | null | undefined;
+    getDbInstance().immediate(() => {
+      const current = getSessionAccountAffinity(sessionKey, provider, ttlMs, now);
+      if (
+        current?.connectionId !== observed?.connectionId ||
+        current?.accountIdentity !== observed?.accountIdentity ||
+        current?.createdAt !== observed?.createdAt ||
+        current?.lastUsedAt !== observed?.lastUsedAt ||
+        current?.expiresAt !== observed?.expiresAt
+      ) {
+        winner = current;
+        return;
+      }
+      write();
+    });
+    return winner;
+  },
   upsertShadow: persistSessionAccountAffinity,
   touch: touchSessionAccountAffinity,
   delete: deleteSessionAccountAffinity,

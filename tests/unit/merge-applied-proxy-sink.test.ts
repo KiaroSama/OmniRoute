@@ -75,6 +75,18 @@ test("the captured status wins over an upstreamStatus already on proxyInfo", () 
   assert.equal((merged as { upstreamStatus?: number }).upstreamStatus, 429);
 });
 
+test("an adopted account's direct route replaces the first account's proxy in the log", () => {
+  const merged = mergeAppliedProxySink(
+    { proxy: PROXY_B, level: "account", levelId: "first" },
+    {
+      proxy: null,
+      retryRoute: { proxy: null, level: "direct", levelId: null },
+      upstreamStatus: 200,
+    }
+  );
+  assert.deepEqual(merged, { proxy: null, level: "direct", levelId: null, upstreamStatus: 200 });
+});
+
 test("mergeAppliedProxySink with an empty sink returns the original proxyInfo", () => {
   const proxyInfo = { proxy: null, level: "direct", levelId: null };
   assert.strictEqual(mergeAppliedProxySink(proxyInfo, { proxy: null }), proxyInfo);

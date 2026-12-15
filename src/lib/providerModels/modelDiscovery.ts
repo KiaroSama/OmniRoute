@@ -1,3 +1,4 @@
+import { readAstraMetadata } from "@/shared/services/codexModelMetadata";
 import { readDotHooshFormats } from "@omniroute/open-sse/config/providers/registry/dothoosh/index.ts";
 import { z } from "zod";
 import { declaredInputModalities } from "./inputModalities";
@@ -753,6 +754,7 @@ export function normalizeDiscoveredModels(
       ...(providerId === "agy-acp" && record.offeredByAccount === true
         ? { offeredByAccount: true as const }
         : {}),
+      ...(providerId === "codex" ? readAstraMetadata(id, record) : {}),
       ...(record.visibility === "hide" || record.visibility === "list"
         ? { visibility: record.visibility }
         : {}),

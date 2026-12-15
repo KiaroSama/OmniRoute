@@ -32,6 +32,7 @@ import useEmailPrivacyStore from "@/store/emailPrivacyStore";
 import { isClaudeExtraUsageBlockEnabled } from "@/lib/providers/claudeExtraUsage";
 import { getCodexServiceTierBadge } from "./codexServiceTierBadge";
 import { shouldShowConnectionLastError, formatRelativeAge } from "./connectionRowHelpers";
+import { resolveAgyAcpTier } from "@omniroute/open-sse/services/agyAcpTier.ts";
 import { getGoogleVerificationAction } from "@omniroute/open-sse/services/antigravityVerification.ts";
 import type { ConnectionRowProps } from "./connectionRowTypes";
 import { getStatusPresentation } from "./connectionRowStatus";
@@ -305,18 +306,27 @@ export default function ConnectionRow({
   const quotaPanelSupported =
     supportsProviderQuota(String(connection.provider || ""), connection) &&
     isProviderQuotaVisible(connection);
-  const reportedPlan = typeof quotaCache?.plan === "string" ? quotaCache.plan.trim() : "";
-  const settings = connection.providerSpecificData;
-  const sessionPlan =
-    connection.provider === "agy-acp" &&
-    settings?.agyStorage === "file" &&
-    typeof settings.agyTier === "string"
-      ? settings.agyTier.trim()
-      : "";
-  const plan =
-    connection.provider === "agy-acp" && (!reportedPlan || reportedPlan === "Unknown")
-      ? sessionPlan
-      : reportedPlan;
+  const codexRefresh =
+    connection.provider === "codex" && onRefreshQuota ? (
+      <ConnectionQuotaRefreshButton
+        compact={quotaPanelSupported}
+        refreshing={quotaRefreshing}
+        state={quotaRefreshState}
+        onRefresh={onRefreshQuota}
+      />
+    ) : undefined;
+  const isAcp = connection.provider === "agy-acp";
+  const settings = connection.providerSpecificData ?? {};
+  // A reconnect keeps the row ID. Ignore the old profile while the quota list catches up.
+  const signedIn = isAcp ? Date.parse(String(settings.importedAt ?? "")) : NaN;
+  const currentQuota =
+    Number.isFinite(signedIn) && !(Date.parse(quotaCache?.fetchedAt ?? "") >= signedIn)
+      ? null
+      : quotaCache;
+  const reportedPlan = typeof currentQuota?.plan === "string" ? currentQuota.plan.trim() : "";
+  const plan = isAcp
+    ? resolveAgyAcpTier(settings.agyStorage === "file" ? settings : {}, reportedPlan).label
+    : reportedPlan;
   const planLabel = quotaPanelSupported && !codexPlanLabel ? plan : null;
   // #dario: this control is now a full mode selector (native/CLIProxyAPI/
   // Dario/fallback), not a binary toggle — cliproxyapiEnabled/
@@ -532,13 +542,7 @@ export default function ConnectionRow({
                 onToggle={onToggleQuotaVisibility}
               />
             )}
-            {connection.provider === "codex" && onRefreshQuota && (
-              <ConnectionQuotaRefreshButton
-                refreshing={quotaRefreshing}
-                state={quotaRefreshState}
-                onRefresh={onRefreshQuota}
-              />
-            )}
+            {!quotaPanelSupported && codexRefresh}
             {onToggleAutoSync && (
               <>
                 <span className="hidden text-text-muted/30 select-none sm:inline">|</span>
@@ -1016,9 +1020,10 @@ export default function ConnectionRow({
           <ConnectionQuotaPanel
             providerId={String(connection.provider || "")}
             connection={connection}
-            cache={quotaCache}
+            cache={currentQuota}
             refreshing={quotaRefreshing}
-            onRefresh={connection.provider === "codex" ? undefined : onRefreshQuota}
+            onRefresh={onRefreshQuota}
+            refreshAction={codexRefresh}
           />
         </div>
       ) : null}

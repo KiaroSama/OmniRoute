@@ -51,7 +51,6 @@ import {
   type AgenticOrchestrationConfig,
 } from "@omniroute/open-sse/services/combo/orchestrationRoles.ts";
 import type { ComboBuilderOptionsPayload } from "@/lib/combos/builderOptions";
-import { isHiddenComboStep } from "@/lib/combos/hiddenComboMemberMark";
 import Textarea from "@/shared/components/Textarea";
 import Toggle from "@/shared/components/Toggle";
 import Tooltip from "@/shared/components/Tooltip";
@@ -114,6 +113,7 @@ import {
 } from "@/lib/combos/builderDraft";
 import { isReservedComboName } from "@/shared/constants/autoComboNames";
 import { buildDuplicateComboPayload } from "@/lib/combos/duplicatePayload";
+import { isHiddenComboStep } from "@/lib/combos/hiddenComboMemberMark";
 import { normalizeComboConfigMode } from "@/shared/constants/comboConfigMode";
 import type { z } from "zod";
 import { comboRuntimeConfigSchema } from "@/shared/validation/schemas/combo";
@@ -128,6 +128,7 @@ import BuilderIntelligentStep from "./BuilderIntelligentStep";
 import IntelligentComboPanel from "./IntelligentComboPanel";
 import { ComboSortSelect } from "./ComboSortSelect";
 import {
+  BatchOnlyComboStepBadge,
   HiddenComboStepBadge,
   StaleModelBadge,
   buildHiddenModelSet,
@@ -2091,6 +2092,10 @@ function ComboCardInner({
   const strategy = combo.strategy || "priority";
   const models = combo.models || [];
   const hiddenChatModels = buildHiddenModelSet(combo.hiddenMembers, "chat");
+  const batchOnlyChatModels = buildHiddenModelSet(combo.batchOnlyMembers, "chat");
+  const previewModels = models.filter(
+    (entry, index) => index < 3 || isHiddenComboStep(entry, batchOnlyChatModels)
+  );
   const isDisabled = combo.isActive === false;
   const t = useTranslations("combos");
   const tc = useTranslations("common");
@@ -2185,7 +2190,7 @@ function ComboCardInner({
               {models.length === 0 ? (
                 <span className="text-xs text-text-muted italic">{t("noModels")}</span>
               ) : (
-                models.slice(0, 3).map((entry, index) => {
+                previewModels.map((entry, index) => {
                   const { weight } = normalizeModelEntry(entry);
                   return (
                     <span key={index} className="inline-flex items-center gap-1 max-w-full">
@@ -2202,13 +2207,23 @@ function ComboCardInner({
                         hiddenModels={hiddenChatModels}
                         label={getI18nOrFallback(t, "builderHiddenModel", "Hidden")}
                       />
+                      <BatchOnlyComboStepBadge
+                        entry={entry}
+                        batchOnlyModels={batchOnlyChatModels}
+                        label={getI18nOrFallback(t, "builderBatchOnlyModel", "Batch only")}
+                        hint={getI18nOrFallback(
+                          t,
+                          "builderBatchOnlyModelHint",
+                          "Batch-only model: not routable for chat requests"
+                        )}
+                      />
                     </span>
                   );
                 })
               )}
-              {models.length > 3 && (
+              {models.length > previewModels.length && (
                 <span className="text-3xs text-text-muted">
-                  {t("more", { count: models.length - 3 })}
+                  {t("more", { count: models.length - previewModels.length })}
                 </span>
               )}
             </div>

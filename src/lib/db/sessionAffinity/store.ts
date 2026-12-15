@@ -18,7 +18,7 @@ export interface SessionAffinityStore {
     ttlMs?: number,
     now?: number
   ): Result<SessionAccountAffinityRecord | null>;
-  /** Rejected Redis CAS returns the current winner (null if gone); accepted/local writes return void. */
+  /** A rejected conditional write returns the current winner (null if gone); success returns void. */
   upsert(
     sessionKey: string,
     provider: string,
@@ -27,7 +27,9 @@ export interface SessionAffinityStore {
     ttlMs?: number,
     accountIdentity?: string,
     /** Routing snapshot; null is an observed shared miss. Omit only for standalone mutations. */
-    observed?: SessionAccountAffinityRecord | null
+    observed?: SessionAccountAffinityRecord | null,
+    /** A retry must still own its observation after waiting for the upstream response. */
+    mode?: "retry"
   ): Result<void | SessionAccountAffinityRecord | null>;
   touch(sessionKey: string, provider: string, now?: number, ttlMs?: number): Result<void>;
   delete(

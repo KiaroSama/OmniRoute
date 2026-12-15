@@ -44,6 +44,32 @@ describe("providerLimits/quotaNormalize — isUsageQuotaKeyAllowed", () => {
     assert.equal(isUsageQuotaKeyAllowed("anthropic", "models"), true);
     assert.equal(isUsageQuotaKeyAllowed("antigravity", "credits"), true);
   });
+  it("keeps one authoritative bucket in either alias order", () => {
+    const key = "gemini-3-pro-image-preview";
+    const measured = { remainingPercentage: 24, quotaSource: "retrieveUserQuota" };
+    const catalog = { remainingPercentage: 100, quotaSource: "fetchAvailableModels" };
+    for (const quotas of [
+      { [key]: measured, "gemini-3-pro-image": catalog },
+      { "gemini-3-pro-image": catalog, [key]: measured },
+    ]) {
+      assert.deepEqual(normalizeUsageQuotasForProvider("antigravity", quotas, new Set([key])), {
+        [key]: measured,
+      });
+    }
+  });
+  it("does not let a legacy token estimate replace a catalog measurement", () => {
+    const key = "gemini-3-pro-image-preview";
+    const catalog = { remainingPercentage: 90, quotaSource: "fetchAvailableModels" };
+    const estimate = { remainingPercentage: 0, quotaSource: "localUsageHistory" };
+    for (const quotas of [
+      { [key]: catalog, "gemini-3-pro-image": estimate },
+      { "gemini-3-pro-image": estimate, [key]: catalog },
+    ]) {
+      assert.deepEqual(normalizeUsageQuotasForProvider("antigravity", quotas, new Set([key])), {
+        [key]: catalog,
+      });
+    }
+  });
   it("keeps Antigravity family weekly buckets that are not model ids", () => {
     assert.equal(isUsageQuotaKeyAllowed("antigravity", "gemini_weekly"), true);
     assert.equal(isUsageQuotaKeyAllowed("antigravity", "claude_gpt_weekly"), true);

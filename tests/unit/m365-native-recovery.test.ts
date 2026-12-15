@@ -103,7 +103,12 @@ async function run(
       transformedBody: body,
     };
   };
+  const { orchestrationPricing } = await import("../../src/lib/usage/costCalculator.ts");
+  const { getApiKeyCodexServiceTier } =
+    await import("../../src/lib/providers/codexApiKeyServiceMode.ts");
   const outcome = await runStreamingResponse({
+    orchestrationPricing,
+    getApiKeyCodexServiceTier,
     body,
     translatedBody: body,
     currentModel: model,

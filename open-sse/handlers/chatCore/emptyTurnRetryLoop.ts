@@ -11,6 +11,16 @@ import type { HttpAttemptSelection } from "../../utils/providerHttpAttempts.ts";
  * rate-limit writes have to stay on the connection that produced it.
  */
 import { getProviderCredentials as defaultGetProviderCredentials } from "@/sse/services/auth";
+import { resolveAssignedConnectionDecision } from "../../services/connectionProxyFetch.ts";
+import { proxyConfigToUrl } from "../../utils/proxyDispatcher.ts";
+import {
+  currentAppliedProxySink,
+  isAccountProxyLevel,
+  runWithAppliedProxyCapture,
+  runWithDirectFetchContext,
+  runWithoutProxyContext,
+  runWithProxyContext,
+} from "../../utils/proxyFetch.ts";
 import { convertJsonBodyWithinCap } from "./jsonBodyToSse.ts";
 import { ensureStreamReadiness } from "../../utils/streamReadiness.ts";
 import {
@@ -19,10 +29,13 @@ import {
   readBoundedResponseOutcome,
   FLUSH_EMPTY_RETRY_MAX_BYTES,
   pickEmptyTurnRetryCredentials,
+  swapCredentialsInPlace,
+  usesAccountRetryRoute,
   type RetryRouting,
 } from "../../utils/emptyTurnRetry.ts";
 import { noteBufferedVerdictOutcome } from "./emptyTurnResilienceNotes.ts";
 import { hasTrustedEmptyTurn } from "../../utils/emptyTurnPolicy.ts";
+import { recordEmptyTurn } from "../../utils/emptyTurnStats.ts";
 import { STREAM_RECOVERY } from "../../config/constants.ts";
 
 type LoggerLike = {
@@ -44,6 +57,7 @@ export interface EmptyTurnRetryDeps {
   clientResponseFormat: string;
   /** Re-read on every iteration: the client can disconnect between retries. */
   isAborted: () => boolean;
+  signal?: AbortSignal;
   timeoutMs: number;
   maxTimeoutMs: number;
   maxRetries?: number;
@@ -87,6 +101,13 @@ export async function runEmptyTurnRetryLoop(
   let upstreamHttpSelection = deps.upstreamHttpSelection ?? null;
   let finalBody: unknown = deps.finalBody;
   let adopted = false;
+  const routes = usesAccountRetryRoute(deps.provider)
+    ? {
+        originalId: deps.credentials.connectionId,
+        originalProxy: currentAppliedProxySink()?.proxy ?? null,
+        decisions: new Map<string, RetryDecision>(),
+      }
+    : null;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const read = await readBoundedResponseOutcome(
@@ -102,6 +123,8 @@ export async function runEmptyTurnRetryLoop(
       notePass(deps, note, verdict);
       break;
     }
+    // Use the model ID threaded into the SSE transform for both counters.
+    recordEmptyTurn({ model: deps.model, source: "buffered_retry" });
     if (attempt >= maxRetries) {
       noteBudgetExhausted(deps, note, verdict);
       break;
@@ -111,7 +134,9 @@ export async function runEmptyTurnRetryLoop(
       providerResponse,
       getProviderCredentials,
       note,
-      verdict
+      verdict,
+      routes,
+      read.kind === "text"
     );
     if (!adoptedRetry) break;
     providerResponse = adoptedRetry.response;
@@ -148,12 +173,49 @@ interface AdoptedRetry {
   body: unknown;
 }
 
+type RetryDecision = Awaited<ReturnType<typeof resolveAssignedConnectionDecision>>;
+
+interface RetryRoutes {
+  originalId: unknown;
+  originalProxy: unknown;
+  decisions: Map<string, RetryDecision>;
+}
+
+async function resolveRetryRoute(
+  deps: EmptyTurnRetryDeps,
+  routes: RetryRoutes,
+  connectionId: string
+): Promise<RetryDecision | null> {
+  const cached = routes.decisions.get(connectionId);
+  if (cached) return cached;
+  try {
+    const decision = await resolveAssignedConnectionDecision(
+      connectionId,
+      deps.routing?.apiKey?.id,
+      deps.provider,
+      { comboName: deps.routing?.comboName, sessionKey: deps.routing?.sessionKey }
+    );
+    const unassigned = decision.level === "direct" && decision.proxy == null;
+    if (!decision.directBy && !unassigned && !proxyConfigToUrl(decision.proxy)) {
+      deps.log?.warn?.("FLUSH_EMPTY_RETRY", "invalid retry route");
+      return null;
+    }
+    routes.decisions.set(connectionId, decision);
+    return decision;
+  } catch {
+    deps.log?.warn?.("FLUSH_EMPTY_RETRY", "retry route unavailable");
+    return null;
+  }
+}
+
 async function attemptRetry(
   deps: EmptyTurnRetryDeps,
   currentResponse: Response,
   getProviderCredentials: typeof defaultGetProviderCredentials,
   note: typeof noteBufferedVerdictOutcome,
-  verdict: Verdict
+  verdict: Verdict,
+  routes: RetryRoutes | null,
+  drained: boolean
 ): Promise<AdoptedRetry | null> {
   deps.log?.warn?.(
     "FLUSH_EMPTY_RETRY",
@@ -167,82 +229,117 @@ async function attemptRetry(
 
   // A direct getProviderCredentials call (not a bare reference) keeps this site in the
   // hard-session-lease inventory; the retry is fenced by executeProviderRequest().
-  const selectRetryCredentials = (
-    provider: string,
-    excludeConnectionId: string | null,
-    allowedConnections: string[] | null,
-    requestedModel: string | null
-  ) => getProviderCredentials(provider, excludeConnectionId, allowedConnections, requestedModel);
-  const nextCreds = (await pickEmptyTurnRetryCredentials(selectRetryCredentials, {
-    ...(deps.routing ?? { leased: false, forcedConnectionId: null, apiKey: null }),
-    provider: deps.provider,
-    model: deps.currentModel,
-    current: deps.credentials,
-  })) as { connectionId?: string } | null;
+  let commitAffinity: (() => Promise<void>) | undefined;
+  const nextCreds = await pickEmptyTurnRetryCredentials(
+    (provider, exclude, allowed, model, options) => {
+      // A fallback pick must not inherit a plan from a failed first selection.
+      commitAffinity = undefined;
+      return getProviderCredentials(provider, exclude, allowed, model, {
+        ...options,
+        deferSessionAffinity: (commit) => {
+          commitAffinity = commit;
+        },
+      });
+    },
+    {
+      ...(deps.routing ?? { leased: false, forcedConnectionId: null, apiKey: null }),
+      provider: deps.provider,
+      model: deps.currentModel,
+      current: deps.credentials,
+    }
+  );
   if (!nextCreds?.connectionId) return null;
 
-  const snapshot = { ...deps.credentials };
-  // Swap, not merge: a key only the old connection defines (routing, lease, a Copilot session
-  // token) must not ride along to the next connection. restoreCredentials is the reverse swap.
-  restoreCredentials(deps.credentials, nextCreds as Record<string, unknown>);
   const retryConnectionId = String(nextCreds.connectionId);
-  deps.log?.info?.("FLUSH_EMPTY_RETRY", `retrying on ${retryConnectionId}`);
+  // The outer context always belongs to the first account, even after a retry was adopted.
+  const decision =
+    routes && retryConnectionId !== routes.originalId
+      ? await resolveRetryRoute(deps, routes, retryConnectionId)
+      : undefined;
+  if (decision === null || deps.isAborted()) return null;
 
-  const prepared = await runRetryRequest(deps, currentResponse);
-  if (!prepared) {
-    restoreCredentials(deps.credentials, snapshot);
-    return null;
+  const sink = routes && currentAppliedProxySink();
+  const retrySink = sink && {
+    ...sink,
+    proxy: decision ? (decision.proxy ?? null) : routes?.originalProxy,
+    retryRoute: decision,
+  };
+  const restore = swapCredentialsInPlace(deps.credentials, nextCreds);
+  let prepared: AdoptedRetry | null = null;
+  try {
+    // Release a stalled stream's slot before redispatch. A drained response is still readable.
+    if (!drained) void currentResponse.body?.cancel().catch(() => {});
+    const run = () => runRetryRequest(deps, decision);
+    prepared = await (retrySink ? runWithAppliedProxyCapture(retrySink, run) : run());
+    if (prepared && drained) void currentResponse.body?.cancel().catch(() => {});
+    if (prepared && sink && retrySink) Object.assign(sink, retrySink);
+    if (prepared && commitAffinity) {
+      try {
+        await commitAffinity();
+      } catch {
+        deps.log?.warn?.("FLUSH_EMPTY_RETRY", "could not save retry session affinity");
+      }
+    }
+    return prepared;
+  } finally {
+    if (!prepared) restore();
   }
-  return prepared;
 }
 
-function restoreCredentials(
-  credentials: Record<string, unknown>,
-  snapshot: Record<string, unknown>
-): void {
-  for (const key of Object.keys(credentials)) {
-    if (!(key in snapshot)) delete credentials[key];
+async function prepareRetryStream(
+  deps: EmptyTurnRetryDeps,
+  response: Response
+): Promise<Response | null> {
+  const context = { log: deps.log, provider: deps.provider, model: deps.model };
+  let candidate = response;
+  try {
+    candidate = (await convertJsonBodyWithinCap(response, context)).response;
+    if (candidate.ok && !deps.isAborted()) {
+      const ready = await ensureStreamReadiness(candidate, {
+        ...context,
+        timeoutMs: deps.timeoutMs,
+        maxTimeoutMs: deps.maxTimeoutMs,
+        signal: deps.signal,
+      });
+      candidate = ready.response;
+      if (ready.ok && !deps.isAborted()) return candidate;
+    }
+  } catch {
+    deps.log?.warn?.("FLUSH_EMPTY_RETRY", "could not prepare retry stream");
   }
-  Object.assign(credentials, snapshot);
+  void candidate.body?.cancel().catch(() => {});
+  return null;
 }
 
 async function runRetryRequest(
   deps: EmptyTurnRetryDeps,
-  currentResponse: Response
+  decision?: RetryDecision
 ): Promise<AdoptedRetry | null> {
-  // Cancel the response this iteration judged (the original on the first retry, the
-  // previously adopted retry afterwards), not always the original one.
-  await currentResponse.body?.cancel().catch(() => {});
-  let retryResult: unknown = null;
+  const dispatch = () => deps.executeProviderRequest(deps.currentModel, false);
+  let retryResult: unknown;
   try {
-    retryResult = await deps.executeProviderRequest(deps.currentModel, false);
+    if (!decision) retryResult = await dispatch();
+    else if (decision.directBy) retryResult = await runWithDirectFetchContext(dispatch);
+    else if (decision.proxy == null) retryResult = await runWithoutProxyContext(dispatch);
+    else {
+      retryResult = await runWithProxyContext(decision.proxy, dispatch, {
+        accountPinned:
+          deps.provider === "google-ai-ultra-hermes" && isAccountProxyLevel(decision.level),
+        // A racing probe must not roll back shared credentials while dispatch still reads them.
+        noFastFail: true,
+      });
+    }
   } catch {
+    deps.log?.warn?.("FLUSH_EMPTY_RETRY", "retry dispatch failed");
     return null;
   }
   const retryResponse = (retryResult as { response?: Response })?.response;
-  if (!retryResponse?.ok || !retryResponse.body) {
-    if (retryResponse) await retryResponse.body?.cancel().catch(() => {});
+  if (!retryResponse?.ok || !retryResponse.body || deps.isAborted()) {
+    void retryResponse?.body?.cancel().catch(() => {});
     return null;
   }
-  const { response: prepared } = await convertJsonBodyWithinCap(retryResponse, {
-    log: deps.log,
-    provider: deps.provider,
-    model: deps.model,
-  });
-  const ready = prepared.ok
-    ? await ensureStreamReadiness(prepared, {
-        timeoutMs: deps.timeoutMs,
-        maxTimeoutMs: deps.maxTimeoutMs,
-        provider: deps.provider,
-        model: deps.model,
-        log: deps.log,
-      })
-    : null;
-  const preparedStream = ready && ready.ok ? ready.response : null;
-  if (!preparedStream) {
-    await retryResponse.body?.cancel().catch(() => {});
-    return null;
-  }
+  const preparedStream = await prepareRetryStream(deps, retryResponse);
+  if (!preparedStream) return null;
   const body = deps.captureBody(
     (retryResult as { transformedBody?: unknown })?.transformedBody ?? deps.translatedBody
   );

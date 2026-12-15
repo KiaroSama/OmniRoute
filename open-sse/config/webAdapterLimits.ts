@@ -1,3 +1,5 @@
+export const PREPARED_PROMPT_HEADER = "X-OmniRoute-Prepared-Prompt-Compacted";
+
 // Local limits enforced by the browser adapters. These do not describe an upstream plan.
 const MEBIBYTE = 1024 * 1024;
 

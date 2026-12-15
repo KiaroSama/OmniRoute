@@ -488,6 +488,34 @@ test("quota-weighted excludes an account with no monthly quota remaining", async
   );
 });
 
+test("one Gemini read can rank a healthy model separately from an exhausted sibling", async () => {
+  const id = `sibling-${randomUUID()}`;
+  let reads = 0;
+  registerQuotaFetcher("agy", async () => {
+    reads++;
+    return quotaAt(1, {
+      limitReached: true,
+      windows: {
+        "gemini-4-hydrogen": { percentUsed: 1, resetAt: iso() },
+        "gemini-4-neon": { percentUsed: 0.1, resetAt: iso() },
+        gemini_weekly: { percentUsed: 0.3, resetAt: iso() },
+      },
+    });
+  });
+  const ordered = await orderTargetsByQuotaWeighted(
+    [makeTarget("agy", id, "gemini-4-hydrogen"), makeTarget("agy", id, "gemini-4-neon")],
+    "siblings",
+    {},
+    { warn() {} },
+    null
+  );
+  assert.equal(reads, 1);
+  assert.deepEqual(
+    ordered.map((target) => target.modelStr),
+    ["agy/gemini-4-neon"]
+  );
+});
+
 test("family filter: gemini request ignores Claude-empty windows", async () => {
   const provider = "agy";
   const conn = `fam-${randomUUID()}`;

@@ -1,10 +1,14 @@
 import { OrchestrationLimitError } from "../services/orchestrationLimitError.ts";
 import { markDefinitelyUnsentProviderResponse } from "../services/providerDispatchEvidence.ts";
 import { retainHttpResponse, selectHttpResponse } from "../utils/providerHttpAttempts.ts";
+import { captureState } from "../utils/providerRequestCaptureContext.ts";
+import { captureCurrentProviderRequest } from "../utils/providerRequestLogging.ts";
+import { agyNativeOrchestrator } from "../services/agyNativeOrchestrator.ts";
+import { AgyNativeOrchestratorError } from "../services/agyCliProtocol.ts";
 import crypto, { randomUUID } from "crypto";
 import { isAntigravityPreResponseTimeout } from "../services/antigravityTimeout.ts";
 import { cloakUser, outgoing } from "../services/antigravityPromptCloak.ts";
-import { executeViaAgyCli, resolveAgyTransport } from "./agyCliExecutor.ts";
+import { agyErrorResponse, executeViaAgyCli, resolveAgyTransport } from "./agyCliExecutor.ts";
 import { isAgyAcpConnection } from "../services/agyTransport.ts";
 import {
   BaseExecutor,
@@ -37,6 +41,7 @@ import {
 } from "../services/antigravityCredits.ts";
 import { persistCreditBalance, getAllPersistedCreditBalances } from "@/lib/db/creditBalance";
 import { setConnectionRateLimitUntil } from "@/lib/db/providers";
+import { ACP_SELECTED_EFFORT } from "../config/reasoningEfforts.ts";
 import { markAntigravityModelQuotaExhausted } from "../services/antigravityFamilyCooldown.ts";
 import { cleanModelName } from "./antigravity/modelResolution.ts";
 export { cleanModelName } from "./antigravity/modelResolution.ts";
@@ -1508,6 +1513,10 @@ export class AntigravityExecutor extends BaseExecutor {
 
   /** ACP turn: the CLI signs and sends it, OmniRoute only relays (see agyCliExecutor.ts). */
   private async executeAcpTurn(input: AntigravityExecuteInput) {
+    const capture = captureState.context.getStore()?.capture;
+    const recordEffort =
+      process.env.OMNIROUTE_LOG_ALL_REASONING_EFFORT === "true" && !capture?.diagnosticsOptOut;
+    let selectedEffort: string | undefined;
     const { response, url } = await executeViaAgyCli({
       model: input.model,
       body: input.body,
@@ -1516,20 +1525,38 @@ export class AntigravityExecutor extends BaseExecutor {
       provider: this.getProvider(),
       signal: input.signal,
       conversationId: input.agyConversationId,
+      explicitEffort: input.agyExplicitEffort,
+      onSelectedEffort: (effort) => {
+        selectedEffort = effort;
+      },
     });
-    return {
-      response,
-      url,
-      headers: {},
-      transformedBody: input.body,
-      transport: "agy-cli",
-    };
+    // Only the CLI's selection belongs in the capture, not the translated conversation.
+    if (capture && recordEffort) {
+      const metadata = { [ACP_SELECTED_EFFORT]: selectedEffort };
+      const selection = JSON.stringify({ thought_level: selectedEffort });
+      await captureCurrentProviderRequest(url, {}, metadata, selection, input.log);
+    }
+    return { response, url, headers: {}, transformedBody: input.body, transport: "agy-cli" };
   }
 
   async execute(input: AntigravityExecuteInput) {
-    return resolveAgyTransport(input.credentials, process.env, this.getProvider()) === "acp"
-      ? this.executeAcpTurn(input)
-      : this.executeHttp(this.preferCliForHydrogen(input));
+    if (resolveAgyTransport(input.credentials, process.env, this.getProvider()) === "acp") {
+      return this.executeAcpTurn(input);
+    }
+    if (agyNativeOrchestrator(input.model)) {
+      return {
+        response: agyErrorResponse(
+          new AgyNativeOrchestratorError(
+            "Native Orchestrator requires the Antigravity ACP connection."
+          )
+        ),
+        url: "agy-cli://unavailable",
+        headers: {},
+        transformedBody: input.body,
+      };
+    }
+
+    return this.executeHttp(this.preferCliForHydrogen(input));
   }
 
   /**

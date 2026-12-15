@@ -1,7 +1,8 @@
+import { collectAstraInventory } from "./astraInventory.ts";
 import { splitCodexReasoningSuffix } from "@omniroute/open-sse/executors/codex/reasoningSuffix.ts";
 import { resolveAntigravityModelId } from "@omniroute/open-sse/config/antigravityModelAliases.ts";
 import { isRegisteredImageModel } from "@omniroute/open-sse/config/imageRegistry";
-import { getRegisteredProviderEffortBaseModelId } from "@omniroute/open-sse/utils/registeredEffortVariants.ts";
+import { canServeAgyAcpModel } from "@omniroute/open-sse/services/agyAcpEligibility.ts";
 import { isModelAdvertisedByConnection } from "@/domain/connectionModelRules";
 import { getAzureDeployments, isAzureOpenAIProvider } from "@/domain/azureDeployments";
 import { isSelfHostedChatProvider } from "@/shared/constants/providers";
@@ -40,6 +41,7 @@ export function isRequestedModelAdvertised(
   requestedModel: string,
   advertised: ReadonlySet<string> | undefined
 ): boolean {
+  if (provider === "agy-acp") return canServeAgyAcpModel(requestedModel, null, advertised);
   if (isAzureOpenAIProvider(provider)) return advertised?.has(requestedModel) ?? true;
   if (isModelAdvertisedByConnection(requestedModel, advertised)) return true;
   if (isPerAccountCatalogProvider(provider)) {
@@ -64,6 +66,7 @@ type InventoryAccumulator = {
   // a disabled or deleted account must not decide that "some account lists the model".
   perAccountPoolIds: Set<string>;
   codexPoolIds: Set<string>;
+  codexClientVersion?: string;
 };
 
 function recordPerAccountInventory(
@@ -105,11 +108,7 @@ function recordConnectionInventories(
     if (!Array.isArray(models) || models.length === 0) continue;
     const ids = new Set<string>();
     for (const model of models) {
-      if (providerId === "agy-acp") {
-        if (!model.offeredByAccount) continue;
-        const base = getRegisteredProviderEffortBaseModelId(providerId, model.id);
-        if (base) ids.add(base);
-      }
+      if (providerId === "agy-acp" && !model.offeredByAccount) continue;
       ids.add(model.id);
     }
     if (!ids.size) continue;
@@ -137,12 +136,23 @@ async function collectProviderInventory(
     markPerAccountMalformed(providerId, acc);
     return;
   }
-  // Malformed persisted rows: fail open for the whole provider.
-  if (byConnection[SYNCED_AVAILABLE_MODELS_MALFORMED]) {
+  // ACP rows are independent. A malformed row has no offers, but its siblings still do.
+  if (providerId !== "agy-acp" && byConnection[SYNCED_AVAILABLE_MODELS_MALFORMED]) {
     markPerAccountMalformed(providerId, acc);
     return;
   }
   if (providerId === "codex") {
+    if (
+      collectAstraInventory(
+        requestedModel,
+        connections,
+        byConnection,
+        acc.codexPoolIds,
+        acc.advertised,
+        acc.codexClientVersion
+      )
+    )
+      return;
     if (!isAdvertisedByAnyCodexAccount(byConnection, requestedModel, acc.codexPoolIds)) return;
     for (const connection of connections) {
       if (connection.provider === providerId) acc.advertised.set(connection.id, new Set());
@@ -225,7 +235,8 @@ function recordAzureDeployments(
 export async function loadAdvertisedModelsForConnections(
   connections: ProviderConnectionView[],
   requestedModel: string | null,
-  poolConnections: ProviderConnectionView[] = connections
+  poolConnections: ProviderConnectionView[] = connections,
+  codexClientVersion?: string
 ): Promise<Map<string, Set<string>>> {
   const advertised = new Map<string, Set<string>>();
   if (!requestedModel) return advertised;
@@ -244,6 +255,7 @@ export async function loadAdvertisedModelsForConnections(
   const acc: InventoryAccumulator = {
     advertised,
     perAccountInventory: new Map<string, Set<string>>(),
+    codexClientVersion,
     perAccountMalformed: false,
     perAccountPoolIds: new Set([...poolConnections, ...connections].map((c) => c.id)),
     codexPoolIds: new Set(poolConnections.filter((c) => c.provider === "codex").map((c) => c.id)),
@@ -256,12 +268,12 @@ export async function loadAdvertisedModelsForConnections(
   );
 
   if (!acc.perAccountMalformed) {
-    // When no account advertises the model the lists are stale/incomplete: fail open instead of
-    // emptying the pool.
-    for (const [connectionId, ids] of inventoryOrFailOpen(
-      requestedModel,
-      acc.perAccountInventory
-    )) {
+    // ACP discovery adds registry-only models for display. Only the CLI's own offers
+    // establish access, even if an allowlist excludes every account that offers it.
+    const inventory = inventoryProviders.has("agy-acp")
+      ? acc.perAccountInventory
+      : inventoryOrFailOpen(requestedModel, acc.perAccountInventory);
+    for (const [connectionId, ids] of inventory) {
       advertised.set(connectionId, ids);
     }
   }

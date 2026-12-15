@@ -3,15 +3,6 @@
 import Card from "@/shared/components/Card";
 import { InlineCode } from "@omniroute/ui-kit/inline-code";
 import Icon from "@/shared/components/Icon";
-/**
- * CustomModelsSection — Issue #3501 Phase 1e
- *
- * Extracted from ProviderDetailPageClient.tsx. Renders the "custom models"
- * panel for ALL providers. This section is self-contained: it fetches its
- * own model state from the API and manages local loading/saving state.
- *
- * Never imports from ProviderDetailPageClient.
- */
 import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { useTranslations } from "next-intl";
 import { Badge, Button, CapabilityBadge, Checkbox, Input, Select } from "@/shared/components";
@@ -20,6 +11,8 @@ import {
   type ModelSupportedEndpoint,
 } from "@/shared/constants/modelSupportedEndpoints";
 import { useNotificationStore } from "@/store/notificationStore";
+import { customModelsForDisplay } from "@/lib/providers/mergeProviderModelListing";
+import { notifyVisionChange } from "../hooks/useModelVisionOverrides";
 import {
   buildCompatMap,
   anyNormalizeCompatBadge,
@@ -37,10 +30,6 @@ import {
   type CompatByProtocolMap,
 } from "../providerPageHelpers";
 import ModelCompatPopover from "./ModelCompatPopover";
-
-// ---------------------------------------------------------------------------
-// Props
-// ---------------------------------------------------------------------------
 
 export interface CustomModelsSectionProps {
   providerId: string;
@@ -93,10 +82,14 @@ function endpointLabel(endpoint: ModelSupportedEndpoint, t: (key: string) => str
   return labels[endpoint] || endpoint;
 }
 
-// Fetch + parse extracted from the component so errors surface as a return
-// value (logged here) instead of state writes inside catch/finally blocks —
-// the load callback then only sets state after the await, which lets the
-// mount effect call it without a synchronous setState.
+// A duplicate POST returns the existing row, which can differ from the submitted form.
+async function notifyAddedVision(provider: string, response: Response) {
+  const saved = (await response.json().catch(() => null))?.model;
+  if (typeof saved?.id === "string" && typeof saved.supportsVision === "boolean") {
+    notifyVisionChange(provider, { modelId: saved.id, value: saved.supportsVision });
+  }
+}
+
 async function fetchProviderModelsPayload(providerId: string): Promise<{
   models: CompatModelRow[];
   overrides: Array<CompatModelRow & { id: string }>;
@@ -126,7 +119,11 @@ export default function CustomModelsSection({
 }: CustomModelsSectionProps) {
   const t = useTranslations("providers");
   const notify = useNotificationStore();
-  const [customModels, setCustomModels] = useState<CompatModelRow[]>([]);
+  const [metadataRows, setCustomModels] = useState<CompatModelRow[]>([]);
+  const customModels = useMemo(
+    () => customModelsForDisplay(providerId, metadataRows, syncedModelIds),
+    [providerId, metadataRows, syncedModelIds]
+  );
   const [modelCompatOverrides, setModelCompatOverrides] = useState<
     Array<CompatModelRow & { id: string }>
   >([]);
@@ -163,7 +160,7 @@ export default function CustomModelsSection({
   // backends don't self-report an image input modality, so the user needs a way to flag
   // the model as vision-capable by hand (read back by getCustomVisionCapabilityFields()).
   const [newSupportsVision, setNewSupportsVision] = useState(false);
-  const [editingSupportsVision, setEditingSupportsVision] = useState(false);
+  const [visionEdit, setVisionEdit] = useState<boolean>();
   const [newIsFree, setNewIsFree] = useState(false);
   const [editingIsFree, setEditingIsFree] = useState(false);
 
@@ -222,6 +219,7 @@ export default function CustomModelsSection({
         }),
       });
       if (res.ok) {
+        await notifyAddedVision(providerId, res);
         setNewModelId("");
         setNewModelName("");
         setNewApiFormat("chat-completions");
@@ -242,12 +240,11 @@ export default function CustomModelsSection({
 
   const handleRemove = async (modelId: string) => {
     try {
-      await fetch(
+      const res = await fetch(
         `/api/provider-models?provider=${encodeURIComponent(providerId)}&model=${encodeURIComponent(modelId)}`,
-        {
-          method: "DELETE",
-        }
+        { method: "DELETE" }
       );
+      if (res.ok) notifyVisionChange(providerId, { modelId, value: null });
       await fetchCustomModels();
       onModelsChanged?.();
     } catch (e) {
@@ -264,6 +261,7 @@ export default function CustomModelsSection({
       if (!res.ok) {
         throw new Error("Failed to reset model override");
       }
+      notifyVisionChange(providerId, { modelId, value: null });
       await fetchCustomModels();
       onModelsChanged?.();
       notify.success(
@@ -318,7 +316,7 @@ export default function CustomModelsSection({
     setEditingMaxOutputTokenOverride(
       typeof model.maxOutputTokenOverride === "number" ? String(model.maxOutputTokenOverride) : ""
     );
-    setEditingSupportsVision(model.supportsVision === true);
+    setVisionEdit(undefined);
     setEditingIsFree(model.isFree === true);
   };
 
@@ -329,7 +327,7 @@ export default function CustomModelsSection({
     setEditingTargetFormat("");
     setEditingContextWindowOverride("");
     setEditingMaxOutputTokenOverride("");
-    setEditingSupportsVision(false);
+    setVisionEdit(undefined);
     setEditingIsFree(false);
     setSavingModelId(null);
   };
@@ -377,6 +375,8 @@ export default function CustomModelsSection({
     setSavingModelId(modelId);
     try {
       const model = customModels.find((m) => m.id === modelId);
+      // Omit untouched vision overrides. Only unchecking the box clears one.
+      const supportsVision = visionEdit === false ? null : visionEdit;
       const res = await fetch("/api/provider-models", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -393,10 +393,8 @@ export default function CustomModelsSection({
           ...(editingTargetFormat ? { targetFormat: editingTargetFormat } : {}),
           // #4125: manual context-window override — number to set, null to clear.
           contextWindowOverride,
-          // Same contract as contextWindowOverride above: number to set, null to
-          // clear. Persisted by persistOutputTokenOverride() on the API side.
           maxOutputTokenOverride,
-          supportsVision: editingSupportsVision ? true : null,
+          supportsVision,
           isFree: editingIsFree ? true : null,
         }),
       });
@@ -413,6 +411,9 @@ export default function CustomModelsSection({
         );
       }
 
+      if (supportsVision !== undefined) {
+        notifyVisionChange(providerId, { modelId, value: supportsVision });
+      }
       await fetchCustomModels();
       onModelsChanged?.();
       notify.success(
@@ -815,8 +816,8 @@ export default function CustomModelsSection({
                           >
                             <Checkbox
                               id={`custom-model-edit-vision-${model.id}`}
-                              checked={editingSupportsVision}
-                              onChange={(e) => setEditingSupportsVision(e.target.checked)}
+                              checked={(visionEdit ?? model.supportsVision) === true}
+                              onChange={(e) => setVisionEdit(e.target.checked)}
                               label={t("visionCapableLabel")}
                             />
                           </span>

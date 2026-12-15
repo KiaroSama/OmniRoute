@@ -30,6 +30,7 @@ export const MARKETPLACE_ARCHIVE_LIMITS = {
 const BLOCK = 512;
 
 type TarEntry = { path: string; kind: "file" | "directory"; data: Buffer };
+type StrictTarLimits = { maxEntries: number; maxMetaEntrySize: number };
 
 function unsafe(): MarketplaceIntegrityError {
   return new MarketplaceIntegrityError("archive_unsafe_entry");
@@ -41,9 +42,11 @@ function tooLarge(): MarketplaceIntegrityError {
   return new MarketplaceIntegrityError("archive_limit_exceeded");
 }
 
-function cString(block: Buffer, start: number, length: number): string {
+function cString(block: Buffer, start: number, length: number, strictName = false): string {
   const slice = block.subarray(start, start + length);
   const end = slice.indexOf(0);
+  if (strictName && end !== -1 && slice.subarray(end + 1).some((byte) => byte !== 0))
+    throw unsafe();
   return slice.subarray(0, end === -1 ? slice.length : end).toString("utf8");
 }
 
@@ -83,7 +86,7 @@ function normalizeEntryPath(raw: string): string {
 }
 
 /** PAX extended header: only `path` is honoured; size and link overrides are refused. */
-function paxPath(data: Buffer): string | undefined {
+function paxPath(data: Buffer, strict: boolean): string | undefined {
   let path: string | undefined;
   let offset = 0;
   while (offset < data.length) {
@@ -91,12 +94,16 @@ function paxPath(data: Buffer): string | undefined {
     if (space === -1) throw invalid();
     const length = Number(data.subarray(offset, space).toString("ascii"));
     if (!Number.isInteger(length) || length <= space - offset + 1) throw invalid();
+    if (strict && (offset + length > data.length || data[offset + length - 1] !== 0x0a))
+      throw invalid();
     const record = data.subarray(space + 1, offset + length - 1).toString("utf8");
     const eq = record.indexOf("=");
     if (eq === -1) throw invalid();
     const key = record.slice(0, eq);
-    if (key === "path") path = record.slice(eq + 1);
-    else if (key === "size" || key === "linkpath") throw unsafe();
+    if (key === "path") {
+      if (strict && path !== undefined) throw unsafe();
+      path = record.slice(eq + 1);
+    } else if (key === "size" || key === "linkpath") throw unsafe();
     offset += length;
   }
   return path;
@@ -127,14 +134,16 @@ function readRawHeader(tar: Buffer, offset: number): RawHeader {
  */
 function applyMetaHeader(
   header: RawHeader,
-  pendingName: string | undefined
+  pendingName: string | undefined,
+  limits?: StrictTarLimits
 ): { isMeta: boolean; pendingName: string | undefined } {
-  if (header.flag === "x")
-    return { isMeta: true, pendingName: paxPath(header.data) ?? pendingName };
-  if (header.flag === "L") {
-    return { isMeta: true, pendingName: cString(header.data, 0, header.data.length) };
-  }
-  return { isMeta: header.flag === "g", pendingName };
+  const { flag, data } = header;
+  if (flag !== "x" && flag !== "L" && flag !== "g") return { isMeta: false, pendingName };
+  if (limits && data.length > limits.maxMetaEntrySize) throw tooLarge();
+  if (flag === "g" && !limits) return { isMeta: true, pendingName };
+  const name = flag === "L" ? cString(data, 0, data.length, !!limits) : paxPath(data, !!limits);
+  if (limits && name !== undefined && (flag === "g" || pendingName !== undefined)) throw unsafe();
+  return { isMeta: true, pendingName: name ?? pendingName };
 }
 
 /** Only regular files and directories exist for us: links, devices, fifos and unknowns do not. */
@@ -144,11 +153,16 @@ function entryKind(flag: string): TarEntry["kind"] {
   throw unsafe();
 }
 
-function rawEntryName(block: Buffer, pendingName: string | undefined): string {
-  if (pendingName !== undefined) return pendingName;
-  const prefix = cString(block, 345, 155);
-  const baseName = cString(block, 0, 100);
+function rawEntryName(block: Buffer, strict: boolean): string {
+  const prefix = cString(block, 345, 155, strict);
+  const baseName = cString(block, 0, 100, strict);
   return prefix ? `${prefix}/${baseName}` : baseName;
+}
+
+function strictEntryPath(name: string): string {
+  const path = normalizeEntryPath(name);
+  if (path !== name.replace(/\/$/, "") || /[:\p{Cc}\u{fffd}]/u.test(path)) throw unsafe();
+  return path;
 }
 
 /** `./` (or `.`): what `tar -C dir .` writes first. Only a directory may be this marker. */
@@ -164,38 +178,55 @@ function buildEntry(
   header: RawHeader,
   pendingName: string | undefined,
   seen: Set<string>,
-  entryCount: number
+  strict: boolean
 ): TarEntry | null {
   const kind = entryKind(header.flag);
-  const rawName = rawEntryName(header.block, pendingName);
-  if (kind === "directory" && isRootDirectoryMarker(rawName)) return null;
+  const rawName = rawEntryName(header.block, strict);
+  const name = pendingName ?? rawName;
+  if (strict && pendingName !== undefined) strictEntryPath(rawName);
+  // Neither a regular file nor a directory may declare a link target.
+  if (strict && (header.block[157] || (kind === "directory" && header.data.length))) throw unsafe();
+  if (kind === "directory" && isRootDirectoryMarker(name)) return null;
   // A regular file named like a directory is a malformed (or disguised) entry.
-  if (kind === "file" && rawName.endsWith("/")) throw unsafe();
+  if (kind === "file" && name.endsWith("/")) throw unsafe();
 
-  const path = normalizeEntryPath(rawName);
+  const path = strict ? strictEntryPath(name) : normalizeEntryPath(name);
   if (seen.has(path)) throw unsafe();
+  if (!strict && seen.size >= MARKETPLACE_ARCHIVE_LIMITS.maxEntries) throw tooLarge();
   seen.add(path);
-  if (entryCount >= MARKETPLACE_ARCHIVE_LIMITS.maxEntries) throw tooLarge();
-  return { path, kind, data: kind === "file" ? Buffer.from(header.data) : Buffer.alloc(0) };
+  return { path, kind, data: kind === "file" ? header.data : Buffer.alloc(0) };
 }
 
-function parseTar(tar: Buffer): TarEntry[] {
+/** List views into a bounded tar buffer. Strict callers count metadata and root markers too. */
+export function parseTar(tar: Buffer, limits?: StrictTarLimits): TarEntry[] {
   const entries: TarEntry[] = [];
   const seen = new Set<string>();
   let offset = 0;
+  let headers = 0;
   let pendingName: string | undefined;
 
   while (offset + BLOCK <= tar.length) {
-    if (tar.subarray(offset, offset + BLOCK).every((byte) => byte === 0)) return entries;
+    if (tar.subarray(offset, offset + BLOCK).every((byte) => byte === 0)) {
+      if (
+        limits &&
+        (pendingName !== undefined ||
+          offset + 2 * BLOCK > tar.length ||
+          tar.length % BLOCK !== 0 ||
+          tar.subarray(offset + BLOCK).some((byte) => byte !== 0))
+      )
+        throw invalid();
+      return entries;
+    }
+    if (limits && ++headers > limits.maxEntries) throw tooLarge();
     const header = readRawHeader(tar, offset);
     offset = header.next;
 
-    const meta = applyMetaHeader(header, pendingName);
+    const meta = applyMetaHeader(header, pendingName, limits);
     if (meta.isMeta) {
       pendingName = meta.pendingName;
       continue;
     }
-    const entry = buildEntry(header, pendingName, seen, entries.length);
+    const entry = buildEntry(header, pendingName, seen, !!limits);
     if (entry) entries.push(entry);
     pendingName = undefined;
   }

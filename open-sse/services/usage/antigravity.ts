@@ -21,7 +21,7 @@ import {
   toClientAntigravityQuotaModelId,
 } from "../../config/antigravityModelAliases.ts";
 import { isUserVisibleAgyQuotaModelId } from "../../config/agyModels.ts";
-import { getDbInstance } from "@/lib/db/core";
+import { antigravityModelQuota } from "./antigravityModelQuota.ts";
 import {
   applyAntigravityClientProfileHeaders,
   getAntigravityClientProfile,
@@ -42,13 +42,14 @@ import {
   extractCodeAssistOnboardTierId,
   extractCodeAssistSubscriptionTier,
 } from "../codeAssistSubscription.ts";
-import { toRecord, toNumber, getFieldValue } from "./scalars.ts";
-import { type UsageQuota, parseResetTime } from "./quota.ts";
+import { toRecord, getFieldValue } from "./scalars.ts";
+import type { UsageQuota } from "./quota.ts";
 import {
+  buildAntigravityUsageCacheKey,
   fetchAndParseAntigravityQuotaSummary,
   type AntigravityQuotaGroup,
 } from "./antigravityWeeklyQuota.ts";
-import { getAntigravityQuotaFamily } from "../antigravityQuotaFamily.ts";
+import { finitePercentUsed, getAntigravityQuotaFamily } from "../antigravityQuotaFamily.ts";
 import { createAntigravityCliFetch } from "../../utils/antigravityGoFetch.ts";
 
 type JsonRecord = Record<string, unknown>;
@@ -109,85 +110,7 @@ _antigravityCacheCleanupTimer.unref?.(); // Don't prevent process exit
 
 interface AntigravityUsageOptions {
   forceRefresh?: boolean;
-}
-
-const ANTIGRAVITY_LOCAL_USAGE_WINDOW_MS = 5 * 60 * 60 * 1000;
-const ANTIGRAVITY_LOCAL_USAGE_TOKENS_PER_UNIT = 1000;
-
-// `toClientAntigravityQuotaModelId` was an inline if-ladder here; it is now the single
-// source of truth in open-sse/config/antigravityModelAliases.ts (imported above), shared
-// with the provider-limits cache sanitizer. (#3821-review LEDGER-5)
-
-function getAntigravityLocalUsageUnits(
-  provider: "antigravity" | "agy" | "agy-acp",
-  connectionId: string | undefined,
-  modelId: string,
-  resetAt: string | null
-): number {
-  if (!connectionId || !modelId || !resetAt) return 0;
-
-  const resetMs = Date.parse(resetAt);
-  if (!Number.isFinite(resetMs)) return 0;
-
-  const windowStart = new Date(resetMs - ANTIGRAVITY_LOCAL_USAGE_WINDOW_MS).toISOString();
-  const windowEnd = new Date(resetMs).toISOString();
-
-  try {
-    const db = getDbInstance() as unknown as {
-      prepare: (sql: string) => { get: (...params: unknown[]) => unknown };
-    };
-    const row = db
-      .prepare(
-        `SELECT COALESCE(SUM(
-           COALESCE(tokens_input, 0) + COALESCE(tokens_output, 0) + COALESCE(tokens_reasoning, 0)
-         ), 0) AS tokens
-         FROM usage_history
-         WHERE provider = ?
-           AND connection_id = ?
-           AND model = ?
-           AND success = 1
-           AND timestamp >= ?
-           AND timestamp < ?`
-      )
-      .get(provider, connectionId, modelId, windowStart, windowEnd) as
-      { tokens?: unknown } | undefined;
-
-    const tokens = Number(row?.tokens || 0);
-    if (!Number.isFinite(tokens) || tokens <= 0) return 0;
-    return Math.max(1, Math.ceil(tokens / ANTIGRAVITY_LOCAL_USAGE_TOKENS_PER_UNIT));
-  } catch {
-    return 0;
-  }
-}
-
-function applyLocalUsageFallback(
-  quota: UsageQuota,
-  provider: "antigravity" | "agy" | "agy-acp",
-  connectionId: string | undefined,
-  modelId: string
-): UsageQuota {
-  if (quota.quotaSource !== "fetchAvailableModels" || quota.used > 0 || quota.unlimited) {
-    return quota;
-  }
-
-  const localUsed = getAntigravityLocalUsageUnits(provider, connectionId, modelId, quota.resetAt);
-  if (localUsed <= 0 || quota.total <= 0) return quota;
-
-  const used = Math.min(quota.total, localUsed);
-  return {
-    ...quota,
-    used,
-    remainingPercentage: Math.max(0, ((quota.total - used) / quota.total) * 100),
-    quotaSource: "localUsageHistory",
-  };
-}
-
-function buildAntigravityUsageCacheKey(
-  accessToken: string,
-  projectId: string | null | undefined,
-  clientProfile: AntigravityClientProfile
-): string {
-  return `${accessToken.substring(0, 16)}:${projectId || "default"}:${clientProfile}`;
+  quotaOnly?: boolean;
 }
 
 async function fetchAntigravityAvailableModelsCached(
@@ -199,6 +122,7 @@ async function fetchAntigravityAvailableModelsCached(
   if (!accessToken) throw new Error("Access token is required");
 
   const cacheKey = buildAntigravityUsageCacheKey(accessToken, projectId, clientProfile);
+  if (options.forceRefresh) _antigravityAvailableModelsCache.delete(cacheKey);
   const cached = _antigravityAvailableModelsCache.get(cacheKey);
   if (
     !options.forceRefresh &&
@@ -237,8 +161,8 @@ async function fetchAntigravityAvailableModelsCached(
       throw lastError || new Error("Antigravity API unavailable");
     }
 
-    if (response.status === 403) {
-      return { __antigravityForbidden: true };
+    if (response.status === 401 || response.status === 403) {
+      return { __antigravityAuthStatus: response.status };
     }
 
     if (!response.ok) {
@@ -265,6 +189,7 @@ async function fetchAntigravityUserQuotaCached(
   if (!accessToken || !projectId) return null;
 
   const cacheKey = buildAntigravityUsageCacheKey(accessToken, projectId, clientProfile);
+  if (options.forceRefresh) _antigravityUserQuotaCache.delete(cacheKey);
   const cached = _antigravityUserQuotaCache.get(cacheKey);
   if (
     !options.forceRefresh &&
@@ -545,11 +470,10 @@ async function probeAntigravityCreditBalanceUncached(
                 (c: { creditType?: string }) => c?.creditType === "GOOGLE_ONE_AI"
               );
               if (googleCredit) {
-                const balance = parseInt(googleCredit.creditAmount, 10);
-                if (!isNaN(balance)) {
-                  updateAntigravityRemainingCredits(accountId, balance);
-                  return balance;
-                }
+                const balance = finitePercentUsed(googleCredit.creditAmount);
+                if (balance === null || balance < 0) return null;
+                updateAntigravityRemainingCredits(accountId, balance);
+                return balance;
               }
             }
           } catch {
@@ -631,15 +555,11 @@ export async function getAntigravityUsage(
     // Must match executor key: credentials.connectionId
     const accountId: string = connectionId || "unknown";
 
-    // Read cached credit balance (hydrated from DB on first access)
-    let creditBalance = getAntigravityRemainingCredits(accountId);
-
-    // Only an explicit refresh in always mode may proactively spend credits to discover
-    // the balance. Automatic/scheduled refreshes must use the cached balance (if any)
-    // rather than adding credit-bearing inference calls after normal user requests.
+    // Only an explicit refresh in always mode may spend credits to discover the balance.
+    let liveCreditBalance: number | null = null;
     const creditsMode = getCreditsMode();
-    if (options.forceRefresh === true && creditsMode === "always") {
-      creditBalance = await probeAntigravityCreditBalance(
+    if (options.forceRefresh === true && !options.quotaOnly && creditsMode === "always") {
+      liveCreditBalance = await probeAntigravityCreditBalance(
         accessToken,
         accountId,
         projectId,
@@ -648,14 +568,21 @@ export async function getAntigravityUsage(
       );
     }
 
+    const creditBalance = liveCreditBalance ?? getAntigravityRemainingCredits(accountId);
+
     const plan = getAntigravityPlanLabel(subscriptionInfo, providerSpecificData);
     const [data, userQuotaData, quotaSummary] = await Promise.all([
-      fetchAntigravityAvailableModelsCached(accessToken, projectId, clientProfile, options),
+      fetchAntigravityAvailableModelsCached(accessToken, projectId, clientProfile, options).catch(
+        () => null
+      ),
       fetchAntigravityUserQuotaCached(accessToken, projectId, clientProfile, options),
       fetchAndParseAntigravityQuotaSummary(accessToken, projectId, "cli", { ...options, plan }),
     ]);
     const dataObj = toRecord(data);
-    if (dataObj.__antigravityForbidden === true) {
+    if (dataObj.__antigravityAuthStatus === 401) {
+      return { plan, message: "Antigravity API error: 401" };
+    }
+    if (dataObj.__antigravityAuthStatus === 403) {
       return { message: "Antigravity access forbidden. Check subscription." };
     }
     const modelEntries = toRecord(dataObj.models);
@@ -698,45 +625,9 @@ export async function getAntigravityUsage(
 
       addLiveModelId(modelKey);
       const liveQuota = userQuotaEntries.get(modelKey);
-      const quotaSource = liveQuota || quotaInfo;
-      const rawFraction = toNumber(quotaSource.remainingFraction, Number.NaN);
-      const resetAt = parseResetTime(quotaSource.resetTime);
-      // Distinguish "upstream did not report remainingFraction" from "remaining is 0%".
-      // fetchAvailableModels is a catalog view and can be stale/full; retrieveUserQuota is
-      // the source of truth for actual Gemini consumption when it includes the model.
-      const fractionReported = Number.isFinite(rawFraction);
-      if (!fractionReported) {
-        console.warn(
-          `[Antigravity] model ${modelKey} returned no remainingFraction — quota unknown`
-        );
-      }
-      const remainingFraction = fractionReported ? Math.max(0, Math.min(1, rawFraction)) : 0;
-      // Models with no resetTime AND a reported full fraction are unlimited
-      // (e.g. tab-completion models). Unreported fraction is NEVER unlimited.
-      const isUnlimited = fractionReported && !resetAt && remainingFraction >= 1;
-      const QUOTA_NORMALIZED_BASE = 1000;
-      const total = fractionReported ? QUOTA_NORMALIZED_BASE : 0;
-      const remaining = Math.round(total * remainingFraction);
-      const used = isUnlimited ? 0 : Math.max(0, total - remaining);
-
-      quotas[modelKey] = applyLocalUsageFallback(
-        {
-          // An omitted fraction is unknown, not a 0% sentinel. Keep the reset
-          // timestamp for display, but omit numeric quota fields so cache and
-          // preflight fail open rather than turning uncertainty into exhaustion.
-          used,
-          total: isUnlimited ? 0 : total,
-          resetAt,
-          ...(fractionReported && {
-            remainingPercentage: isUnlimited ? 100 : remainingFraction * 100,
-          }),
-          unlimited: isUnlimited,
-          fractionReported,
-          quotaSource: liveQuota ? "retrieveUserQuota" : "fetchAvailableModels",
-        },
-        provider,
-        connectionId,
-        modelKey
+      quotas[modelKey] = antigravityModelQuota(
+        liveQuota ?? quotaInfo,
+        liveQuota ? "retrieveUserQuota" : "fetchAvailableModels"
       );
     }
 
@@ -753,25 +644,17 @@ export async function getAntigravityUsage(
         continue;
       }
       addLiveModelId(modelKey);
-      const rawFraction = toNumber(bucket.remainingFraction, -1);
-      if (rawFraction < 0) continue;
-      const remainingFraction = Math.max(0, Math.min(1, rawFraction));
-      const resetAt = parseResetTime(bucket.resetTime);
-      const isUnlimited = !resetAt && remainingFraction >= 1;
-      const QUOTA_NORMALIZED_BASE = 1000;
-      const total = QUOTA_NORMALIZED_BASE;
-      const remaining = Math.round(total * remainingFraction);
-      quotas[modelKey] = {
-        used: isUnlimited ? 0 : Math.max(0, total - remaining),
-        total: isUnlimited ? 0 : total,
-        resetAt,
-        remainingPercentage: isUnlimited ? 100 : remainingFraction * 100,
-        unlimited: isUnlimited,
-        fractionReported: true,
-        quotaSource: "retrieveUserQuota",
-      };
+      const quota = antigravityModelQuota(bucket, "retrieveUserQuota");
+      if (quota.fractionReported) quotas[modelKey] = quota;
     }
 
+    if (
+      !Object.keys(quotas).length &&
+      !Object.keys(quotaSummary.quotas).length &&
+      creditBalance === null
+    ) {
+      return { plan, subscriptionInfo, message: "Antigravity: no quota reading was available." };
+    }
     const quotaGroups: AntigravityQuotaGroup[] = quotaSummary.groups.map((group) => ({
       ...group,
       models: liveModelIds.filter((modelId) => {
@@ -795,6 +678,7 @@ export async function getAntigravityUsage(
             used: 0,
             total: 0,
             remaining: creditBalance,
+            fromCache: liveCreditBalance === null,
             unlimited: false,
             resetAt: null,
           },
@@ -803,11 +687,11 @@ export async function getAntigravityUsage(
       subscriptionInfo,
       ...antigravityHasArgonField(plan, quotaSummary),
     };
-  } catch (error) {
+  } catch {
     return {
       plan: getAntigravityPlanLabel(subscriptionInfo, providerSpecificData),
       subscriptionInfo,
-      message: `Antigravity error: ${(error as Error).message}`,
+      message: "Antigravity: could not read the account's quota.",
     };
   }
 }
@@ -822,7 +706,7 @@ async function getAntigravitySubscriptionInfoCached(
   options: AntigravityUsageOptions = {}
 ): Promise<unknown> {
   const profile = getAntigravityClientProfile({ providerSpecificData });
-  const cacheKey = `${accessToken.substring(0, 16)}:${profile}`;
+  const cacheKey = buildAntigravityUsageCacheKey(accessToken, null, profile);
 
   if (options.forceRefresh) {
     _antigravitySubCache.delete(cacheKey);

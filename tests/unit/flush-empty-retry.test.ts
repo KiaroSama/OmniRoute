@@ -469,6 +469,75 @@ test("both retry selections stay inside the key's connection allowlist", async (
   ]);
 });
 
+test("an empty or disjoint effective retry scope never becomes unrestricted", async () => {
+  for (const allowedConnections of [[], ["outside"]]) {
+    const { calls, select } = recordingSelector({ "conn-a": { connectionId: "outside" } });
+    const next = await pickEmptyTurnRetryCredentials(select, {
+      ...unconstrained,
+      provider: "agy-acp",
+      model: "gemini-4-neon",
+      apiKey: { allowedConnections: ["conn-a", "conn-b"] },
+      allowedConnections,
+      current: { connectionId: "conn-a" },
+    });
+    assert.equal(next, null);
+    assert.deepEqual(calls, []);
+  }
+});
+
+test("a Gemini retry rejects accounts outside the step even if the key permits them", async () => {
+  const { calls, select } = recordingSelector({
+    active: { connectionId: "outside" },
+    null: { connectionId: "outside" },
+  });
+  const next = await pickEmptyTurnRetryCredentials(select, {
+    ...unconstrained,
+    provider: "gemini",
+    model: "gemini-2.5-flash",
+    apiKey: { allowedConnections: ["active", "other", "outside"] },
+    allowedConnections: ["active", "other"],
+    current: { connectionId: "active" },
+  });
+  assert.equal(next, null);
+  assert.deepEqual(calls, [
+    { exclude: "active", allowed: ["active", "other"] },
+    { exclude: null, allowed: ["active", "other"] },
+  ]);
+});
+
+test("a retry keeps account exclusions, preferences and affinity on both selections", async () => {
+  const seen: unknown[] = [];
+  const next = await pickEmptyTurnRetryCredentials(
+    async (_provider, exclude, allowed, _model, options) => {
+      seen.push({ exclude, allowed, options });
+      return { connectionId: exclude ? "already-failed" : "active" };
+    },
+    {
+      ...unconstrained,
+      provider: "agy-acp",
+      model: "gemini-4-neon",
+      apiKey: {
+        allowedConnections: ["active", "already-failed", "other"],
+        preferredConnections: ["other"],
+      },
+      allowedConnections: ["active", "already-failed"],
+      excludedConnectionIds: ["already-failed"],
+      sessionKey: "fixture-conversation",
+      current: { connectionId: "active" },
+    }
+  );
+  const options = {
+    sessionKey: "fixture-conversation",
+    excludeConnectionIds: ["already-failed"],
+    preferredConnectionIds: ["other"],
+  };
+  assert.deepEqual(next, { connectionId: "active" });
+  assert.deepEqual(seen, [
+    { exclude: "active", allowed: ["active", "already-failed"], options },
+    { exclude: null, allowed: ["active", "already-failed"], options },
+  ]);
+});
+
 test("retry credentials are null when no selection yields a connection", async () => {
   const { calls, select } = recordingSelector({});
   const next = await pickEmptyTurnRetryCredentials(select, {
@@ -511,8 +580,33 @@ test("a lease, a pinned connection or a quota key replays without a selection", 
   }
 });
 
+test("a fixed retry never replays an excluded account or escapes the step", async () => {
+  for (const restriction of [
+    { excludedConnectionIds: ["conn-a"] },
+    { allowedConnections: [] },
+    { apiKey: { allowedConnections: ["conn-b"] } },
+    { forcedConnectionId: "conn-b" },
+  ]) {
+    const { calls, select } = recordingSelector({});
+    const next = await pickEmptyTurnRetryCredentials(select, {
+      ...unconstrained,
+      leased: true,
+      provider: "agy-acp",
+      model: "gemini-4-neon",
+      current: { connectionId: "conn-a" },
+      ...restriction,
+    });
+    assert.equal(next, null);
+    assert.deepEqual(calls, []);
+  }
+});
+
 test("the credential swap undoes overwritten and added fields in place", () => {
-  const target: Record<string, unknown> = { connectionId: "conn-a", apiKey: "key-a" };
+  const target: Record<string, unknown> = {
+    connectionId: "conn-a",
+    apiKey: "key-a",
+    previousOnly: true,
+  };
   const restore = swapCredentialsInPlace(target, {
     connectionId: "conn-b",
     apiKey: "key-b",
@@ -520,7 +614,7 @@ test("the credential swap undoes overwritten and added fields in place", () => {
   });
   assert.deepEqual(target, { connectionId: "conn-b", apiKey: "key-b", projectId: "project-b" });
   restore();
-  assert.deepEqual(target, { connectionId: "conn-a", apiKey: "key-a" });
+  assert.deepEqual(target, { connectionId: "conn-a", apiKey: "key-a", previousOnly: true });
 });
 
 test("swapping credentials onto themselves is a no-op", () => {

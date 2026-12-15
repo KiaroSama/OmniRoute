@@ -386,8 +386,8 @@ async function _getAccessTokenInternal(provider, credentials, log, proxyConfig: 
       // endpoint, refresh tokens rotated per call. Google overrides the
       // client pair from the Portal, so the request comes from the shared
       // module rather than the generic form post above.
-      return refreshGoogleAiUltraToken(credentials, log, (input, init) =>
-        runCommittedWithProxyContext(proxyConfig, () => fetch(input, init))
+      return runCommittedWithProxyContext(proxyConfig, () =>
+        refreshGoogleAiUltraToken(credentials, log)
       );
     }
 

@@ -114,6 +114,52 @@ async function exchangeGoogleAiUltraToken(
   };
 }
 
+function identityValue(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+type Account = Record<string, unknown>;
+function subject(row: Account) {
+  return identityValue((row.providerSpecificData as Record<string, unknown> | null)?.sub);
+}
+
+/** Never let a legacy email match shadow a newer row with a stable Google subject. */
+export function matchGoogleAiUltraAccount<T extends Account>(rows: T[], incoming: Account) {
+  const sub = subject(incoming);
+  const exact = sub && rows.find((row) => subject(row) === sub);
+  if (exact) return exact;
+  const email = identityValue(incoming.email).toLowerCase();
+  if (!email) return undefined;
+  const matches = rows.filter(
+    (row) => (!sub || !subject(row)) && identityValue(row.email).toLowerCase() === email
+  );
+  if (matches.length > 1)
+    throw new Error(
+      "Google AI Ultra account identity is ambiguous. Sign in with a Google subject."
+    );
+  return matches[0];
+}
+
+export function googleAiUltraSignInUpdate(
+  existing: Record<string, unknown>,
+  incoming: Record<string, unknown>
+) {
+  const previous = (existing.providerSpecificData ?? {}) as Record<string, unknown>;
+  const next = (incoming.providerSpecificData ?? {}) as Record<string, unknown>;
+  const data = { ...previous, ...next };
+  if (typeof previous.autoSync === "boolean") data.autoSync = previous.autoSync;
+  if (next.dpopPrivateJwk && !next.dpopNonce) delete data.dpopNonce;
+  if (!subject(incoming) && previous.sub) data.sub = previous.sub;
+  return {
+    name:
+      existing.name && existing.name !== existing.email
+        ? existing.name
+        : (incoming.name ?? existing.name),
+    email: incoming.email || existing.email,
+    providerSpecificData: data,
+  };
+}
+
 export const googleAiUltra = {
   config: GOOGLE_AI_ULTRA_CONFIG,
   flowType: "authorization_code_pkce" as const,
@@ -146,15 +192,22 @@ export const googleAiUltra = {
     _extra: unknown
   ) => {
     const claims = tokens.id_token ? decodeJwtPayload(String(tokens.id_token)) : null;
+    const sub = identityValue(claims?.sub);
+    const email =
+      claims?.email_verified === false ? "" : identityValue(claims?.email).toLowerCase();
+    if (!sub && !email)
+      throw new Error("Google AI Ultra sign-in did not return an account identity.");
+    const displayName = identityValue(claims?.name) || email;
     return {
       accessToken: tokens.access_token,
       refreshToken: tokens.refresh_token,
       expiresIn: tokens.expires_in,
       scope: tokens.scope,
-      email: claims?.email,
+      ...(email ? { email } : {}),
+      ...(displayName ? { displayName } : {}),
       providerSpecificData: {
         plan: "google-ai-ultra-hermes",
-        sub: claims?.sub,
+        ...(sub ? { sub } : {}),
         dpopPrivateJwk: tokens.dpop_jwk,
         ...(tokens.dpop_nonce ? { dpopNonce: tokens.dpop_nonce } : {}),
         autoSync: true,

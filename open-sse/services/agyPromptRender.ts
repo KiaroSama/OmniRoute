@@ -21,11 +21,17 @@
 import { createHash } from "node:crypto";
 
 import type { PromptPart } from "./agyCliProtocol.ts";
+import { stableJSON } from "./agyMcpBridge.ts";
 
 /** One conversational turn, after the provider wire format has been left behind. */
 export type AgyMessage = {
   role: "user" | "assistant";
   parts: PromptPart[];
+  /** Rendered call records alone cannot prove that the assistant issued these calls. */
+  toolCallIds?: string[];
+  toolResults?: Array<{ id: string; response: Record<string, unknown> }>;
+  /** Slot zero precedes the first result; slot n follows the nth result. */
+  toolContext?: string[][];
 };
 
 type JsonRecord = Record<string, unknown>;
@@ -241,20 +247,26 @@ function textOf(part: JsonRecord): string {
 }
 
 /** `[tool call name id=… args=…]`, the same record line agy's own bridge writes. */
-function renderFunctionCall(part: JsonRecord): string {
-  const call = isRecord(part.functionCall) ? part.functionCall : {};
+export function renderFunctionCall(call: JsonRecord): string {
   const name = typeof call.name === "string" ? call.name : "";
   const id = typeof call.id === "string" ? call.id : "";
-  const args = call.args === undefined ? {} : call.args;
-  return `[tool call ${name} id=${id} args=${JSON.stringify(args)}]`;
+  return `[tool call ${name} id=${id} args=${stableJSON(call.args ?? {})}]`;
 }
 
 /** A tool's answer, framed so the model can tell a result from an instruction. */
 function renderFunctionResponse(part: JsonRecord): string {
   const response = isRecord(part.functionResponse) ? part.functionResponse : {};
   const id = typeof response.id === "string" ? response.id : "";
-  const body = response.response === undefined ? {} : response.response;
-  return `[tool result${id ? ` id=${id}` : ""}]\n${JSON.stringify(body)}\n[end of tool result]`;
+  const body = isRecord(response.response) ? { ...response.response } : (response.response ?? {});
+  if (isRecord(body)) {
+    for (const key of ["parts", "content", "result"]) {
+      const values = body[key];
+      if (Array.isArray(values)) {
+        body[key] = values.filter((value) => !isRecord(value) || !imagePart(value, true));
+      }
+    }
+  }
+  return `[tool result${id ? ` id=${id}` : ""}]\n${stableJSON(body)}\n[end of tool result]`;
 }
 
 /** A URL attachment as an ACP resource link; every agent supports these. */
@@ -274,7 +286,8 @@ function inlinePart(part: JsonRecord, allowNewAttachments: boolean): PromptPart 
       ? part.inline_data
       : null;
   if (!inline) return null;
-  const data = typeof inline.data === "string" ? inline.data : "";
+  const data =
+    typeof inline.data === "string" ? inline.data.replace(/^data:[^,]{1,128};base64,/, "") : "";
   const mimeType =
     typeof inline.mimeType === "string"
       ? inline.mimeType
@@ -285,27 +298,74 @@ function inlinePart(part: JsonRecord, allowNewAttachments: boolean): PromptPart 
   const kind = mimeType.toLowerCase();
   if (kind.startsWith("image/")) return { type: "image", mimeType, data };
   if (!allowNewAttachments) return null;
+  if (kind === "application/pdf" || kind.startsWith("text/") || kind === "application/json") {
+    const digest = createHash("sha256").update(data).digest("hex");
+    return { type: "resource", resource: { uri: `urn:sha256:${digest}`, mimeType, blob: data } };
+  }
   return kind.startsWith("audio/")
     ? { type: "audio", mimeType, data }
     : { type: "unsupported", mimeType };
 }
 
-function imagePart(part: JsonRecord, allowNewAttachments: boolean): PromptPart | null {
-  const file = isRecord(part.fileData) ? part.fileData : part.file_data;
-  if (allowNewAttachments && isRecord(file)) {
-    const linked = linkPart(file);
-    if (linked) return linked;
-  }
-  return inlinePart(part, allowNewAttachments);
+function attachmentUrl(part: JsonRecord, file: unknown, source: JsonRecord): unknown {
+  const image = isRecord(part.image_url) ? part.image_url.url : part.image_url;
+  return isRecord(file)
+    ? (file.fileUri ?? file.file_uri)
+    : (image ?? part.file_url ?? source.url ?? file);
 }
 
-/**
- * One Gemini content, as a user or assistant turn.
- *
- * A content whose parts are all `functionResponse` is a tool-result turn: it is
- * user-role on the wire and stays user-role here, which is also where a
- * continued turn starts (the client is answering a tool call it was given).
- */
+function filePart(part: JsonRecord, file: unknown): PromptPart | null {
+  const source = isRecord(part.source) ? part.source : {};
+  const url = attachmentUrl(part, file, source);
+  if (typeof url === "string" && url.startsWith("data:")) {
+    const comma = url.indexOf(",");
+    if (comma > 5 && url.slice(5, comma).endsWith(";base64")) {
+      return inlinePart(
+        { inlineData: { mimeType: url.slice(5, comma - 7), data: url.slice(comma + 1) } },
+        true
+      );
+    }
+  }
+  if (isRecord(file)) return linkPart(file);
+  if (typeof url === "string" && /^https?:\/\//i.test(url)) return linkPart({ fileUri: url });
+  if (typeof file === "string" && file) {
+    return inlinePart(
+      { inlineData: { mimeType: part.mime_type ?? "application/pdf", data: file } },
+      true
+    );
+  }
+  if (source.type === "base64")
+    return inlinePart({ inlineData: { mimeType: source.media_type, data: source.data } }, true);
+  return inlinePart(part, true);
+}
+
+function imagePart(part: JsonRecord, allowNewAttachments: boolean): PromptPart | null {
+  const file = isRecord(part.fileData) ? part.fileData : part.file_data;
+  if (!allowNewAttachments) return inlinePart(part, allowNewAttachments);
+  if (typeof part.data === "string" && (part.type === "image" || part.type === "document")) {
+    const mimeType =
+      part.mimeType ?? part.mime_type ?? (part.type === "image" ? "image/png" : "application/pdf");
+    return inlinePart({ inlineData: { mimeType, data: part.data } }, true);
+  }
+  return filePart(part, file);
+}
+
+function appendToolMedia(
+  parts: PromptPart[],
+  response: JsonRecord,
+  allowNewAttachments: boolean
+): void {
+  const body = isRecord(response.response) ? response.response : {};
+  for (const group of [response.parts, body.parts, body.content, body.result]) {
+    if (!Array.isArray(group)) continue;
+    for (const part of group) {
+      if (!isRecord(part)) continue;
+      const media = imagePart(part, allowNewAttachments);
+      if (media) parts.push(media);
+    }
+  }
+}
+
 /** One Gemini part rendered into the output parts, attachment or text. */
 function appendPart(parts: PromptPart[], raw: JsonRecord, allowNewAttachments: boolean): void {
   const attachment = imagePart(raw, allowNewAttachments);
@@ -316,29 +376,75 @@ function appendPart(parts: PromptPart[], raw: JsonRecord, allowNewAttachments: b
     return;
   }
   if (isRecord(raw.functionCall)) {
-    appendPrompt(parts, renderFunctionCall(raw));
+    appendPrompt(parts, renderFunctionCall(raw.functionCall));
     return;
   }
   if (isRecord(raw.functionResponse)) {
     appendPrompt(parts, renderFunctionResponse(raw));
+    appendToolMedia(parts, raw.functionResponse, allowNewAttachments);
     return;
   }
   const text = textOf(raw);
   if (text) appendPrompt(parts, text);
 }
 
-function contentToMessage(content: unknown): AgyMessage | null {
-  if (!isRecord(content)) return null;
-  const rawParts = Array.isArray(content.parts) ? content.parts : [];
-  const allow = content.role !== "model" && content.role !== "assistant";
-  const parts: PromptPart[] = [];
-  for (const raw of rawParts) {
-    if (isRecord(raw)) appendPart(parts, raw, allow);
+function parseToolResult(content: JsonRecord, raw: JsonRecord) {
+  const result = raw.functionResponse;
+  if (
+    (content.role !== "user" && content.role !== "function" && content.role !== "tool") ||
+    !isRecord(result) ||
+    typeof result.id !== "string" ||
+    !result.id.trim() ||
+    !isRecord(result.response) ||
+    "functionCall" in raw ||
+    textOf(raw)
+  ) {
+    return null;
   }
-  if (!parts.length) return null;
-  // Gemini says "model"; both mean the same side of the conversation.
-  const role = content.role === "model" ? "assistant" : "user";
-  return { role, parts };
+  return { id: result.id, response: result.response };
+}
+
+function contentToMessage(contents: JsonRecord[], role: AgyMessage["role"]): AgyMessage | null {
+  const message: AgyMessage = { role, parts: [] };
+  const results: NonNullable<AgyMessage["toolResults"]> = [];
+  const context: string[][] = [];
+  let invalid = false;
+
+  const appendMessagePart = (content: JsonRecord, raw: JsonRecord) => {
+    appendPart(message.parts, raw, role === "user");
+    if (role === "assistant") {
+      if (isRecord(raw.functionCall) && typeof raw.functionCall.id === "string") {
+        (message.toolCallIds ??= []).push(raw.functionCall.id);
+      }
+      return;
+    }
+    if ("functionResponse" in raw) {
+      const result = parseToolResult(content, raw);
+      if (result) results.push(result);
+      else invalid = true;
+    } else if (isRecord(raw.functionCall)) {
+      invalid = true;
+    } else if (textOf(raw)) {
+      const label = content.role === "system" ? "System" : "User";
+      (context[results.length] ??= []).push(`[${label} message]\n${textOf(raw)}`);
+    }
+  };
+
+  for (const content of contents) {
+    if (!Array.isArray(content.parts)) continue;
+    for (const raw of content.parts) {
+      if (!isRecord(raw) || raw.thought === true) continue;
+      appendMessagePart(content, raw);
+    }
+  }
+  if (!message.parts.length && !invalid) return null;
+  // Attachments still need a full prompt replay. A malformed batch must fail validation first.
+  if (invalid) message.toolResults = [];
+  else if (results.length && message.parts.every((part) => part.type === "text")) {
+    message.toolResults = results;
+    if (context.length) message.toolContext = context;
+  }
+  return message;
 }
 
 export type AgyRequestBody = { system: string; messages: AgyMessage[] };
@@ -357,16 +463,23 @@ export function antigravityBodyToMessages(body: unknown): AgyRequestBody {
   const contents = Array.isArray(request.contents) ? request.contents : [];
 
   const messages: AgyMessage[] = [];
+  // Group before rendering so hooks in a neighbouring content keep their position in the batch.
+  let role: AgyMessage["role"] = "user";
+  const group: JsonRecord[] = [];
+  const flush = () => {
+    if (!group.length) return;
+    const message = contentToMessage(group, role);
+    if (message) messages.push(message);
+    group.length = 0;
+  };
   for (const content of contents) {
-    const message = contentToMessage(content);
-    if (!message) continue;
-    // Consecutive same-role turns are one turn to a chat model; Gemini rejects
-    // them unmerged, so the executor's own history arrives already merged and
-    // this only holds for a turn appended here.
-    const last = messages.at(-1);
-    if (last && last.role === message.role) last.parts.push(...message.parts);
-    else messages.push(message);
+    if (!isRecord(content)) continue;
+    const next = content.role === "model" || content.role === "assistant" ? "assistant" : "user";
+    if (next !== role) flush();
+    role = next;
+    group.push(content);
   }
+  flush();
 
   const systemParts = isRecord(request.systemInstruction)
     ? Array.isArray(request.systemInstruction.parts)
@@ -374,7 +487,7 @@ export function antigravityBodyToMessages(body: unknown): AgyRequestBody {
       : []
     : [];
   const system = systemParts
-    .map((part) => (isRecord(part) ? textOf(part) : ""))
+    .map((part) => (isRecord(part) && part.thought !== true ? textOf(part) : ""))
     .filter(Boolean)
     .join("\n");
 
@@ -410,6 +523,10 @@ function partKey(part: PromptPart): string {
     return JSON.stringify([part.type, part.uri, part.name, part.mimeType]);
   }
   if (part.type === "unsupported") return JSON.stringify([part.type, part.mimeType]);
+  if (part.type === "resource") {
+    const { uri, mimeType } = part.resource;
+    return JSON.stringify([part.type, uri, mimeType]);
+  }
   const digest = createHash("sha256").update(part.data).digest("hex");
   return `${part.type === "image" ? "i" : "a"}${part.mimeType.length}:${part.mimeType}:${digest}`;
 }
@@ -419,7 +536,12 @@ export function historyKey(messages: AgyMessage[]): string {
   return messages
     .map((message) => {
       const text = message.parts.map(partKey).join("");
-      return `${message.role[0]}:${text.length}:${text}`;
+      const tools = JSON.stringify([
+        message.toolCallIds,
+        message.toolResults?.map(({ id }) => id),
+        message.toolContext,
+      ]);
+      return `${message.role[0]}:${tools.length}:${tools}:${text.length}:${text}`;
     })
     .join("\u0000");
 }

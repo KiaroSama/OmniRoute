@@ -1,7 +1,7 @@
 /** Quota-window trend and plan-capacity hints for the account `expiry-first` picker. */
 
-import { getQuotaCache } from "@/domain/quotaCache";
-import { filterQuotaBurnMetrics, type QuotaBurnMetrics } from "@/domain/quotaBurnMetrics";
+import { antigravityWindows, getQuotaCache } from "@/domain/quotaCache";
+import { filterQuotaBurnMetrics } from "@/domain/quotaBurnMetrics";
 import {
   isAntigravityQuotaProvider,
   selectAntigravityQuotaWindowNames,
@@ -29,15 +29,6 @@ export type ExpiryFirstScope = {
 export type ExpiryFirstQuotaMetrics = {
   capacityWeight: number;
   burnFractionPerHourByWindow: Record<string, number>;
-};
-
-type QuotaCacheEntryView = {
-  provider?: string;
-  quotas?: Record<
-    string,
-    { remainingPercentage?: number; resetAt?: string | null; windowSeconds?: number | null }
-  >;
-  burnMetrics?: QuotaBurnMetrics;
 };
 
 function normalizedPlan(value: unknown): string {
@@ -122,13 +113,15 @@ export function expiryFirstWindowName(
 
 export function selectExpiryFirstQuotaWindowNames(
   quotaNames: string[],
-  scope: Pick<ExpiryFirstScope, "provider" | "requestedModel">
+  scope: Pick<ExpiryFirstScope, "provider" | "requestedModel">,
+  entry?: ReturnType<typeof getQuotaCache>
 ): string[] {
-  if (!scope.requestedModel) return quotaNames;
   if (isAntigravityQuotaProvider(scope.provider)) {
-    const scoped = selectAntigravityQuotaWindowNames(quotaNames, scope.requestedModel);
-    return scoped.length > 0 ? scoped : quotaNames;
+    return entry
+      ? antigravityWindows(entry, scope.requestedModel)
+      : selectAntigravityQuotaWindowNames(quotaNames, scope.requestedModel);
   }
+  if (!scope.requestedModel) return quotaNames;
   if (scope.provider === "codex") {
     const filterWindow = getCodexQuotaWindowFilterForModel(scope.requestedModel);
     const scoped = filterWindow ? quotaNames.filter(filterWindow) : quotaNames;
@@ -147,10 +140,10 @@ export function getExpiryFirstQuotaMetrics(
   plan: unknown,
   scope: ExpiryFirstScope
 ): ExpiryFirstQuotaMetrics {
-  const entry = getQuotaCache(connectionId) as QuotaCacheEntryView | null;
+  const entry = getQuotaCache(connectionId);
   const quotas = entry?.quotas || {};
   const provider = expiryFirstQuotaProvider(entry?.provider, scope.provider);
-  const scopedNames = selectExpiryFirstQuotaWindowNames(Object.keys(quotas), scope);
+  const scopedNames = selectExpiryFirstQuotaWindowNames(Object.keys(quotas), scope, entry);
   const cachedBurnMetrics = filterQuotaBurnMetrics(entry?.burnMetrics, scopedNames);
   const burnFractionPerHourByWindow: Record<string, number> = Object.fromEntries(
     Object.entries(cachedBurnMetrics?.rates || {}).map(([key, rate]) => [

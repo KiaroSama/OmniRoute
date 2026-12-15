@@ -68,10 +68,6 @@ import { handleNvidiaNimImageGeneration } from "./imageGeneration/providers/nvid
 import { handleSegmindImageGeneration } from "./imageGeneration/providers/segmind.ts";
 import { handleUcImageGeneration } from "./imageGeneration/providers/ucImage.ts";
 import { handleCursorAgentImageGeneration } from "./imageGeneration/providers/cursorAgentImage.ts";
-import {
-  AGY_CLI_IMAGE_FORMAT,
-  handleAgyCliImageGeneration,
-} from "./imageGeneration/providers/agyCliImage.ts";
 import { handleMinimaxImageGeneration } from "./imageGeneration/providers/minimax.ts";
 import { handleCloudflareAiImageGeneration } from "./imageGeneration/providers/cloudflareAi.ts";
 import { buildXaiImageRequest } from "./imageGeneration/providers/xaiImage.ts";
@@ -428,6 +424,7 @@ export async function handleImageGeneration({
   log,
   resolvedProvider = null,
   signal = null,
+  isEdit = false,
   clientHeaders = null,
   peerLocality = null,
   // #16260 — IMAGE_GENERATION_LONG_JOBS, injected by the routes (the flag lives in src/):
@@ -635,7 +632,11 @@ export async function handleImageGeneration({
   }
 
   if (providerConfig.format === "gemini-image") {
-    return handleGeminiImageGeneration({ model, providerConfig, body, credentials, log });
+    return handleGeminiImageGeneration(
+      { model, providerConfig, body, credentials, log },
+      signal,
+      isEdit
+    );
   }
 
   if (providerConfig.format === "gemini-ai-image") {
@@ -781,10 +782,6 @@ export async function handleImageGeneration({
       log,
       peerLocality,
     });
-  }
-
-  if (providerConfig.format === AGY_CLI_IMAGE_FORMAT) {
-    return handleAgyCliImageGeneration({ model, provider, body, credentials, log, peerLocality });
   }
 
   if (providerConfig.format === "maxai-image") {
@@ -1211,10 +1208,32 @@ async function handleKieImageGeneration({
  * Handle Gemini-format image generation (Antigravity / Nano Banana)
  * Uses Gemini's generateContent API with responseModalities: ["TEXT", "IMAGE"]
  */
-async function handleGeminiImageGeneration({ model, providerConfig, body, credentials, log }) {
+async function handleGeminiImageGeneration(
+  { model, providerConfig, body, credentials, log },
+  signal: AbortSignal | null,
+  isEdit: boolean
+) {
   const startTime = Date.now();
   const url = providerConfig.baseUrl;
   const provider = "antigravity";
+  const path = isEdit ? "/v1/images/edits" : "/v1/images/generations";
+  const context = { provider, model, path, startTime };
+  const cancelled = () =>
+    saveImageErrorResult({
+      ...context,
+      status: 499,
+      error: "Image request cancelled.",
+      retryable: false,
+    });
+  if (signal?.aborted) return cancelled();
+  if (Object.hasOwn(body, "mask") || Object.hasOwn(body, "mask_url")) {
+    return saveImageErrorResult({
+      ...context,
+      status: 400,
+      error: "Antigravity image edits do not support masks",
+      retryable: false,
+    });
+  }
   const credentialRecord = credentials || {};
   const token = credentialRecord.accessToken || credentialRecord.apiKey;
   const providerSpecificData = credentialRecord.providerSpecificData;
@@ -1246,7 +1265,7 @@ async function handleGeminiImageGeneration({ model, providerConfig, body, creden
   // `image_size_applied` is what went upstream ("default" when the key was omitted).
   const logRequestBody = {
     model: body.model,
-    prompt: promptText.slice(0, 200),
+    ...(!isEdit && { prompt: promptText.slice(0, 200) }),
     size: body.size || "default",
     aspect_ratio: aspectRatio,
     image_size: body.image_size ?? null,
@@ -1254,22 +1273,23 @@ async function handleGeminiImageGeneration({ model, providerConfig, body, creden
     n: candidateCount,
   };
 
+  const failure = {
+    ...context,
+    requestBody: logRequestBody,
+    metadataError: isEdit ? "Antigravity image edit failed." : undefined,
+  };
   if (!projectId || typeof projectId !== "string") {
     return saveImageErrorResult({
-      provider,
-      model,
+      ...failure,
       status: 400,
-      startTime,
       error:
         "Missing Google projectId for Antigravity account. Please reconnect OAuth in Providers so OmniRoute can fetch your Cloud Code project.",
-      requestBody: logRequestBody,
     });
   }
 
   const refs = geminiInline.buildGeminiImageUserParts(body, promptText);
   if ("error" in refs) {
-    const err = { provider, model, status: 400, startTime, requestBody: logRequestBody };
-    return saveImageErrorResult({ ...err, error: refs.error, retryable: false });
+    return saveImageErrorResult({ ...failure, status: 400, error: refs.error, retryable: false });
   }
   const antigravityBody = {
     project: projectId,
@@ -1300,57 +1320,53 @@ async function handleGeminiImageGeneration({ model, providerConfig, body, creden
   };
   applyAntigravityClientProfileHeaders(headers, credentialRecord);
 
-  if (log) {
-    const promptPreview = promptText.slice(0, 60);
-    log.info(
-      "IMAGE",
-      `antigravity/${model} (gemini) | prompt: "${promptPreview}..." | ${aspectRatio} ${imageSize ?? "default"} | refs: ${refs.referenceCount}`
-    );
-  }
+  log?.info(
+    "IMAGE",
+    `antigravity/${model} (gemini) | ${aspectRatio} ${imageSize ?? "default"} | refs: ${refs.referenceCount}`
+  );
 
   try {
     const response = await fetch(url, {
       method: "POST",
       headers,
       body: JSON.stringify(antigravityBody),
+      signal,
     });
-
+    if (signal?.aborted) return cancelled();
     if (!response.ok) {
-      const errorText = await response.text();
-      const safeError = sanitizeImageProviderError(errorText);
-      const safeErrorLog =
-        typeof safeError === "string" ? safeError : JSON.stringify(safeError ?? {});
-      if (log) {
-        log.error("IMAGE", `antigravity error ${response.status}: ${safeErrorLog.slice(0, 200)}`);
-      }
-
-      saveCallLog({
-        method: "POST",
-        path: "/v1/images/generations",
+      const error = sanitizeImageProviderError(await response.text());
+      if (signal?.aborted) return cancelled();
+      const terminal =
+        isJsonObject(error) &&
+        (error.retryable === false ||
+          (isJsonObject(error.error) && error.error.retryable === false));
+      log?.error("IMAGE", `Antigravity image request failed (${response.status})`);
+      return saveImageErrorResult({
+        ...failure,
         status: response.status,
-        model: `antigravity/${model}`,
-        provider,
-        duration: Date.now() - startTime,
-        error: safeErrorLog.slice(0, 500),
-        requestBody: logRequestBody,
-      }).catch(() => {});
-
-      return { success: false, status: response.status, error: safeError };
+        error,
+        retryable: terminal ? false : undefined,
+      });
     }
 
     const data = await response.json();
+    if (signal?.aborted) return cancelled();
     const responseBody = data.response || data;
 
     // Extract image data from Antigravity's wrapped Gemini response; text-only answers fail.
     const extracted = geminiInline.extractGeminiImageResults(responseBody, promptText);
     if (extracted.error) {
-      const err = { provider, model, status: 502, startTime, requestBody: logRequestBody };
-      return saveImageErrorResult({ ...err, error: sanitizeErrorMessage(extracted.error) });
+      return saveImageErrorResult({
+        ...failure,
+        status: 502,
+        error: sanitizeErrorMessage(extracted.error),
+        retryable: false,
+      });
     }
 
     saveCallLog({
       method: "POST",
-      path: "/v1/images/generations",
+      path,
       status: 200,
       model: `antigravity/${model}`,
       provider,
@@ -1368,26 +1384,13 @@ async function handleGeminiImageGeneration({ model, providerConfig, body, creden
       },
     };
   } catch (err) {
-    if (log) {
-      log.error("IMAGE", `antigravity fetch error: ${err.message}`);
-    }
-
-    saveCallLog({
-      method: "POST",
-      path: "/v1/images/generations",
+    if (signal?.aborted) return cancelled();
+    log?.error("IMAGE", "Antigravity image request failed");
+    return saveImageErrorResult({
+      ...failure,
       status: 502,
-      model: `antigravity/${model}`,
-      provider,
-      duration: Date.now() - startTime,
-      error: err.message,
-      requestBody: logRequestBody,
-    }).catch(() => {});
-
-    return {
-      success: false,
-      status: 502,
-      error: `Image provider error: ${sanitizeErrorMessage((err as Error).message || err)}`,
-    };
+      error: `Image provider error: ${sanitizeErrorMessage(err instanceof Error ? err.message : err)}`,
+    });
   }
 }
 

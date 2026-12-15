@@ -35,6 +35,42 @@ test.after(() => {
   fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
+test("ACP quota ordering excludes an unsynced ordinary trial only for paid models", async () => {
+  registerQuotaFetcher("agy-acp", async () => ({ used: 0, total: 100, percentUsed: 0 }));
+  const add = async (agyTier: string, agyHome: string) => {
+    const row = await providersDb.createProviderConnection({
+      provider: "agy-acp",
+      authType: "none",
+      name: agyHome,
+      isActive: true,
+      providerSpecificData: { agyTier, agyHome, agyStorage: "file", transport: "acp" },
+    });
+    return { id: String(row.id) };
+  };
+  await add("Google AI Pro", "invalid!");
+  const trial = await add("Google AI Pro · Trial", "aaaaaaaa");
+  const paid = await add("Google AI Pro", "bbbbbbbb");
+  const ids = async (model: string) => {
+    const { expandedTargets } = await quotaStrategies.expandTargetsByQuotaAwareConnections(
+      [makeTarget("agy-acp", `agy-acp/${model}`)],
+      "mixed-acp",
+      noopLog
+    );
+    return expandedTargets.map((target) => target.connectionId);
+  };
+  assert.deepEqual(await ids("gemini-4-neon-high[1m]"), [paid.id]);
+  assert.deepEqual(await ids("claude-opus-5-5"), [paid.id]);
+  assert.ok((await ids("gemini-4-hydrogen")).includes(trial.id));
+  quotaStrategies.registerSyncedAvailableModelsReader(async () => ({
+    [trial.id]: [{ id: "gemini-4-neon-high", offeredByAccount: true }],
+    [paid.id]: [{ id: "gemini-4-neon-high", offeredByAccount: true }],
+  }));
+  assert.ok(
+    (await ids("gemini-4-neon")).includes(trial.id),
+    "actual account offers beat plan names"
+  );
+});
+
 test("BDD-4a: expandTargetsByQuotaAwareConnections excludes antigravity connections whose syncedAvailableModels omits requested model", async () => {
   registerQuotaFetcher("antigravity", async () => ({ used: 0, total: 100, percentUsed: 0 }));
 
@@ -216,6 +252,12 @@ test("Minor #3: canonical antigravity target also reads agy synced inventory", a
   );
 
   const ids = expandedTargets.map((t) => t.connectionId);
-  assert.ok(ids.includes(connWithModel.id), "connection in agy inventory advertising model must remain");
-  assert.ok(!ids.includes(connWithoutModel.id), "connection in agy inventory omitting model must be excluded");
+  assert.ok(
+    ids.includes(connWithModel.id),
+    "connection in agy inventory advertising model must remain"
+  );
+  assert.ok(
+    !ids.includes(connWithoutModel.id),
+    "connection in agy inventory omitting model must be excluded"
+  );
 });

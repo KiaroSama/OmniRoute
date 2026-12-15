@@ -31,8 +31,14 @@ import { resolveChatCoreTargetFormat } from "@omniroute/open-sse/handlers/chatCo
 import { handleChatCore } from "@omniroute/open-sse/handlers/chatCore.ts";
 import {
   checkResourcePressureGuard,
+  recordBackgroundPressureShed,
   type ResourcePressureGuardResult,
 } from "@omniroute/open-sse/utils/resourcePressure.ts";
+import {
+  resolveRequestPriorityClass,
+  type RequestPriorityClass,
+} from "@omniroute/open-sse/utils/requestPriority.ts";
+import { isInternalAdmissionBypass } from "@/shared/middleware/chatAdmissionIdentity.ts";
 import {
   errorResponse,
   providerCircuitOpenResponse,
@@ -44,6 +50,7 @@ import { evictAffinityAfterStreamFailure } from "./chat/streamFailureAffinity";
 import { isCodexNativeResponsesRequest } from "./requestShapeGuards";
 import { resolveClaudeCodeAutoCombo } from "./claudeCodeAuto";
 import { HTTP_STATUS } from "@omniroute/open-sse/config/constants.ts";
+import { isDecisionsOnlyProvider } from "@omniroute/open-sse/config/decisionsProviders.ts";
 import { getRegistryEntry } from "@omniroute/open-sse/config/providerRegistry.ts";
 import { isReservedComboName } from "@/lib/combos/autoNames";
 import { resolveStoredAutoCombo } from "@/lib/combos/storedAutoCombo";
@@ -54,12 +61,16 @@ import {
 } from "./autoRouting";
 import { getCachedProviderNodes } from "@/lib/db/readCache";
 import {
+  isAccountProxyLevel,
+  runWithoutProxyContext,
   runWithProxyContext,
+  runWithDirectFetchContext,
   runWithAppliedProxyCapture,
   runWithTlsTracking,
   isTlsFingerprintActive,
   type AppliedProxySink,
 } from "@omniroute/open-sse/utils/proxyFetch.ts";
+import { proxyConfigToUrl } from "@omniroute/open-sse/utils/proxyDispatcher.ts";
 import { resolveProxyForConnection } from "@/lib/db/settings";
 import { hasBlockingProxyAssignment } from "@/lib/db/proxies";
 import {
@@ -110,6 +121,8 @@ const CODEX_NATIVE_RESPONSES_MODELS = new Set(["gpt-5.5"]);
 type TrafficType = "production" | "shadow";
 
 type ExecuteChatWithBreakerOptions = {
+  request?: Request | null;
+  requestPriority?: RequestPriorityClass;
   trafficType?: TrafficType;
   [key: string]: any;
 };
@@ -339,6 +352,14 @@ export async function resolveModelOrError(
   }
 
   const { provider, model, extendedContext } = modelInfo;
+  if (isDecisionsOnlyProvider(provider)) {
+    return {
+      error: errorResponse(
+        HTTP_STATUS.BAD_REQUEST,
+        `Provider "${provider}" is a System One decisions provider. Use POST /v1/systemone.`
+      ),
+    };
+  }
   // apiFormat: optional custom-model marker — see chatCore.ts for shape narrowing rationale.
   const apiFormat: string | undefined =
     modelInfo && typeof modelInfo === "object" && "apiFormat" in modelInfo
@@ -453,9 +474,16 @@ export async function checkPipelineGates(
   return null;
 }
 
-export function checkResourcePressureBeforeProviderWork(): ResourcePressureGuardResult | null {
+export function checkResourcePressureBeforeProviderWork(
+  request?: Request | null,
+  requestPriority?: RequestPriorityClass
+): ResourcePressureGuardResult | null {
+  if (request && isInternalAdmissionBypass(request)) return null;
   try {
-    return checkResourcePressureGuard();
+    const priority = requestPriority ?? resolveRequestPriorityClass(request);
+    const guard = checkResourcePressureGuard(priority);
+    if (guard && priority === "background") recordBackgroundPressureShed();
+    return guard;
   } catch {
     return null;
   }
@@ -474,6 +502,8 @@ export async function executeChatWithBreaker({
   appliedProxySink,
   log: handlerLog,
   clientRawRequest,
+  request,
+  requestPriority,
   credentials,
   apiKeyInfo,
   userAgent,
@@ -507,6 +537,7 @@ export async function executeChatWithBreaker({
   requestUpstreamStartTimeoutMs = undefined,
   forcedConnectionId = null,
   allowedConnections = null,
+  excludedConnectionIds,
   // optional resume flag from a rehydrated previous_response_id —
   // forwarded to handleChatCore, which notes it under the attempt store.
   previousResponseResumed = undefined,
@@ -538,15 +569,31 @@ export async function executeChatWithBreaker({
     return runWithAppliedProxyCapture(appliedProxySink, fn);
   };
 
-  const pressureGuard = checkResourcePressureBeforeProviderWork();
+  const pressureGuard = checkResourcePressureBeforeProviderWork(
+    request,
+    requestPriority ?? resolveRequestPriorityClass(request, { trafficType: normalizedTrafficType })
+  );
   if (pressureGuard) {
     return { localResourcePressureResult: pressureGuard, tlsFingerprintUsed: false };
   }
 
   try {
+    const runOnRoute = <T>(execute: () => Promise<T>) => {
+      if (proxyInfo?.directBy) return runWithDirectFetchContext(execute);
+      if (
+        (provider === "agy-acp" || provider === "google-ai-ultra-hermes") &&
+        proxyInfo?.level === "direct" &&
+        !proxyInfo.proxy
+      )
+        return runWithoutProxyContext(execute);
+      return runWithProxyContext(proxyInfo?.proxy || null, execute, {
+        accountPinned:
+          provider === "google-ai-ultra-hermes" && isAccountProxyLevel(proxyInfo?.level),
+      });
+    };
     const chatFn = () =>
       capture(() =>
-        runWithProxyContext(proxyInfo?.proxy || null, () =>
+        runOnRoute(() =>
           (handleChatCore as any)({
             body: { ...body, model: `${provider}/${model}` },
             // Preserve the resolved catalog metadata and per-model wire format
@@ -589,6 +636,7 @@ export async function executeChatWithBreaker({
             requestUpstreamStartTimeoutMs,
             forcedConnectionId,
             allowedConnections,
+            excludedConnectionIds,
             skipResourcePressureGuard: true,
             onCredentialsRefreshed: async (newCreds: any) => {
               await updateProviderCredentials(credentials.connectionId, {
@@ -1105,25 +1153,29 @@ export async function safeResolveProxy(
     const resolved = await resolveProxyForConnection(connectionId, apiKeyId, providerId, {
       sessionKey,
     });
-    // #6246: a connection that resolves to DIRECT only because its assigned proxy
-    // is dead/inactive must fail closed — egressing on the real IP leaks it. Reuse
-    // the existing proxy-resolution-failure policy (blocks by default; PROXY_FAIL_OPEN
-    // opts back into direct). Explicit "proxy off" is not a leak (see the guard).
     if (
-      !(resolved as { proxy?: unknown } | null)?.proxy &&
-      hasBlockingProxyAssignment(connectionId, providerId, comboName)
+      (!resolved?.proxy && hasBlockingProxyAssignment(connectionId, providerId, comboName)) ||
+      (providerId === "google-ai-ultra-hermes" &&
+        resolved?.proxy &&
+        !proxyConfigToUrl(resolved.proxy))
     ) {
-      return decideProxyResolutionFailure(
-        Object.assign(
-          new Error(
-            "PROXY_ASSIGNED_UNAVAILABLE: assigned proxy is inactive/unreachable; refusing to egress on a direct connection"
-          ),
-          { code: "PROXY_ASSIGNED_UNAVAILABLE" }
-        )
+      throw Object.assign(
+        new Error("PROXY_ASSIGNED_UNAVAILABLE: the assigned proxy is unavailable"),
+        {
+          code: "PROXY_ASSIGNED_UNAVAILABLE",
+        }
       );
     }
     return resolved;
   } catch (proxyErr) {
+    if (providerId === "agy-acp" || providerId === "google-ai-ultra-hermes") {
+      throw Object.assign(
+        new Error("PROXY_ASSIGNED_UNAVAILABLE: the assigned proxy is unavailable"),
+        {
+          code: "PROXY_ASSIGNED_UNAVAILABLE",
+        }
+      );
+    }
     return decideProxyResolutionFailure(proxyErr);
   }
 }
@@ -1200,9 +1252,10 @@ export function publishPoolReselectResolver(
 export type { AttemptJournalEntry } from "./proxyJournal";
 export function mergeAppliedProxySink(
   proxyInfo: { proxy?: unknown; level?: string; levelId?: string | null } | null | undefined,
-  sink: { proxy: unknown; upstreamStatus?: number; attempts?: AttemptJournalEntry[] }
+  sink: AppliedProxySink & { attempts?: AttemptJournalEntry[] }
 ) {
-  const merged = withUpstreamStatus(applyExecutorProxyToInfo(proxyInfo, sink.proxy), sink);
+  const route = sink.retryRoute ?? proxyInfo;
+  const merged = withUpstreamStatus(applyExecutorProxyToInfo(route, sink.proxy), sink);
   if (sink.attempts?.length) return { ...(merged || {}), attempts: sink.attempts };
   return merged;
 }

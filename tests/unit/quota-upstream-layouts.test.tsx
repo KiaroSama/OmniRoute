@@ -10,7 +10,13 @@ vi.mock("@/shared/components/ConnectionTestButton", () => ({ default: () => null
 import { NextIntlClientProvider } from "next-intl";
 import en from "../../src/i18n/messages/en.json";
 import zh from "../../src/i18n/messages/zh-CN.json";
-import QuotaCardGrid from "../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/QuotaCardGrid";
+import QuotaCardGrid, {
+  sortProviderConnectionsByPriority,
+} from "../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/QuotaCardGrid";
+import { parseQuotaData } from "../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/quotaParsing";
+import QuotaCardExpanded from "../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/parts/QuotaCardExpanded";
+import ProviderQuotaTotals from "../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/ProviderQuotaTotals";
+import { providerQuotaTotals } from "../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/providerQuotaTotal";
 import { buildHealthAccount } from "../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/healthOverview";
 import { PROVIDER_LABEL } from "../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/constants";
 
@@ -54,6 +60,73 @@ const accounts = Object.fromEntries(
 afterEach(() => {
   cleanup();
   localStorage.clear();
+});
+
+it("averages measured fractional balances even if a legacy row says unlimited", () => {
+  const entries = [0.25, 0.5].map((remainingPercentage) => {
+    const raw = { quotas: { monthly: { remainingPercentage, unlimited: true } } };
+    return { quotas: parseQuotaData("google-ai-ultra-hermes", raw), raw };
+  });
+  const totals = providerQuotaTotals(
+    ["a", "b"].map((id) => ({ id, provider: "google-ai-ultra-hermes" })),
+    { a: entries[0], b: entries[1] }
+  );
+  expect(totals[0]).toMatchObject({
+    kind: "percentage",
+    accountCount: 2,
+    remainingPercentage: 0.375,
+  });
+  const { container } = render(
+    <NextIntlClientProvider locale="en" messages={en} now={now} timeZone="UTC">
+      <ProviderQuotaTotals totals={totals} />
+    </NextIntlClientProvider>
+  );
+  expect(container).toHaveTextContent("0.38% left on average");
+});
+
+it("shows measured models and credits beside family limits without repeating a window", () => {
+  const quotas = parseQuotaData("agy", {
+    quotas: {
+      gemini_weekly: { remainingPercentage: 70 },
+      "gemini-4-neon": { remainingPercentage: 12.5 },
+      credits: { remaining: 42 },
+    },
+  });
+  const { container } = render(
+    <NextIntlClientProvider locale="en" messages={en} now={now} timeZone="UTC">
+      <QuotaCardExpanded
+        quotas={quotas}
+        providerId="agy"
+        loading={false}
+        error={null}
+        hasStaleData={false}
+        onRefresh={vi.fn()}
+        onOpenCutoff={vi.fn()}
+        onOpenCost={vi.fn()}
+        canEditCutoff={false}
+        hasCutoffOverrides={false}
+      />
+    </NextIntlClientProvider>
+  );
+  expect(container).toHaveTextContent("70% left");
+  expect(container.querySelector('[title="gemini_weekly"]')).toBeNull();
+  expect(container).toHaveTextContent("12.5% left");
+  expect(container).toHaveTextContent("AI Credits");
+  expect(container).toHaveTextContent(/42[.,]00/);
+  expect(container).not.toHaveTextContent("60% left");
+});
+
+it("does not rank an exhausted Antigravity account as usable because it has credits", () => {
+  const accounts = ["empty", "available"].map((id) => ({ id, provider: "antigravity" }));
+  const sorted = sortProviderConnectionsByPriority(accounts, {
+    empty: {
+      quotas: parseQuotaData("antigravity", {
+        quotas: { credits: { remaining: 42 }, gemini_session: { remainingPercentage: 0 } },
+      }),
+    },
+    available: { quotas: [{ name: "gemini_session", remainingPercentage: 75 }] },
+  });
+  expect(sorted.map((account) => account.id)).toEqual(["available", "empty"]);
 });
 
 for (const locale of ["en", "zh-CN"]) {

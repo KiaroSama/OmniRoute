@@ -12,7 +12,12 @@ import {
 } from "@omniroute/open-sse/config/providers/registry/cheaperinference/modelPolicy.ts";
 
 import { getDbInstance } from "./core";
-import { withCodexConnectionWrite, StaleCodexOperationError } from "./codexConnectionFences";
+import {
+  assertCodexOperationCurrent,
+  withCodexConnectionWrite,
+  StaleCodexOperationError,
+} from "./codexConnectionFences";
+import { syncedAvailableModelRepositories } from "./repositories/syncedAvailableModelRepositories";
 import { isSyncedAtFresh } from "./models/syncedCatalogFreshness";
 import { getProviderConnectionsCount, touchConnectionSyncedModelsAt } from "./providers";
 import { assertCurrentAgyHome, createAgyCatalogFilter } from "./providers/agyAccountHome";
@@ -28,8 +33,13 @@ import {
   deleteSyncedAvailableModelsForProvider as deleteSyncedAvailableModelsForProviderInternal,
   finishSyncedAvailableModelsWrite,
   persistCanonicalSyncedAvailableModels,
+  scheduleReconcileAfterSyncWrite,
+  writeCanonicalCatalog,
 } from "./models/syncedAvailableModelPersistence";
-import { finishModelCatalogWriteWithBackup } from "./models/modelCatalogWriteSignals";
+import {
+  commitModelCatalogWrites,
+  finishModelCatalogWriteWithBackup,
+} from "./models/modelCatalogWriteSignals";
 import {
   readCompatList,
   writeCompatList,
@@ -125,10 +135,13 @@ function readCustomModelValue(db: ReturnType<typeof getDbInstance>, providerId: 
   return getKeyValue(row).value;
 }
 
-export async function getCustomModels(providerId?: string) {
-  if (!providerId) return getAllCustomModels();
+function readCustomModels(providerId: string) {
   const value = readCustomModelValue(getDbInstance(), providerId);
   return value ? parseCustomModels(providerId, value) : [];
+}
+
+export async function getCustomModels(providerId?: string) {
+  return providerId ? readCustomModels(providerId) : getAllCustomModels();
 }
 
 export async function getAllCustomModels() {
@@ -255,26 +268,25 @@ export async function addCustomModel(
   return model;
 }
 
-/**
- * Replace the entire custom models list for a provider.
- * Preserves per-model compatibility overrides for models that still exist.
- */
+export type CustomModelInput = {
+  id: string;
+  name?: string;
+  source?: string;
+  apiFormat?: string;
+  supportedEndpoints?: string[];
+  inputTokenLimit?: number;
+  outputTokenLimit?: number;
+  description?: string;
+  supportsThinking?: boolean;
+  targetFormat?: string;
+  generationConfig?: { preset?: string };
+  isFree?: boolean;
+};
+
+/** Replace a provider's custom models, preserving compatibility overrides for retained models. */
 export async function replaceCustomModels(
   providerId: string,
-  models: Array<{
-    id: string;
-    name?: string;
-    source?: string;
-    apiFormat?: string;
-    supportedEndpoints?: string[];
-    inputTokenLimit?: number;
-    outputTokenLimit?: number;
-    description?: string;
-    supportsThinking?: boolean;
-    targetFormat?: string;
-    generationConfig?: { preset?: string };
-    isFree?: boolean;
-  }>,
+  models: CustomModelInput[],
   {
     allowEmpty = false,
     agyProfile,
@@ -291,8 +303,19 @@ export async function replaceCustomModels(
     return Array.isArray(existing) ? existing : [];
   }
 
-  const db = getDbInstance();
   const existing = await getCustomModels(providerId);
+  const write = () => {
+    if (agyProfile) assertCurrentAgyHome(agyProfile.connectionId, agyProfile.home);
+    return writeCustomModels(providerId, models, existing);
+  };
+  const merged = agyProfile ? getDbInstance().transaction(write)() : write();
+  finishModelCatalogWriteWithBackup();
+  notifyQuotaCombosForProvider(providerId);
+  return merged;
+}
+
+function writeCustomModels(providerId: string, models: CustomModelInput[], existing: unknown) {
+  const db = getDbInstance();
   const existingMap = new Map<string, JsonRecord>();
   if (Array.isArray(existing)) {
     for (const m of existing) {
@@ -376,23 +399,15 @@ export async function replaceCustomModels(
     };
   });
 
-  const write = () => {
-    if (agyProfile) assertCurrentAgyHome(agyProfile.connectionId, agyProfile.home);
-    if (merged.length === 0) {
-      db.prepare("DELETE FROM key_value WHERE namespace = 'customModels' AND key = ?").run(
-        providerId
-      );
-    } else {
-      db.prepare(
-        "INSERT OR REPLACE INTO key_value (namespace, key, value) VALUES ('customModels', ?, ?)"
-      ).run(providerId, JSON.stringify(merged));
-    }
-  };
-  if (agyProfile) db.transaction(write)();
-  else write();
-
-  finishModelCatalogWriteWithBackup();
-  notifyQuotaCombosForProvider(providerId);
+  if (merged.length === 0) {
+    db.prepare("DELETE FROM key_value WHERE namespace = 'customModels' AND key = ?").run(
+      providerId
+    );
+  } else {
+    db.prepare(
+      "INSERT OR REPLACE INTO key_value (namespace, key, value) VALUES ('customModels', ?, ?)"
+    ).run(providerId, JSON.stringify(merged));
+  }
   return merged;
 }
 
@@ -472,24 +487,61 @@ export async function removeCustomModel(providerId: string, modelId: string) {
   return true;
 }
 
-// syncedAvailableModels keys are `<providerId>:<connectionId>`.
+const connectionCatalogs = syncedAvailableModelRepositories.legacySync.syncedModels;
+
+function readConnectionCatalog(providerId: string, key: string): SyncedAvailableModel[] {
+  const value = connectionCatalogs.readConnectionCatalog(key);
+  if (!value) return [];
+  try {
+    return normalizeSyncedAvailableModels(JSON.parse(value), providerId);
+  } catch {
+    return [];
+  }
+}
+
 export async function getSyncedAvailableModelsForConnection(
   providerId: string,
   connectionId: string
 ): Promise<SyncedAvailableModel[]> {
-  const db = getDbInstance();
+  return readConnectionCatalog(providerId, `${providerId}:${connectionId}`);
+}
+
+/** An ACP connection can change owners without changing its id. Commit both catalogs or neither. */
+export function commitAgyModelImport({
+  connectionId,
+  expectedAgyHome,
+  customModels,
+  discoveredModels,
+  preserveCompat,
+}: {
+  connectionId: string;
+  expectedAgyHome: string;
+  customModels: CustomModelInput[];
+  discoveredModels: SyncedAvailableModel[];
+  preserveCompat: () => undefined;
+}): JsonRecord[] {
+  const providerId = "agy-acp";
   const key = `${providerId}:${connectionId}`;
-  const row = db
-    .prepare("SELECT value FROM key_value WHERE namespace = 'syncedAvailableModels' AND key = ?")
-    .get(key);
-  const value = getKeyValue(row).value;
-  if (!value) return [];
-  try {
-    const models = JSON.parse(value);
-    return normalizeSyncedAvailableModels(models, providerId);
-  } catch {
-    return [];
-  }
+  const normalized = normalizeSyncedAvailableModels(discoveredModels, providerId);
+  let persistedModels: JsonRecord[] = [];
+  let reconcile = false;
+  commitModelCatalogWrites(getDbInstance(), () => {
+    assertCurrentAgyHome(connectionId, expectedAgyHome);
+    persistedModels = writeCustomModels(providerId, customModels, readCustomModels(providerId));
+    preserveCompat();
+    if (discoveredModels.length > 0) {
+      assertCodexOperationCurrent(connectionId);
+      const result = writeCanonicalCatalog(key, normalized, (models) =>
+        normalizeSyncedAvailableModels(models, providerId)
+      );
+      reconcile = result?.windowsChanged ?? false;
+      touchConnectionSyncedModelsAt(connectionId);
+    }
+    assertCurrentAgyHome(connectionId, expectedAgyHome);
+  });
+  if (reconcile) scheduleReconcileAfterSyncWrite(providerId);
+  notifyQuotaCombosForProvider(providerId);
+  return persistedModels;
 }
 
 /** Read only the active selected Antigravity account's fresh catalog, never its siblings. */
@@ -716,6 +768,14 @@ export async function replaceSyncedAvailableModelsForConnection(
   const applied = withCodexConnectionWrite(connectionId, () => {
     assertCurrentAgyHome(connectionId, expectedAgyHome);
     persistCanonicalSyncedAvailableModels(key, normalizedModels, normalizeSyncedAvailableModels);
+    if (providerId === "google-ai-ultra-hermes" && connectionId && normalizedModels.length > 0) {
+      // The provider rename left this account's old discovery cache behind.
+      persistCanonicalSyncedAvailableModels(
+        `google-ai-ultra:${connectionId}`,
+        [],
+        normalizeSyncedAvailableModels
+      );
+    }
     // Catalog and sync timestamp belong to one operation/owner and commit together.
     if (connectionId) touchConnectionSyncedModelsAt(connectionId);
     return true;

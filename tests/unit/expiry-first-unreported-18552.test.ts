@@ -35,6 +35,25 @@ test.after(() => {
   rmSync(dataDir, { recursive: true, force: true });
 });
 
+test("expiry-first ignores another family's quota and uses the current Flash bucket", () => {
+  const id = "expiry-acp-flash";
+  const provider = "agy-acp";
+  cache.setQuotaCache(id, provider, {
+    "gemini-3.8-flash": { remainingPercentage: 0, resetAt: reset(-1) },
+    "gemini-3.8-flash-tiered": { remainingPercentage: 75, resetAt: reset(2) },
+  });
+  assert.equal(
+    buildConnectionQuotaWindowsView(id, { provider, requestedModel: "claude-opus-4-6" }),
+    null
+  );
+  assert.deepEqual(
+    buildConnectionQuotaWindowsView(id, { provider, requestedModel: "gemini-3.8-flash" }),
+    {
+      windows: { "gemini-3.8-flash-tiered": { percentUsed: 0.25, resetAt: reset(2) } },
+    }
+  );
+});
+
 for (const metrics of [undefined, { capacityWeight: 1 }]) {
   test(`#18552 unreported quota windows do not exhaust or inflate accounts (${metrics ? "metrics" : "legacy"})`, () => {
     const score = (windows: Record<string, Window>) =>

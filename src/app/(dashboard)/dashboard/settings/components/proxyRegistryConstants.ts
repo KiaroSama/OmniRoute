@@ -36,10 +36,12 @@ export type HealthInfo = {
 
 export type TestResult = {
   success: boolean;
-  publicIp?: string;
-  latencyMs?: number;
+  publicIp?: string | null;
+  latencyMs?: number | null;
   country?: string;
+  observedAt?: string;
   error?: string;
+  authStatus?: "accepted" | "unknown" | "rejected" | "missing" | "undecryptable";
 };
 
 export const EMPTY_FORM = {
@@ -102,11 +104,12 @@ export const BULK_IMPORT_PLACEHOLDER = `# Proxy Bulk Import
 #`;
 
 export type ProxyRegistryManagerProps = {
-  onRedeployRelay?: (proxy: ProxyItem) => void;
+  onRedeployRelay?: (proxy: ProxyItem, onRecovered: () => void) => void;
   showVercelRelay?: boolean;
   showDenoRelay?: boolean;
   showCloudflareRelay?: boolean;
   onOpenVercelRelay?: () => void;
   onOpenDenoRelay?: () => void;
+  registryRevision?: number;
   onOpenCloudflareRelay?: () => void;
 };

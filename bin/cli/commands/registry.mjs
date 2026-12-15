@@ -1,3 +1,4 @@
+import { registerSchedules } from "./schedules.ts";
 import { registerMemory } from "./memory.mjs";
 import { registerSkills } from "./skills.mjs";
 import { registerAudit } from "./audit.mjs";
@@ -12,6 +13,7 @@ import { registerFiles } from "./files.mjs";
 import { registerBatches } from "./batches.mjs";
 import { registerTranslator } from "./translator.mjs";
 import { registerPricing } from "./pricing.mjs";
+import { registerReview } from "./review.mjs";
 import { registerResilience } from "./resilience.mjs";
 import { registerNodes } from "./nodes.mjs";
 import { registerSync } from "./sync.mjs";
@@ -45,6 +47,7 @@ import { registerCombo } from "./combo.mjs";
 import { registerStatus } from "./status.mjs";
 import { registerLogs } from "./logs.mjs";
 import { registerUpdate } from "./update.mjs";
+import { registerUninstall } from "./uninstall.mjs";
 import { registerBackup, registerRestore } from "./backup.mjs";
 import { registerHealth } from "./health.mjs";
 import { registerQuota } from "./quota.mjs";
@@ -60,6 +63,7 @@ import { registerRuntime } from "./runtime.mjs";
 import { registerTray } from "./tray.mjs";
 import { registerAutostart } from "./autostart.mjs";
 import { registerRepl } from "./repl.mjs";
+import { registerFork } from "./fork.mjs";
 import { registerLaunch } from "./launch.mjs";
 import { registerGateway } from "./gateway.mjs";
 import { registerLaunchCodex } from "./launch-codex.mjs";
@@ -91,6 +95,7 @@ import { registerRadar } from "./radar.mjs";
 import { registerPacks } from "./packs.mjs";
 
 export function registerCommands(program, { operatorAgyEnv } = {}) {
+  registerSchedules(program);
   registerMemory(program);
   registerSkills(program);
   registerAudit(program);
@@ -105,6 +110,7 @@ export function registerCommands(program, { operatorAgyEnv } = {}) {
   registerBatches(program);
   registerTranslator(program);
   registerPricing(program);
+  registerReview(program);
   registerResilience(program);
   registerNodes(program);
   registerSync(program);
@@ -138,6 +144,7 @@ export function registerCommands(program, { operatorAgyEnv } = {}) {
   registerStatus(program);
   registerLogs(program);
   registerUpdate(program);
+  registerUninstall(program);
   registerBackup(program);
   registerRestore(program);
   registerHealth(program);
@@ -154,13 +161,18 @@ export function registerCommands(program, { operatorAgyEnv } = {}) {
   registerTray(program);
   registerAutostart(program);
   registerRepl(program);
+  registerFork(program);
   registerLaunch(program);
   registerGateway(program);
   registerLaunchCodex(program);
   registerFccClaude(program);
   registerRun(program);
   registerSetupCodex(program);
-  registerSetupClaude(program);
+  // Only the local command registry may start the installed client. Catalog sync also runs on the server.
+  registerSetupClaude(program, async () => {
+    const { verifyInstalledClient } = await import("../claude-media/probe.ts");
+    return verifyInstalledClient();
+  });
   registerSetupOpencode(program);
   registerSetupCline(program);
   registerSetupKilo(program);

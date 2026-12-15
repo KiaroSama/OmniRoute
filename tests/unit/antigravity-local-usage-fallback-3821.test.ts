@@ -1,121 +1,79 @@
-/**
- * LEDGER-3 (#3821-review) — the Antigravity local-usage fallback (#3604) replaces a
- * stale full `fetchAvailableModels` bucket (used=0) with real consumption summed from
- * `usage_history`, flipping quotaSource to "localUsageHistory". Every prior #3604 test
- * mocks only the HTTP layer, so the model-id match against usage_history.model was never
- * exercised end-to-end. This seeds a real usage_history row keyed by the upstream/public id
- * the fallback queries and asserts the flip — the regression guard for the id contract.
- *
- * Contract note: the fallback queries `usage_history WHERE model = <public model id>`
- * (e.g. gemini-3.8-flash-high), so the executor MUST log usage under that same model id
- * for the fallback to fire. This test pins exactly that join.
- */
-import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import test from "node:test";
 
-const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "omniroute-ag-local-usage-"));
-process.env.DATA_DIR = TEST_DATA_DIR;
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "omniroute-ag-local-usage-"));
+process.env.DATA_DIR = dataDir;
 process.env.API_KEY_SECRET = "test-ag-local-usage-secret";
-
 const core = await import("../../src/lib/db/core.ts");
-// Load usage.ts up-front (its index.ts proxyFetch patch runs at module eval) before mocks.
-const usageModule = await import("../../open-sse/services/usage.ts");
-const { getUsageForProvider } = usageModule;
-
-const originalFetch = globalThis.fetch;
+const { getUsageForProvider } = await import("../../open-sse/services/usage.ts");
+const { normalizeConnectionQuotas } = await import("../../src/domain/quotaCache.ts");
 
 test.after(() => {
-  globalThis.fetch = originalFetch;
   core.resetDbInstance();
-  fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
-test("Antigravity fetchAvailableModels(used=0) → localUsageHistory when usage_history has rows", async () => {
-  core.resetDbInstance();
+test("local tokens cannot spend an invented share of the Antigravity allowance", async (t) => {
+  const model = "gemini-3.8-flash-high";
+  const resetTime = new Date(Date.now() + 3_600_000).toISOString();
+  const id = "conn-local-1";
+  core
+    .getDbInstance()
+    .prepare(
+      `INSERT INTO usage_history (provider, model, connection_id, tokens_input, tokens_output, tokens_reasoning, success, timestamp)
+       VALUES ('antigravity', ?, ?, 1000000, 1500, 500, 1, ?)`
+    )
+    .run(model, id, new Date(Date.now() - 60_000).toISOString());
 
-  // resetTime an hour out → the 5h local-usage window is [now-4h, now+1h).
-  const resetTime = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-  const seededTimestamp = new Date(Date.now() - 30 * 60 * 1000).toISOString(); // within window
-
-  // Seed a usage_history row keyed by the public upstream id the fallback queries.
-  const db = core.getDbInstance() as unknown as {
-    prepare: (sql: string) => { run: (...a: unknown[]) => unknown };
-  };
-  db.prepare(
-    `INSERT INTO usage_history (provider, model, connection_id, tokens_input, tokens_output, tokens_reasoning, success, timestamp)
-     VALUES (?, ?, ?, ?, ?, ?, 1, ?)`
-  ).run("antigravity", "gemini-3.8-flash-high", "conn-local-1", 1000, 1500, 500, seededTimestamp);
-  // Total seeded tokens = 3000 → ceil(3000/1000) = 3 units used.
-
-  globalThis.fetch = (async (input: any) => {
-    const url = typeof input === "string" ? input : input?.url || "";
-    // retrieveUserQuota (the live signal) is unavailable → falls back to fetchAvailableModels.
+  let live: number | null = null;
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.includes("retrieveUserQuotaSummary")) return Response.json({});
     if (url.includes("retrieveUserQuota")) {
-      return { ok: false, status: 404, json: async () => ({}) } as Response;
+      return live === null
+        ? new Response(null, { status: 404 })
+        : Response.json({ buckets: [{ modelId: model, remainingFraction: live, resetTime }] });
     }
-    // fetchAvailableModels returns a FULL (stale) bucket: remainingFraction 1.0 + resetTime.
-    return {
-      ok: true,
-      json: async () => ({
-        models: {
-          "gemini-3.8-flash-high": {
-            quotaInfo: { remainingFraction: 1.0, resetTime },
-          },
-        },
-      }),
-    } as Response;
-  }) as typeof fetch;
-
+    return Response.json({
+      models: { [model]: { quotaInfo: { remainingFraction: 1, resetTime } } },
+    });
+  });
   const connection = {
-    id: "conn-local-1",
+    id,
     provider: "antigravity",
-    accessToken: "fake-token-local-usage-unique",
-    providerSpecificData: {},
-    projectId: undefined,
+    accessToken: "fixture-local-usage",
+    projectId: "fixture",
   };
-
-  const result = await getUsageForProvider(connection, { forceRefresh: true });
-  assert.ok(result && "quotas" in result, "should return quotas");
-  const quota = (result as any).quotas["gemini-3.8-flash-high"];
-  assert.ok(quota, "should have the gemini-3.8-flash-high quota");
-  assert.equal(quota.quotaSource, "localUsageHistory", "stale full bucket replaced by local usage");
-  assert.equal(quota.used, 3, "3000 seeded tokens → 3 units used");
+  for (const [fraction, source, remaining] of [
+    [null, "fetchAvailableModels", 100],
+    [0.73, "retrieveUserQuota", 73],
+    [0, "retrieveUserQuota", 0],
+  ] as const) {
+    live = fraction;
+    const result = await getUsageForProvider(connection, { forceRefresh: true, quotaOnly: true });
+    assert.ok(result && "quotas" in result && result.quotas);
+    const quotas = result.quotas as Record<
+      string,
+      { quotaSource?: string; remainingPercentage?: number }
+    >;
+    assert.equal(quotas[model]?.quotaSource, source);
+    assert.equal(quotas[model]?.remainingPercentage, remaining);
+    assert.equal(
+      normalizeConnectionQuotas(quotas, connection.provider)[model].remainingPercentage,
+      remaining
+    );
+  }
 });
 
-test("Antigravity stays fetchAvailableModels when usage_history has no matching rows", async () => {
-  core.resetDbInstance();
-
-  const resetTime = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-
-  globalThis.fetch = (async (input: any) => {
-    const url = typeof input === "string" ? input : input?.url || "";
-    if (url.includes("retrieveUserQuota")) {
-      return { ok: false, status: 404, json: async () => ({}) } as Response;
-    }
-    return {
-      ok: true,
-      json: async () => ({
-        models: {
-          "gemini-3.8-flash-high": { quotaInfo: { remainingFraction: 1.0, resetTime } },
-        },
-      }),
-    } as Response;
-  }) as typeof fetch;
-
-  const connection = {
-    id: "conn-local-2",
-    provider: "antigravity",
-    accessToken: "fake-token-local-usage-empty",
-    providerSpecificData: {},
-    projectId: undefined,
-  };
-
-  const result = await getUsageForProvider(connection, { forceRefresh: true });
-  const quota = (result as any).quotas["gemini-3.8-flash-high"];
-  assert.ok(quota, "should have the quota");
-  assert.equal(quota.quotaSource, "fetchAvailableModels", "no local rows → keep the catalog view");
-  assert.equal(quota.used, 0, "full bucket stays at 0 used");
+test("old local token estimates cannot exhaust a connection", () => {
+  const quotas = normalizeConnectionQuotas(
+    {
+      gemini: { remainingPercentage: 0, quotaSource: "localUsageHistory" },
+    },
+    "antigravity"
+  );
+  assert.equal(quotas.gemini.fractionReported, false);
 });

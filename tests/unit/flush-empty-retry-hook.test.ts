@@ -120,7 +120,10 @@ function contentStreamResponse(text: string): Response {
   );
 }
 
-function streamRequest(extraHeaders: Record<string, string> = {}) {
+function streamRequest(
+  extraHeaders: Record<string, string> = {},
+  model = "gemini/gemini-2.5-flash"
+) {
   const nonce = `flush-empty-retry-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   return new Request("http://localhost/v1/chat/completions", {
     method: "POST",
@@ -130,7 +133,7 @@ function streamRequest(extraHeaders: Record<string, string> = {}) {
       ...extraHeaders,
     },
     body: JSON.stringify({
-      model: "gemini/gemini-2.5-flash",
+      model,
       messages: [{ role: "user", content: `Reply with OK only. ${nonce}` }],
       max_tokens: 64,
       stream: true,
@@ -333,6 +336,36 @@ test("the retry stays inside the key's connection allowlist", async () => {
   const bodyText = await drainText(response);
   assert.deepEqual(dispatches, [first.apiKey, second.apiKey]);
   assert.match(bodyText, /served-after-retry/, "client must receive the retry content");
+});
+
+test("an empty stream retries inside the combo step even when the key allows more accounts", async () => {
+  const { createCombo } = await import("../../src/lib/db/combos.ts");
+  const outside = await seedGemini("outside-step", "sk-flush-outside-step");
+  const first = await seedGemini("step-first", "sk-flush-step-first");
+  const second = await seedGemini("step-second", "sk-flush-step-second");
+  const key = await apiKeysDb.createApiKey("step-scope", "test", [], {
+    allowedConnections: [outside.id, first.id, second.id],
+  });
+  const name = "empty-turn-step-scope";
+  await createCombo({
+    name,
+    strategy: "priority",
+    models: [
+      {
+        kind: "model",
+        model: "gemini/gemini-2.5-flash",
+        allowedConnectionIds: [first.id, second.id],
+      },
+    ],
+    config: { maxRetries: 0, retryDelayMs: 0 },
+  });
+  const dispatches: string[] = [];
+  stubFetch(dispatches, (_auth, index) =>
+    index === 0 ? reasoningOnlyStreamResponse() : contentStreamResponse("scoped-retry")
+  );
+  const response = await handleChat(streamRequest({ Authorization: `Bearer ${key.key}` }, name));
+  assert.match(await drainText(response), /scoped-retry/);
+  assert.deepEqual(dispatches, [first.apiKey, second.apiKey]);
 });
 
 test("a pinned connection replays itself instead of rotating", async () => {

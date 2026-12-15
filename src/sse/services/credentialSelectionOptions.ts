@@ -33,6 +33,7 @@ export interface ModelAvailabilitySelectionHooks {
 
 export interface CredentialSelectionOptions {
   serviceKind?: ConnectionMediaKind;
+  codexClientVersion?: string;
   modelAvailability?: ModelAvailabilitySelectionHooks;
   /** Provenance of the effective allowlist; does not alter authorization. */
   connectionRestrictionSources?: readonly ConnectionRestrictionSource[];
@@ -53,6 +54,8 @@ export interface CredentialSelectionOptions {
   excludeConnectionIds?: string[] | null;
   sessionKey?: string | null;
   sessionAffinityTtlMs?: number | null;
+  /** Empty-turn retries commit the pin only after adopting the replacement stream. */
+  deferSessionAffinity?: (commit: () => Promise<void>) => void;
   reserveOAuthSession?: boolean;
   lease?: CredentialLeaseSelectionContext;
   materializeCredentials?: boolean;

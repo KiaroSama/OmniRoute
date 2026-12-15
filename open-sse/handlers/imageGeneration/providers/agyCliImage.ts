@@ -1,19 +1,11 @@
 /**
- * Antigravity CLI (ACP) image generation — OpenAI `/v1/images/generations`
- * backed by the signed-in `agy` CLI.
- *
- * The ACP connection holds no token, and `agy models` does not list image
- * models, so `--model` cannot take one. The CLI still generates images from a
- * normal turn and writes the file, so this handler runs one locked `-p` turn
- * per image and reads what it wrote.
- *
- * Spawning needs a local process: the same loopback/LAN gate as the Cursor
- * Agent image path applies (Hard Rules #15 + #17).
+ * Image generation for a local OmniRoute administrator. The installed agy CLI
+ * runs under the operator's own account. The public image dispatcher never
+ * imports this module.
  */
-
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdtemp, open, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -21,16 +13,18 @@ import {
   agyHomeOf,
   agySpawnSpec,
   childEnv,
-  findAgyBinary,
+  ensureAgyBinary,
   inAccount,
   requiresAgySignIn,
 } from "../../../services/agyCliPlatform.ts";
-import { adoptOAuthTokenHome } from "../../../executors/agyCliExecutor.ts";
+import { connectionProxyEnv } from "../../../services/agyCliProxy.ts";
+import { AgyTurnError } from "../../../services/agyCliProtocol.ts";
+import { abortable } from "../../../utils/abortable.ts";
 import { sanitizeErrorMessage } from "../../../utils/error.ts";
-import { saveImageErrorResult, saveImageSuccessResult } from "../../imageGeneration.ts";
+import { saveImageErrorResult, saveImageSuccessResult } from "../../imageResult.ts";
 
-export const AGY_CLI_IMAGE_FORMAT = "agy-cli-image";
-
+const LOCAL_PATH = "/api/providers/agy-acp/images";
+const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 210_000;
 const MAX_TIMEOUT_MS = 300_000;
 const DEFAULT_MAX_CONCURRENT = 2;
@@ -38,12 +32,10 @@ const MAX_N = 4;
 /** The account's default text model; the CLI rejects the image ids themselves. */
 const TURN_MODEL = "gemini-4-hydrogen";
 
-const SPAWN_ALLOWED_LOCALITIES = new Set(["loopback", "lan"]);
-
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
 
-/** Locked instruction — callers can only trigger image generation. */
+/** Give the CLI an explicit destination in its private working directory. */
 export function buildAgyImagePrompt(userPrompt: string, outPath: string, size?: unknown): string {
   const sizeHint =
     typeof size === "string" && size.trim() ? ` Target size/aspect: ${size.trim()}.` : "";
@@ -56,30 +48,50 @@ export function buildAgyImagePrompt(userPrompt: string, outPath: string, size?: 
   ].join(" ");
 }
 
-export function isAgyRasterImageBuffer(buf: Buffer): boolean {
+function hasRasterSignature(buf: Buffer): boolean {
   return (
     (buf.length >= 8 && buf.subarray(0, 8).equals(PNG_MAGIC)) ||
     (buf.length >= 3 && buf.subarray(0, 3).equals(JPEG_MAGIC))
   );
 }
 
-async function findAgyImageOutput(
-  workspace: string,
-  preferredPath: string
-): Promise<string | null> {
-  if (existsSync(preferredPath)) return preferredPath;
+export async function isAgyRasterImageBuffer(buf: Buffer): Promise<boolean> {
+  if (!hasRasterSignature(buf) || buf.length > MAX_IMAGE_BYTES) return false;
   try {
-    const entries = await readdir(workspace);
-    const match = entries.find((name) => /\.(png|jpe?g|webp)$/i.test(name));
-    return match ? join(workspace, match) : null;
+    const { default: sharp } = await import("sharp");
+    // Metadata alone can succeed for a truncated file. Decode all pixels before
+    // returning the original bytes, bounded even for a highly compressed image.
+    await sharp(buf, { limitInputPixels: 16_777_216, failOn: "warning" }).stats();
+    return true;
   } catch {
-    return null;
+    return false;
+  }
+}
+
+async function readImageOutput(workspace: string): Promise<Buffer> {
+  const entries = await readdir(workspace, { withFileTypes: true });
+  const names = entries.filter((entry) => entry.isFile()).map((entry) => entry.name);
+  const name = names.includes("out.png") ? "out.png" : names.find((n) => /\.(png|jpe?g)$/i.test(n));
+  if (!name) throw new Error("Missing raster");
+  const file = await open(join(workspace, name), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_IMAGE_BYTES) {
+      throw new Error("Invalid output");
+    }
+    const bytes = Buffer.alloc(stat.size);
+    const { bytesRead } = await file.read(bytes);
+    if (bytesRead !== stat.size || !(await isAgyRasterImageBuffer(bytes)))
+      throw new Error("Invalid raster");
+    return bytes;
+  } finally {
+    await file.close();
   }
 }
 
 function normalizePositiveInt(value: unknown, fallback: number, max?: number): number {
   const n = Number(value);
-  if (!Number.isFinite(n) || n <= 0) return fallback;
+  if (!Number.isFinite(n) || n < 1) return fallback;
   const i = Math.floor(n);
   return typeof max === "number" ? Math.min(i, max) : i;
 }
@@ -87,7 +99,7 @@ function normalizePositiveInt(value: unknown, fallback: number, max?: number): n
 function resolveTimeoutMs(rawTimeout: unknown): number {
   return normalizePositiveInt(
     rawTimeout,
-    normalizePositiveInt(process.env.AGY_IMG_TIMEOUT_MS, DEFAULT_TIMEOUT_MS),
+    normalizePositiveInt(process.env.AGY_IMG_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS),
     MAX_TIMEOUT_MS
   );
 }
@@ -103,19 +115,29 @@ export function __resetAgyCliImageConcurrencyForTests(): void {
 }
 
 function maxConcurrent(): number {
-  return normalizePositiveInt(process.env.AGY_IMG_MAX_CONCURRENT, DEFAULT_MAX_CONCURRENT);
+  return normalizePositiveInt(process.env.AGY_IMG_MAX_CONCURRENT, DEFAULT_MAX_CONCURRENT, 8);
 }
 
-async function acquireSlot(): Promise<void> {
+async function acquireSlot(signal?: AbortSignal | null): Promise<void> {
+  signal?.throwIfAborted();
   if (activeGenerations < maxConcurrent()) {
     activeGenerations += 1;
     return;
   }
-  await new Promise<void>((resolve) => {
-    waitQueue.push(() => {
+  if (waitQueue.length >= 16) throw new Error("Image queue full");
+  await new Promise<void>((resolve, reject) => {
+    const admit = () => {
+      signal?.removeEventListener("abort", cancel);
       activeGenerations += 1;
       resolve();
-    });
+    };
+    const cancel = () => {
+      const index = waitQueue.indexOf(admit);
+      if (index >= 0) waitQueue.splice(index, 1);
+      reject(signal?.reason);
+    };
+    waitQueue.push(admit);
+    signal?.addEventListener("abort", cancel, { once: true });
   });
 }
 
@@ -125,16 +147,39 @@ function releaseSlot(): void {
   if (next) next();
 }
 
+function cliEnvironment(): Record<string, string> {
+  const env: Record<string, string> = { AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+  for (const key of [
+    "PATH",
+    "HOME",
+    "LANG",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+  ]) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  return env;
+}
+
 type RunOptions = {
   binary: string;
-  home: string;
+  home: string | null;
+  extraEnv: Record<string, string>;
   workspace: string;
   prompt: string;
   timeoutMs: number;
+  signal?: AbortSignal | null;
 };
 
-/** Run one `agy -p` turn in the workspace and wait for it to finish. */
-function runAgyImageTurn(opts: RunOptions): Promise<string> {
+function runAgyImageTurn(opts: RunOptions): Promise<void> {
   const args = [
     "-p",
     opts.prompt,
@@ -143,193 +188,148 @@ function runAgyImageTurn(opts: RunOptions): Promise<string> {
     "--print-timeout",
     `${Math.ceil(opts.timeoutMs / 1000)}s`,
   ];
-  const env = inAccount(opts.home, () =>
-    childEnv(process.env, { AGY_CLI_DISABLE_AUTO_UPDATE: "true" })
-  );
   const spec = agySpawnSpec(opts.binary, args);
-
+  const env = inAccount(opts.home, () => childEnv(cliEnvironment(), opts.extraEnv));
   return new Promise((resolve, reject) => {
+    opts.signal?.throwIfAborted();
     const child = spawn(spec.file, spec.args, {
-      cwd: opts.workspace,
-      env: env as NodeJS.ProcessEnv,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
       ...spec.options,
+      signal: opts.signal ?? undefined,
+      killSignal: "SIGKILL",
+      cwd: opts.workspace,
+      env,
+      stdio: "ignore",
+      windowsHide: true,
+      shell: false,
     });
-
-    let stdout = "";
-    let stderr = "";
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       child.kill("SIGKILL");
-      reject(new Error(`agy image generation timed out after ${opts.timeoutMs}ms`));
     }, opts.timeoutMs);
-
-    child.stdout?.setEncoding("utf8");
-    child.stderr?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string) => {
-      stdout = `${stdout}${chunk}`.slice(-20_000);
+    let failed: Error | undefined;
+    child.once("error", (error) => {
+      failed = error;
     });
-    child.stderr?.on("data", (chunk: string) => {
-      stderr = `${stderr}${chunk}`.slice(-2000);
-    });
-    child.on("error", (err) => {
+    child.once("close", (code) => {
       clearTimeout(timer);
-      reject(err);
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      if (code === 0) resolve(stdout);
-      else
-        reject(
-          new Error(`agy exited ${code}: ${(stderr || stdout).trim().slice(0, 400) || "no output"}`)
-        );
+      if (failed) reject(failed);
+      else if (timedOut) reject(new Error("Image timeout"));
+      else if (code === 0) resolve();
+      else reject(new Error("Image generation failed"));
     });
   });
 }
 
-async function generateOneImage(params: {
-  userPrompt: string;
-  size: unknown;
-  binary: string;
-  home: string;
-  timeoutMs: number;
-}): Promise<Buffer> {
+async function generateOneImage(
+  userPrompt: string,
+  size: unknown,
+  options: Omit<RunOptions, "workspace" | "prompt">
+): Promise<Buffer> {
+  options.signal?.throwIfAborted();
   const workspace = await mkdtemp(join(tmpdir(), "omni-agy-img-"));
-  const outPath = join(workspace, "out.png");
   try {
     await runAgyImageTurn({
-      binary: params.binary,
-      home: params.home,
+      ...options,
       workspace,
-      prompt: buildAgyImagePrompt(params.userPrompt, outPath, params.size),
-      timeoutMs: params.timeoutMs,
+      prompt: buildAgyImagePrompt(userPrompt, join(workspace, "out.png"), size),
     });
-    const found = await findAgyImageOutput(workspace, outPath);
-    if (!found) throw new Error("agy produced no image file");
-    const buf = await readFile(found);
-    if (!isAgyRasterImageBuffer(buf)) throw new Error("agy output is not a PNG/JPEG raster");
-    return buf;
+    options.signal?.throwIfAborted();
+    return await readImageOutput(workspace);
   } finally {
-    await rm(workspace, { recursive: true, force: true }).catch(() => {});
+    await rm(workspace, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
-type AgyImageCredentials = {
-  connectionId?: string;
-  accessToken?: string | null;
-  refreshToken?: string | null;
-  expiresAt?: string | null;
-  providerSpecificData?: Record<string, unknown> | null;
-};
-
-export async function handleAgyCliImageGeneration({
-  model,
-  provider,
-  body,
-  credentials,
-  log,
-  peerLocality,
-}: {
+type AgyImageRequest = {
   model: string;
   provider: string;
   body: { prompt?: unknown; size?: unknown; n?: unknown; timeout_ms?: unknown };
-  credentials: AgyImageCredentials | null;
-  log?: { info?: (...args: unknown[]) => void; error?: (...args: unknown[]) => void };
   peerLocality?: string | null;
-}) {
-  const startTime = Date.now();
+  credentials?: { connectionId?: string; providerSpecificData?: unknown } | null;
+  signal?: AbortSignal | null;
+};
 
-  if (!peerLocality || !SPAWN_ALLOWED_LOCALITIES.has(peerLocality)) {
-    return saveImageErrorResult({
-      provider,
-      model,
-      status: 403,
-      startTime,
-      error:
-        "AGY CLI image generation spawns a local process and is only available from localhost or the private LAN OmniRoute runs on.",
-    });
-  }
-
+function prepareImageInput({
+  body,
+  peerLocality,
+  credentials,
+  signal,
+}: Omit<AgyImageRequest, "model" | "provider">):
+  { prompt: string; home: string | null } | [number, string] {
+  if (peerLocality !== "loopback")
+    return [403, "Local image generation requires a loopback connection."];
   const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
-  if (!prompt) {
-    return saveImageErrorResult({
-      provider,
-      model,
-      status: 400,
-      startTime,
-      error: "Prompt is required for AGY image generation",
-    });
-  }
+  if (!prompt) return [400, "A prompt is required."];
+  if (signal?.aborted) return [499, "Image generation cancelled."];
+  const home = agyHomeOf(credentials);
+  if (credentials && (!home || requiresAgySignIn(credentials))) return [409, AGY_SIGN_IN_REQUIRED];
+  return { prompt, home };
+}
 
-  if (requiresAgySignIn(credentials)) {
-    return saveImageErrorResult({
-      provider,
-      model,
-      status: 409,
-      startTime,
-      error: AGY_SIGN_IN_REQUIRED,
-    });
-  }
-  let home = agyHomeOf(credentials ?? undefined);
-  if (!home && credentials) home = await adoptOAuthTokenHome(credentials);
-  if (!home) {
-    return saveImageErrorResult({
-      provider,
-      model,
-      status: 401,
-      startTime,
-      error:
-        "This ACP connection has no account home — sign the account in again from the dashboard.",
-    });
-  }
-  const binary = findAgyBinary(process.env, home);
-  if (!binary) {
-    return saveImageErrorResult({
-      provider,
-      model,
-      status: 501,
-      startTime,
-      error: "agy CLI not found for this account home. Reinstall the Antigravity CLI.",
-    });
-  }
+function imageFailure(error: unknown, signal?: AbortSignal | null): [number, string] {
+  if (signal?.aborted) return [499, "Image generation cancelled."];
+  if (error instanceof AgyTurnError) return [error.status, "The assigned proxy is unavailable."];
+  if (error instanceof Error && "code" in error && error.code === "ENOENT")
+    return [501, "Install the official Antigravity CLI on the OmniRoute host."];
+  if (error instanceof Error && error.message === "Image timeout")
+    return [504, "Image generation timed out."];
+  if (error instanceof Error && error.message === "Image queue full")
+    return [429, "The local image queue is full."];
+  return [502, "The local Antigravity CLI did not produce a usable image."];
+}
 
+export async function handleAgyCliImageGeneration(
+  { model, provider, body, peerLocality, credentials, signal }: AgyImageRequest,
+  deps = { ensureAgyBinary }
+) {
+  const context = { provider, model, startTime: Date.now(), path: LOCAL_PATH };
+  const fail = (status: number, error: string) =>
+    saveImageErrorResult({ ...context, status, error });
+  const input = prepareImageInput({ body, peerLocality, credentials, signal });
+  if (Array.isArray(input)) return fail(...input);
+  const { prompt, home } = input;
   const timeoutMs = resolveTimeoutMs(body.timeout_ms);
   const count = normalizePositiveInt(body.n, 1, MAX_N);
-  if (log?.info) log.info("IMAGE", `${provider}/${model} (agy-cli-image) | n=${count}`);
-
   const images: Array<{ b64_json: string; revised_prompt: string }> = [];
   try {
+    const extraEnv = await connectionProxyEnv(credentials?.connectionId, undefined, "account");
+    signal?.throwIfAborted();
+    let binary: string | null;
+    try {
+      // The host installer is shared. Cancellation only stops this request's wait.
+      const lookup = deps.ensureAgyBinary();
+      binary = await (signal ? abortable(lookup, signal) : lookup);
+    } catch (error) {
+      signal?.throwIfAborted();
+      const message = "Antigravity CLI installation failed.";
+      return saveImageErrorResult({
+        ...context,
+        status: 502,
+        error: sanitizeErrorMessage(error) || message,
+        metadataError: message,
+      });
+    }
+    signal?.throwIfAborted();
+    if (!binary) return fail(501, "The Antigravity CLI is not installed on this host.");
     for (let i = 0; i < count; i++) {
-      await acquireSlot();
+      await acquireSlot(signal);
       try {
-        const buf = await generateOneImage({
-          userPrompt: prompt,
-          size: body.size,
+        const buf = await generateOneImage(prompt, body.size, {
           binary,
           home,
+          extraEnv,
+          signal,
           timeoutMs,
         });
+        signal?.throwIfAborted();
         images.push({ b64_json: buf.toString("base64"), revised_prompt: prompt });
       } finally {
         releaseSlot();
       }
     }
-    return saveImageSuccessResult({ provider, model, startTime, images });
-  } catch (err) {
-    const errorText = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
-    if (log?.error) log.error("IMAGE", `${provider} agy-cli-image error: ${errorText}`);
-    return saveImageErrorResult({
-      provider,
-      model,
-      status:
-        err &&
-        typeof err === "object" &&
-        "code" in err &&
-        (err as { code?: string }).code === "ENOENT"
-          ? 501
-          : 502,
-      startTime,
-      error: errorText,
-    });
+    return saveImageSuccessResult({ ...context, images });
+  } catch (error) {
+    return fail(...imageFailure(error, signal));
   }
 }

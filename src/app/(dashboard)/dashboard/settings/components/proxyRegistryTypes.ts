@@ -5,11 +5,14 @@
 // `RelayRepairMode` mirrors the server-side union returned by
 // `relayRepairMode()` in lib/db/proxies/mappers.ts. Keep the two in sync.
 
-export type RelayRepairMode = "noop" | "recovered" | "redeploy" | null;
+export type RelayRepairMode = "noop" | "redeploy" | null;
 
 export interface RelayInfo {
   isRelay: boolean;
   authMissing: boolean;
+  authState?: "plaintext" | "encrypted" | "invalid" | "missing" | "undecryptable";
+  userNotes?: string;
+  deployment?: { projectName: string; pending: boolean };
   repairMode: RelayRepairMode;
 }
 

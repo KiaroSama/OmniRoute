@@ -1,4 +1,5 @@
 import {
+  commitAgyModelImport,
   getCustomModels,
   getModelIsHidden,
   getSyncedAvailableModelsForConnection,
@@ -8,9 +9,12 @@ import {
   pruneStaleSyncedAvailableModelsForProvider,
   setMitmAliasAll,
   getSyncedAvailableModels,
+  type CustomModelInput,
   type ModelCompatPatch,
   type SyncedAvailableModel,
 } from "@/lib/db/models";
+import { getModelCompatVisionOverride } from "@/lib/db/models/compat";
+import { getExactCustomModelVisionOverride } from "@/lib/db/models/customVisionOverride";
 import { getProviderConnections } from "@/lib/db/providers";
 import {
   syncManagedAvailableModelAliases,
@@ -24,6 +28,7 @@ import {
   sortByAntigravityCatalogOrder,
 } from "@omniroute/open-sse/config/antigravityModelAliases.ts";
 import { isDiscoverableAgyModelId } from "@omniroute/open-sse/config/agyModels.ts";
+import { agyNativeOrchestrator } from "@omniroute/open-sse/services/agyNativeOrchestrator.ts";
 import {
   declaresOnlyNonChatEndpoints,
   isProviderExcludedModel,
@@ -35,9 +40,8 @@ import type { VertexModelMetadataProvenance } from "@/lib/providerModels/vertexM
 
 type JsonRecord = Record<string, unknown>;
 
-// Providers whose model list is the account's own live catalog (agy family + Hermes):
-// their rows exist only to mirror what the account offers, never manual definitions.
-const LIVE_CATALOG_PROVIDERS = new Set(["agy", "agy-acp", "antigravity", "google-ai-ultra-hermes"]);
+// Hermes uses a registry, not an account's live catalog. Its manual overlays remain user-owned.
+const LIVE_CATALOG_PROVIDERS = new Set(["agy", "agy-acp", "antigravity"]);
 
 export type ManagedModelImportMode = "merge" | "sync";
 
@@ -305,6 +309,17 @@ export async function importManagedModels({
       .filter((model) => (model as JsonRecord | null)?.offeredByAccount === true)
       .map((model) => getModelId(model as JsonRecord))
   );
+  const verifiedNativeModels = new Set(
+    providerId === "agy-acp" && Array.isArray(fetchedModels)
+      ? fetchedModels.flatMap((model) => {
+          if (!model || typeof model !== "object") return [];
+          const id = getModelId(model);
+          const capability = model.nativeOrchestrator?.composition;
+          const name = typeof model.name === "string" ? model.name : undefined;
+          return id && capability && capability === agyNativeOrchestrator(id, name) ? [id] : [];
+        })
+      : []
+  );
   const providerFilteredModels =
     providerId === "antigravity"
       ? sortByAntigravityCatalogOrder(
@@ -314,8 +329,10 @@ export async function importManagedModels({
         )
       : providerId === "agy" || providerId === "agy-acp"
         ? sortByAntigravityCatalogOrder(
-            normalizedDiscoveredModels.filter((model) =>
-              isDiscoverableAgyModelId(model.id, offeredByAccount.has(model.id))
+            normalizedDiscoveredModels.filter(
+              (model) =>
+                verifiedNativeModels.has(model.id) ||
+                isDiscoverableAgyModelId(model.id, offeredByAccount.has(model.id))
             )
           )
         : normalizedDiscoveredModels;
@@ -358,6 +375,7 @@ export async function importManagedModels({
 
   const nextModelsMap = new Map<string, JsonRecord>();
   const removedCustomModels: JsonRecord[] = [];
+  const adoptedVision = new Map<string, boolean>();
   const selfHosted = isSelfHostedChatProvider(providerId);
 
   for (const model of previousModels) {
@@ -374,22 +392,33 @@ export async function importManagedModels({
     // next sync cycle. Rows stored with the synthetic ["chat"] default are still
     // replaced as before.
     const replacedBySync = selfHosted || !declaresOnlyNonChatEndpoints(model.supportedEndpoints);
-    const staleUltraRow =
+    const source = normalizeManagedSource(model.source);
+    const restoreHermesOverlay =
       providerId === "google-ai-ultra-hermes" &&
-      discoveredModels.length > 0 &&
-      !discoveryIds.has(modelId);
-    if ((isImportedSource(model.source) && replacedBySync) || staleUltraRow) {
+      source === "imported" &&
+      discoveryIds.has(modelId) &&
+      model.endpointCapabilitySource === "operator";
+    if (source === "imported" && replacedBySync && !restoreHermesOverlay) {
       removedCustomModels.push(model);
       continue;
     }
-    // These providers mirror the account's own live catalog, so a manual row for an
-    // id the account still offers is adopted as an import and follows the sync from
-    // then on instead of lingering as an operator-maintained duplicate.
+    // Live catalogs adopt same-id manual rows, then retire them on the next sync.
     const adopted =
-      LIVE_CATALOG_PROVIDERS.has(providerId) &&
-      discoveryIds.has(modelId) &&
-      !isImportedSource(model.source);
-    nextModelsMap.set(modelId, adopted ? { ...model, source: "imported" } : model);
+      LIVE_CATALOG_PROVIDERS.has(providerId) && discoveryIds.has(modelId) && source !== "imported";
+    if (!adopted && !restoreHermesOverlay) {
+      nextModelsMap.set(modelId, model);
+      continue;
+    }
+    const next: JsonRecord = { ...model, source: adopted ? "imported" : "manual" };
+    if (typeof model.supportsVision === "boolean") {
+      const saved = getModelCompatVisionOverride(providerId, [modelId]);
+      // Endpoint edits alone don't prove that an imported vision flag was set manually.
+      if (source === "manual" && saved === null) adoptedVision.set(modelId, model.supportsVision);
+      // Omission keeps the latest DB value. Clear a stale flag that would mask a newer choice.
+      if (saved !== null && saved !== model.supportsVision) next.supportsVision = null;
+      else delete next.supportsVision;
+    }
+    nextModelsMap.set(modelId, next);
   }
   for (const model of nonChatImports) {
     const modelId = getModelId(model);
@@ -400,44 +429,48 @@ export async function importManagedModels({
     nextModelsMap.set(modelId, model);
   }
 
-  const persistedModels = (await replaceCustomModels(
-    providerId,
-    Array.from(nextModelsMap.values()) as Array<{
-      id: string;
-      name?: string;
-      source?: string;
-      apiFormat?: string;
-      targetFormat?: string;
-      upstreamProtocol?: string;
-      supportedEndpoints?: string[];
-      supportedThinkingEfforts?: string[];
-      defaultThinkingEffort?: string;
-      inputTokenLimit?: number;
-      contextWindow?: number;
-      outputTokenLimit?: number;
-      metadataProvenance?: VertexModelMetadataProvenance;
-      description?: string;
-      supportsThinking?: boolean;
-      alwaysThinking?: boolean;
-      supportsTools?: boolean;
-      supportsVideo?: boolean;
-    }>,
-    {
+  function preserveCompat(): undefined {
+    // Recheck both layers after the custom write in case a PUT changed the choice.
+    for (const [modelId, supportsVision] of adoptedVision) {
+      if (
+        getExactCustomModelVisionOverride(providerId, modelId) === supportsVision &&
+        getModelCompatVisionOverride(providerId, [modelId]) === null
+      ) {
+        mergeModelCompatOverride(providerId, modelId, { supportsVision });
+      }
+    }
+    preserveRemovedCustomModelCompat(providerId, removedCustomModels);
+  }
+
+  const customModels = Array.from(nextModelsMap.values()) as CustomModelInput[];
+  let persistedModels: JsonRecord[];
+  let syncedAvailableModels = previousSyncedAvailableModels;
+  if (providerId === "agy-acp" && expectedAgyHome !== undefined) {
+    persistedModels = commitAgyModelImport({
+      connectionId,
+      expectedAgyHome,
+      customModels,
+      discoveredModels,
+      preserveCompat,
+    });
+    if (discoveredModels.length > 0) {
+      syncedAvailableModels = await getSyncedAvailableModels(providerId);
+    }
+  } else {
+    persistedModels = await replaceCustomModels(providerId, customModels, {
       allowEmpty: true,
       agyProfile:
         expectedAgyHome === undefined ? undefined : { connectionId, home: expectedAgyHome },
+    });
+    preserveCompat();
+    if (discoveredModels.length > 0) {
+      syncedAvailableModels = await replaceSyncedAvailableModelsForConnection(
+        providerId,
+        connectionId,
+        discoveredModels,
+        expectedAgyHome
+      );
     }
-  )) as JsonRecord[];
-  preserveRemovedCustomModelCompat(providerId, removedCustomModels);
-
-  let syncedAvailableModels: SyncedAvailableModel[] = previousSyncedAvailableModels;
-  if (discoveredModels.length > 0) {
-    syncedAvailableModels = await replaceSyncedAvailableModelsForConnection(
-      providerId,
-      connectionId,
-      discoveredModels,
-      expectedAgyHome
-    );
   }
 
   // Subscription account selection requires an account-specific catalog even

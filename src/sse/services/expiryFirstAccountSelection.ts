@@ -30,14 +30,6 @@ import {
   scoreExpiryFirstQuota,
 } from "@omniroute/open-sse/services/combo/quotaScoring.ts";
 
-interface QuotaCacheView {
-  provider?: string;
-  quotas?: Record<
-    string,
-    { remainingPercentage?: number; resetAt?: string | null; fractionReported?: boolean }
-  >;
-}
-
 interface ExpiryFirstCandidate {
   id: string;
   priority?: number | null;
@@ -64,9 +56,9 @@ export function buildConnectionQuotaWindowsView(
   connectionId: string,
   scope?: ExpiryFirstScope
 ): Record<string, unknown> | null {
-  const entry = getQuotaCacheOrSnapshot(connectionId) as QuotaCacheView | null;
-  const quotas = entry?.quotas;
-  if (!quotas) return null;
+  const entry = getQuotaCacheOrSnapshot(connectionId);
+  if (!entry) return null;
+  const { quotas } = entry;
 
   const windows: Record<
     string,
@@ -74,8 +66,12 @@ export function buildConnectionQuotaWindowsView(
   > = {};
   let hasReportedWindow = false;
   const quotaNames = Object.keys(quotas);
-  const provider = expiryFirstQuotaProvider(entry?.provider, scope?.provider);
-  const windowNames = scope ? selectExpiryFirstQuotaWindowNames(quotaNames, scope) : quotaNames;
+  const provider = expiryFirstQuotaProvider(entry.provider, scope?.provider);
+  const windowNames = selectExpiryFirstQuotaWindowNames(
+    quotaNames,
+    scope ?? { provider, requestedModel: null },
+    entry
+  );
   for (const windowName of windowNames) {
     const quota = quotas[windowName];
     if (!quota) continue;

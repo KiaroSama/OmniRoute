@@ -1,4 +1,9 @@
-import type { RegistryEntry } from "../../shared.ts";
+import type { RegistryEntry, RegistryModel } from "../../shared.ts";
+
+type HermesModel = RegistryModel & { defaultThinkingEffort: string };
+
+export const HERMES_INTERACTIONS_URL =
+  "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota";
 
 /**
  * Google AI Ultra — the Hermes desktop client's Google access.
@@ -9,12 +14,12 @@ import type { RegistryEntry } from "../../shared.ts";
  * `src/lib/oauth/providers/googleAiUltra.ts` and
  * `open-sse/services/googleAiUltraAuth.ts`.
  */
-export const googleAiUltraProvider: RegistryEntry = {
+export const googleAiUltraProvider: Omit<RegistryEntry, "models"> & { models: HermesModel[] } = {
   id: "google-ai-ultra-hermes",
   alias: "gau",
   format: "openai",
   executor: "google-ai-ultra-hermes",
-  baseUrl: "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota",
+  baseUrl: HERMES_INTERACTIONS_URL,
   authType: "oauth",
   authHeader: "bearer",
   defaultContextLength: 1048576,
@@ -29,6 +34,7 @@ export const googleAiUltraProvider: RegistryEntry = {
       toolCalling: true,
       supportsVision: true,
       supportsReasoning: true,
+      defaultThinkingEffort: "high",
       supportedThinkingEfforts: ["low", "medium", "high", "xhigh"],
       supportsXHighEffort: true,
     },
@@ -38,6 +44,7 @@ export const googleAiUltraProvider: RegistryEntry = {
       toolCalling: true,
       supportsVision: true,
       supportsReasoning: true,
+      defaultThinkingEffort: "medium",
       supportedThinkingEfforts: ["low", "medium", "high"],
     },
     {
@@ -46,6 +53,7 @@ export const googleAiUltraProvider: RegistryEntry = {
       toolCalling: true,
       supportsVision: true,
       supportsReasoning: true,
+      defaultThinkingEffort: "high",
       supportedThinkingEfforts: ["low", "medium", "high", "xhigh"],
       supportsXHighEffort: true,
     },
@@ -55,6 +63,7 @@ export const googleAiUltraProvider: RegistryEntry = {
       toolCalling: true,
       supportsVision: true,
       supportsReasoning: true,
+      defaultThinkingEffort: "low",
       supportedThinkingEfforts: ["minimal", "low", "medium", "high"],
     },
     {
@@ -63,7 +72,27 @@ export const googleAiUltraProvider: RegistryEntry = {
       toolCalling: true,
       supportsVision: true,
       supportsReasoning: true,
+      defaultThinkingEffort: "low",
       supportedThinkingEfforts: ["minimal", "low", "medium", "high"],
     },
   ],
 };
+
+/** The Interactions input carries signed history. Only catalog values belong in diagnostics. */
+export function hermesRequestMetadata(value: unknown) {
+  if (!value || typeof value !== "object" || !("model" in value)) return {};
+  const model = googleAiUltraProvider.models.find((item) => item.id === value.model);
+  if (!model) return {};
+  const config = "generation_config" in value ? value.generation_config : null;
+  const level =
+    config && typeof config === "object" && "thinking_level" in config
+      ? config.thinking_level
+      : undefined;
+  return {
+    model: model.id,
+    ...(typeof level === "string" &&
+      model.supportedThinkingEfforts?.includes(level) && {
+        generation_config: { thinking_level: level },
+      }),
+  };
+}

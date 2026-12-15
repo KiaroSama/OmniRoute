@@ -1,6 +1,8 @@
 import { execFile } from "child_process";
 import { promisify } from "util";
+import { resolveManagedCliInvocation } from "@/shared/services/managedCliLaunch";
 import {
+  ensureCliLookupPaths,
   getCliToolCommandCandidates,
   getLookupEnv,
   locateCommandCandidate,
@@ -21,6 +23,7 @@ const BUNDLED_CATALOG_TIMEOUT_MS = 15_000;
 const BUNDLED_CATALOG_MAX_BUFFER = 16 * 1024 * 1024;
 
 async function runCodex(codexHome: string, args: string[], timeout: number): Promise<string> {
+  await ensureCliLookupPaths();
   const env = getLookupEnv();
   const commands = getCliToolCommandCandidates("codex");
   const hasEnvOverride = !!String(process.env.CLI_CODEX_BIN || "").trim();
@@ -29,13 +32,14 @@ async function runCodex(codexHome: string, args: string[], timeout: number): Pro
     throw new Error(`Codex CLI not available (${located.reason || "not_found"})`);
   }
 
-  // Windows .cmd/.bat wrappers require cmd.exe; arguments are fixed by the caller.
-  const { stdout } = await execFileAsync(located.commandPath, args, {
+  const invocation = resolveManagedCliInvocation(located.commandPath, args, located.managed);
+  const command = invocation?.command ?? located.commandPath;
+  const { stdout } = await execFileAsync(command, invocation?.args ?? args, {
     windowsHide: true,
     env: { ...env, CODEX_HOME: codexHome },
     timeout,
     maxBuffer: BUNDLED_CATALOG_MAX_BUFFER,
-    ...(shouldUseShellForCommand(located.commandPath) ? { shell: true } : {}),
+    ...(!invocation && shouldUseShellForCommand(command) ? { shell: true } : {}),
   });
   return String(stdout);
 }

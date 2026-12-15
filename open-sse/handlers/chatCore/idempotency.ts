@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
-import { getIdempotencyKey, checkIdempotency } from "@/lib/idempotencyLayer";
-import { getCachedSettings } from "@/lib/db/readCache";
+import {
+  getIdempotencyKey,
+  checkIdempotency,
+  messagesReplayIsPrivate,
+} from "@/lib/idempotencyLayer";
 import { calculateCost } from "@/lib/usage/costCalculator";
 import { attachOmniRouteMetaHeaders } from "@/domain/omnirouteResponseMeta";
 import type { ModelServiceTierSelection } from "../../utils/modelServiceTier.ts";
@@ -17,7 +20,6 @@ import {
 import { FORMATS } from "../../translator/formats.ts";
 import { resolveExplicitStreamAlias, resolveStreamFlag } from "../../utils/aiSdkCompat.ts";
 import { wantsProgress } from "../../utils/progressTracker.ts";
-import { isFeatureFlagEnabled } from "@/shared/utils/featureFlags";
 
 type HeadersLike = Headers | Record<string, unknown> | null | undefined;
 type IdempotencyRequest = { endpoint?: string; headers?: HeadersLike } | null | undefined;
@@ -164,17 +166,6 @@ type GeminiMessagesScope = {
   forcedConnectionId: string | null;
   pendingReply?: ReturnType<typeof watchPendingGeminiMessagesReplay>;
 };
-
-async function messagesReplayIsPrivate(): Promise<boolean> {
-  try {
-    if (isFeatureFlagEnabled("PII_RESPONSE_SANITIZATION")) return true;
-    if (process.env.CREDENTIAL_REDACTION_ENABLED === "true") return true;
-    const settings = await getCachedSettings();
-    return settings.credentialRedactionEnabled === true;
-  } catch {
-    return true;
-  }
-}
 
 function replayHeader(headers: HeadersLike, name: string): string {
   const value = headers instanceof Headers ? headers.get(name) : headers?.[name];

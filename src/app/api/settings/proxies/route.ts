@@ -8,12 +8,9 @@ import {
 } from "@/lib/api/proxyRegistryRouteHandlers";
 import { createErrorResponseFromUnknown } from "@/lib/api/errorResponse";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
-import {
-  isRelayAuthMissing,
-  isRelayProxyType,
-  redactProxySecrets,
-  relayRepairMode,
-} from "@/lib/db/proxies/mappers";
+import { redactProxySecrets } from "@/lib/db/proxies/mappers";
+import { cloudflareDeploymentInfo } from "@/lib/db/proxies/cloudflareDeployments";
+import { describeRelay } from "@/lib/db/proxies/relayNotes";
 import { getRelayProbeStats } from "@/lib/db/relayProbeStats";
 
 export async function GET(request: Request) {
@@ -24,20 +21,17 @@ export async function GET(request: Request) {
     const lookupResponse = await resolveProxyLookupResponse(searchParams, "whereUsed");
     if (lookupResponse) return lookupResponse;
 
-    // Load with secrets so we can derive relay repair state (whether a relay's
-    // auth is missing and whether it can be recovered in place vs needs a
-    // redeploy). The secrets themselves never leave the server — we redact each
-    // row before responding and only surface the derived relayInfo booleans.
+    // Keep both the credential and its encrypted representation server-side.
     const rawProxies = await listProxies({ includeSecrets: true });
+    const deployments = cloudflareDeploymentInfo();
     const items = rawProxies.items.map((p) => ({
       ...redactProxySecrets(p),
       relayInfo: {
-        isRelay: isRelayProxyType(p.type),
-        authMissing: isRelayAuthMissing(p.notes, p.type),
-        repairMode: relayRepairMode(p.notes, p.type),
+        ...describeRelay(p),
+        deployment: deployments.get(p.id),
       },
     }));
-    return Response.json({
+    const response = Response.json({
       items,
       total: rawProxies.total,
       // #5890: coarse relay health pulse for the dashboard — how many relay
@@ -46,6 +40,8 @@ export async function GET(request: Request) {
       // SOCKS5 defaults ON — see isSocks5ProxyEnabled().
       socks5Enabled: isSocks5ProxyEnabled(),
     });
+    response.headers.set("Cache-Control", "no-store");
+    return response;
   } catch (error) {
     return createErrorResponseFromUnknown(error, "Failed to load proxies");
   }

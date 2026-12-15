@@ -53,6 +53,7 @@ export interface ProviderModelsSectionProps {
     id: string;
     name?: string;
     source?: string;
+    supportsVision?: boolean;
     supportedEndpoints?: string[];
     endpointCapabilitySource?: string;
   }>;
@@ -598,7 +599,8 @@ export default function ProviderModelsSection({
                 visionOverrides.overrides[model.id] ??
                 Boolean(
                   modelMeta.customModels.find((row) => row.id === model.id)?.supportsVision ??
-                  syncedAvailableModels.find((row) => row.id === model.id)?.supportsVision
+                  syncedAvailableModels.find((row) => row.id === model.id)?.supportsVision ??
+                  model.supportsVision
                 )
               }
               visionOverride={visionOverrides.overrides[model.id]}

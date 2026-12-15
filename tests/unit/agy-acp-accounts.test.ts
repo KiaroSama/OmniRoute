@@ -18,8 +18,11 @@ process.env.AGY_CLI_ACCOUNTS_DIR = path.join(TEST_DATA_DIR, "agy-homes");
 
 const core = await import("../../src/lib/db/core.ts");
 const providersDb = await import("../../src/lib/db/providers.ts");
-const { persistAgyAcpConnection, persistAgyAcpOAuthConnection } =
+const { persistAgyAcpConnection, persistAgyAcpOAuthConnection, syncAgyAccountTier } =
   await import("../../src/lib/oauth/utils/agyAcpAccounts.ts");
+const { canServeAgyAcpModel } = await import("../../open-sse/services/agyAcpEligibility.ts");
+const { resolvePlanValue, normalizePlanTier } =
+  await import("../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.tsx");
 const { AgyAuthFileError } = await import("../../src/lib/oauth/utils/agyAuthImport.ts");
 const { homeIdOfAuth, homeOf } = await import("../../open-sse/services/agyCliPlatform.ts");
 
@@ -60,6 +63,146 @@ test("creates a connection that points at the account home and holds no token", 
   assert.equal(storedSpecific.agyHome, HOME_ID);
 });
 
+test("local onboarding reads the signed-in tier without sending a model prompt", async () => {
+  const { withTransport } = await import("./agy-acp-fake.ts");
+  await withTransport("account-tier", async ({ fake, log }) => {
+    const row = await persistAgyAcpOAuthConnection({
+      tokenData: { email: "onboarding@example.test" },
+      binary: fake.path,
+    });
+    const data = row.providerSpecificData as Record<string, unknown>;
+    assert.equal(data.agyTier, "Paid Pro");
+    assert.equal(data.agyTierId, "pro");
+    assert.equal(
+      log().some((entry) => entry.event === "prompt-parts"),
+      false
+    );
+  });
+});
+
+test("a CLI tier read updates only the home that supplied it", async () => {
+  const row = await persistAgyAcpConnection({ homeId: "bbbbaaaa", email: "tier@example.test" });
+  const id = String(row.id);
+  await syncAgyAccountTier(id, "bbbbaaaa", "Google AI Pro · Trial");
+  await syncAgyAccountTier(id, "aaaabbbb", "Google AI Ultra");
+  await syncAgyAccountTier(id, "bbbbaaaa", "Unknown");
+  const saved = await providersDb.getProviderConnectionById(id);
+  const data = saved?.providerSpecificData as Record<string, unknown>;
+  assert.equal(data.agyTier, "Google AI Pro · Trial");
+  assert.equal(data.autoSync, true);
+});
+
+test("a name-only quota refresh keeps the profile's trial ID until a paid upgrade", async () => {
+  const home = "acacacac";
+  const row = await persistAgyAcpConnection({ homeId: home, email: "trial@example.test" });
+  const id = String(row.id);
+  await providersDb.mergeConnectionProviderSpecificData(id, {
+    agyTier: "Pro",
+    agyTierId: "pro-trial",
+    agyModels: ["gemini-4-hydrogen"],
+  });
+  const read = async () => {
+    const saved = await providersDb.getProviderConnectionById(id);
+    return saved?.providerSpecificData as Record<string, unknown>;
+  };
+  await syncAgyAccountTier(id, home, "Google AI Pro");
+  const trial = await read();
+  assert.equal(trial.agyTier, "Google AI Pro");
+  assert.equal(trial.agyTierId, "pro-trial");
+  assert.equal(canServeAgyAcpModel("gemini-4-carbon", trial), false);
+  assert.equal(resolvePlanValue(null, { agyTierId: "pro-trial" }, "agy-acp"), "Pro Trial");
+  assert.equal(resolvePlanValue(null, { agyTierId: "free-tier" }, "agy-acp"), "Free");
+  for (const reported of [null, "Unknown", "Google AI Pro"]) {
+    const plan = resolvePlanValue(reported, trial, "agy-acp");
+    assert.equal(normalizePlanTier(plan, "agy-acp").label, "Pro Trial");
+  }
+
+  await syncAgyAccountTier(id, home, "Paid Pro");
+  await syncAgyAccountTier(id, home, "Google AI Pro");
+  await syncAgyAccountTier(id, home, "Google AI Pro · Trial");
+  const paid = await read();
+  assert.equal(paid.agyTier, "Paid Pro");
+  assert.equal(paid.agyTierId, undefined);
+  assert.deepEqual(paid.agyModels, ["gemini-4-hydrogen"]);
+  assert.equal(canServeAgyAcpModel("gemini-4-carbon", paid), true);
+
+  await syncAgyAccountTier(id, home, "Google AI Ultra");
+  await syncAgyAccountTier(id, home, "Paid Pro");
+  assert.equal((await read()).agyTier, "Google AI Ultra");
+  await providersDb.mergeConnectionProviderSpecificData(id, { agyTierId: "pro-trial" });
+  await syncAgyAccountTier(id, home, "Google AI Ultra");
+  assert.equal((await read()).agyTierId, undefined);
+});
+
+test("a compatible Pro ID survives an explicit paid label", async () => {
+  const home = "cececece";
+  const row = await persistAgyAcpConnection({ homeId: home, email: "paid@example.test" });
+  const id = String(row.id);
+  await providersDb.mergeConnectionProviderSpecificData(id, {
+    agyTier: "Google AI Pro",
+    agyTierId: "g1-pro-tier",
+    agyIsTrial: true,
+    agyPlanType: "trial",
+  });
+  await syncAgyAccountTier(id, home, "Paid Pro");
+  const data = (await providersDb.getProviderConnectionById(id))?.providerSpecificData;
+  assert.ok(data && typeof data === "object" && "agyTierId" in data);
+  assert.equal(data.agyTierId, "g1-pro-tier");
+  assert.equal("agyIsTrial" in data, false);
+  assert.equal("agyPlanType" in data, false);
+  assert.equal(canServeAgyAcpModel("gemini-4-neon", data), true);
+});
+
+test("a bundled refresh keeps the trial ID without restricting the bundle", async () => {
+  const home = "bcbcbcbc";
+  const row = await persistAgyAcpConnection({ homeId: home, email: "bundle@example.test" });
+  const id = String(row.id);
+  await providersDb.mergeConnectionProviderSpecificData(id, {
+    agyTier: "Google AI Pro",
+    agyTierId: "pro-trial",
+  });
+  await syncAgyAccountTier(id, home, "Bundled Trial");
+  await syncAgyAccountTier(id, home, "Google AI Pro");
+  const data = (await providersDb.getProviderConnectionById(id))?.providerSpecificData;
+  assert.ok(data && typeof data === "object" && "agyTierId" in data);
+  assert.equal(data.agyTierId, "pro-trial");
+  assert.equal(canServeAgyAcpModel("gemini-4-neon", data), true);
+  const plan = resolvePlanValue("Google AI Pro", data, "agy-acp");
+  assert.equal(normalizePlanTier(plan, "agy-acp").label, "Pro Trial");
+});
+
+test("ACP tier badges and eligibility agree on explicit evidence, without pooling offers", () => {
+  const trial = { agyTier: "Google AI Pro", agyTierId: "pro-trial" };
+  for (const [data, expected, eligible] of [
+    [trial, "trial", false],
+    [{ agyIsTrial: true }, "trial", false],
+    [{ agyIsTrial: "false" }, "pro", true],
+    [{ agyTierLabel: "Pro Trial" }, "trial", false],
+    [{ agyTier: "Paid Pro Trial" }, "trial", false],
+    [{ ...trial, agyIsTrial: false }, "pro", true],
+    [{ ...trial, agyPlanType: "paid" }, "pro", true],
+    [{ ...trial, agyTier: "Paid Pro" }, "pro", true],
+    [{ ...trial, agyTier: "Google AI Ultra" }, "ultra", true],
+    [{ agyTier: "Google AI Pro", agyTierId: "pro-bundled" }, "pro", true],
+    [{ agyTier: "Bundled Trial" }, "trial", true],
+    [{ ...trial, agyPlanType: "bundled" }, "trial", true],
+    [{ ...trial, agyTierId: "pro-paid", agyIsTrial: true }, "pro", true],
+    [{ agyTier: "Google AI Pro", agyTierId: "pro-unpaid-trial" }, "trial", false],
+  ] as const) {
+    const plan = resolvePlanValue("Google AI Pro", data, "agy-acp");
+    assert.equal(normalizePlanTier(plan, "agy-acp").key, expected);
+    assert.equal(canServeAgyAcpModel("gemini-4-neon", data), eligible);
+    assert.equal(canServeAgyAcpModel("gemini-4-neon", data, new Set(["gemini-4-hydrogen"])), false);
+  }
+  for (const [live, expected] of [
+    ["Paid Pro", "pro"],
+    ["Google AI Ultra", "ultra"],
+  ]) {
+    const plan = resolvePlanValue(live, trial, "agy-acp");
+    assert.equal(normalizePlanTier(plan, "agy-acp").key, expected);
+  }
+});
+
 test("refuses a second ACP connection for the same account", async () => {
   await assert.rejects(
     () =>
@@ -87,7 +230,11 @@ test("a fresh CLI sign-in repairs an unisolated home without creating a second r
       agyHome: "1111222233334444",
       authMethod: "acp-login",
       agyTier: "Previous plan",
-      agyTierId: "previous",
+      agyTierId: "pro-trial",
+      agyIsTrial: true,
+      agyTierLabel: "Pro Trial",
+      agyPlanType: "trial",
+      agyModels: ["gemini-4-hydrogen"],
       autoSync: false,
     },
   });
@@ -148,6 +295,10 @@ test("a fresh CLI sign-in repairs an unisolated home without creating a second r
   assert.equal(data.autoSync, false);
   assert.equal(data.agyTier, undefined);
   assert.equal(data.agyTierId, undefined);
+  assert.equal(data.agyIsTrial, undefined);
+  assert.equal(data.agyTierLabel, undefined);
+  assert.equal(data.agyPlanType, undefined);
+  assert.equal(data.agyModels, undefined);
   await assert.rejects(
     () => persistAgyAcpConnection({ email, homeId: "aaaabbbb87654321" }, "win32"),
     isAgyError("duplicate_account", 409)

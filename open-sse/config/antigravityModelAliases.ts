@@ -112,6 +112,7 @@ const ANTIGRAVITY_NON_CHAT_MODEL_IDS = new Set([
 // Non-chat models that still expose user-facing quota buckets. Keep these out of
 // chat discovery while allowing Provider Limits to surface their live quota.
 export const ANTIGRAVITY_QUOTA_VISIBLE_NON_CHAT_MODEL_IDS: ReadonlySet<string> = new Set([
+  "gemini-3-pro-image",
   "gemini-3-pro-image-preview",
   "gemini-3.1-flash-image",
 ]);

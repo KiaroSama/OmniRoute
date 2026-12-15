@@ -7,6 +7,7 @@ import {
 } from "@/lib/db/codexConnectionFences";
 import * as passive from "@omniroute/open-sse/services/tokenRefresh/passiveCodex.ts";
 import type { BaseExecutor } from "@omniroute/open-sse/executors/base";
+import { parseTokenExpiryMs } from "@omniroute/open-sse/utils/tokenExpiry.ts";
 import {
   isUnrecoverableRefreshError,
   NO_REFRESH_NEEDED,
@@ -23,6 +24,7 @@ type CredentialRefreshResult = JsonRecord & {
   refreshToken?: string;
   expiresIn?: number;
   expiresAt?: string;
+  providerSpecificData?: JsonRecord;
   copilotToken?: string;
   copilotTokenExpiresAt?: string;
 };
@@ -95,7 +97,13 @@ function buildCredentialUpdateData(
     updateData.expiresAt = refreshResult.expiresAt;
     updateData.tokenExpiresAt = refreshResult.expiresAt;
   }
-  if (refreshResult.copilotToken || refreshResult.copilotTokenExpiresAt) {
+  if (connection.provider === "google-ai-ultra-hermes" && refreshResult.providerSpecificData) {
+    // Google rotates the DPoP nonce with the credentials for this account.
+    updateData.providerSpecificData = {
+      ...connection.providerSpecificData,
+      ...refreshResult.providerSpecificData,
+    };
+  } else if (refreshResult.copilotToken || refreshResult.copilotTokenExpiresAt) {
     updateData.providerSpecificData = {
       ...(connection.providerSpecificData || {}),
       copilotToken: refreshResult.copilotToken,
@@ -126,6 +134,14 @@ function buildRefreshCredentials(connection: ProviderConnectionLike) {
   };
 }
 
+function canReuseHermesToken(connection: ProviderConnectionLike, opts: CredentialRefreshOptions) {
+  if (connection.provider !== "google-ai-ultra-hermes" || !connection.accessToken || opts.force)
+    return false;
+  // The quota fetcher retries a rejected token once. Don't consume a rotation just for lead time.
+  const expiry = parseTokenExpiryMs(connection.tokenExpiresAt || connection.expiresAt);
+  return !expiry || expiry > Date.now();
+}
+
 /** Refresh and persist credentials using a caller-supplied executor resolver. */
 export async function refreshAndUpdateCredentialsWithResolver(
   connection: ProviderConnectionLike,
@@ -135,6 +151,7 @@ export async function refreshAndUpdateCredentialsWithResolver(
   if (!shouldAttemptRotatingRefresh(connection.provider, opts.allowRotatingRefresh)) {
     return { connection, refreshed: false };
   }
+  if (canReuseHermesToken(connection, opts)) return { connection, refreshed: false };
   const fence = captureRefreshFence(connection);
   const executor = await resolveExecutor(connection.provider);
   const credentials = buildRefreshCredentials(connection);

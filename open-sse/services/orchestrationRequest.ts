@@ -4,7 +4,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { recordOrchestrationAttempt } from "./combo/decisionTrace.ts";
 import type { OrchestrationReasoning } from "./combo/orchestrationRoles.ts";
 import { OrchestrationLimitError } from "./orchestrationLimitError.ts";
-import { captureSharedAttemptUsage } from "./sharedOrchestrationDispatch.ts";
+import {
+  captureSharedAttemptUsage,
+  markSharedAttemptUsageAmbiguous,
+} from "./sharedOrchestrationDispatch.ts";
 import { withinUniversalOrchestration } from "./universalOrchestrationScope.ts";
 
 export { OrchestrationLimitError };
@@ -83,7 +86,7 @@ type ProviderAttempt = {
 type Scope = {
   budget: RequestBudget;
   phase?: OrchestrationPhase;
-  call?: { selected?: ProviderAttempt };
+  call?: { selected?: ProviderAttempt; toolLoopUsageRecorded?: boolean };
 };
 
 type ProviderScope = {
@@ -373,6 +376,22 @@ const USAGE_FIELDS = [
   "reasoning_tokens",
 ] as const;
 
+function readReportedCounts(usage: Record<string, unknown>): Record<string, number> | null {
+  const counts: Record<string, number> = {};
+  for (const key of USAGE_FIELDS) {
+    const field = usage[key];
+    if (typeof field === "number" && Number.isFinite(field) && field >= 0) counts[key] = field;
+  }
+  return Object.keys(counts).length ? counts : null;
+}
+
+/** Terminal success and failure callbacks see the loop total, even when the last leg was unmetered. */
+export function markToolLoopUsageRecorded(): void {
+  const call = requests.getStore()?.call;
+  if (call) call.toolLoopUsageRecorded = true;
+  markSharedAttemptUsageAmbiguous();
+}
+
 /** Capture within the logical call so delayed stream callbacks update its selected send. */
 export function captureOrchestrationUsage(
   response?: Response | null
@@ -381,6 +400,7 @@ export function captureOrchestrationUsage(
   let selected = scope && responseAttempt(response, scope.budget);
   const recordSharedUsage = captureSharedAttemptUsage();
   return (value, status, reportedServiceTier) => {
+    if (scope?.call?.toolLoopUsageRecorded) return;
     recordSharedUsage(value, status, reportedServiceTier);
     selected ??= scope?.call?.selected;
     if (!selected || selected.attempt.reportedUsage !== null) return;
@@ -390,12 +410,8 @@ export function captureOrchestrationUsage(
     attempt.outcome = attemptOutcome(budget.signal, status);
     if (!value || typeof value !== "object") return;
     const usage = value as Record<string, unknown>;
-    const counts: Record<string, number> = {};
-    for (const key of USAGE_FIELDS) {
-      const field = usage[key];
-      if (typeof field === "number" && Number.isFinite(field) && field >= 0) counts[key] = field;
-    }
-    if (!Object.keys(counts).length) return;
+    const counts = readReportedCounts(usage);
+    if (!counts) return;
     attempt.reportedUsage = counts;
     const pending = priceUsage(destination, usage, reportedServiceTier)
       .then((price) => {

@@ -51,6 +51,7 @@ import {
   applyPromptCacheAffinity,
   expandPromptCacheAffinityTargets,
   findSameStepIndex,
+  resolveOccupancySessionKey,
   resolvePromptCacheAffinityKey,
 } from "./promptCacheAffinity.ts";
 import {
@@ -314,7 +315,7 @@ export async function handleRoundRobinCombo({
         { code: "capability_mismatch", type: "invalid_request_error" }
       );
     }
-    return comboModelNotFoundResponse("Round-robin combo has no executable targets");
+    return comboModelNotFoundResponse("This model has no executable targets (round-robin)");
   }
 
   scheduleShadowRouting(
@@ -423,7 +424,10 @@ export async function handleRoundRobinCombo({
   );
   const rrAffinityEnabled = settings?.promptCacheAffinityEnabled !== false;
   if (rrAffinityEnabled && resolvePromptCacheAffinityKey(body)) {
-    filteredTargets = await expandPromptCacheAffinityTargets(filteredTargets);
+    filteredTargets = await expandPromptCacheAffinityTargets(
+      filteredTargets,
+      apiKeyAllowedConnections
+    );
     modelCount = filteredTargets.length;
   }
   if (disableSessionStickiness) {
@@ -443,7 +447,7 @@ export async function handleRoundRobinCombo({
     body,
     rrAffinityEnabled,
     "model",
-    relayOptions?.sessionId
+    resolveOccupancySessionKey(relayOptions)
   );
   if (rrAffinity.applied) {
     const stickyFirst = _rrSessionSticky.stuck ? _rrSessionSticky.targets[0] : null;
@@ -464,9 +468,8 @@ export async function handleRoundRobinCombo({
     rrStartIndex = startIndex % filteredTargets.length;
   }
   if (_rrSessionSticky.stuck) {
-    const stickyIdx = filteredTargets.findIndex(
-      (t) => t.connectionId === _rrSessionSticky.targets[0]?.connectionId
-    );
+    // Several models can share an account. Start at the exact eligible target.
+    const stickyIdx = filteredTargets.indexOf(_rrSessionSticky.targets[0]);
     if (stickyIdx >= 0) rrStartIndex = stickyIdx;
   }
 
@@ -1062,9 +1065,9 @@ export async function handleRoundRobinCombo({
             }
 
             // #3825: (re)record the sticky binding so the next turn re-pins (prompt-cache).
-            if (_rrSessionSticky.messageHash) {
-              const stickyConn = effectiveConnectionId || target.connectionId;
-              if (stickyConn) recordStickyBinding(_rrSessionSticky.messageHash, stickyConn);
+            const { messageHash } = _rrSessionSticky;
+            if (messageHash && effectiveConnectionId) {
+              recordStickyBinding(messageHash, effectiveConnectionId, combo.name, modelStr);
             }
 
             if (provider) {

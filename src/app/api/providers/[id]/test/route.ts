@@ -3,7 +3,11 @@ import { z } from "zod";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { getCachedProviderConnectionById } from "@/lib/db/readCache";
 import { getProviderConnectionById, updateProviderConnection } from "@/lib/db/providers";
-import { isCloudEnabled, resolveProxyForConnection } from "@/lib/db/settings";
+import {
+  isCloudEnabled,
+  resolveAssignedConnectionDecision,
+  resolveProxyForConnection,
+} from "@/lib/db/settings";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import { syncToCloud } from "@/lib/cloudSync";
 import { validateProviderApiKey } from "@/lib/providers/validation";
@@ -12,6 +16,7 @@ import { getCliRuntimeStatus } from "@/shared/services/cliRuntime";
 import { buildQoderCliNotFoundHint } from "@omniroute/open-sse/services/qoderCliResolve.ts";
 // Use the shared open-sse token refresh with built-in dedup/race-condition cache
 import { getAccessToken, isPassiveCodex } from "@omniroute/open-sse/services/tokenRefresh.ts";
+import { parseTokenExpiryMs } from "@omniroute/open-sse/utils/tokenExpiry.ts";
 import { isMuseDcaToken } from "@omniroute/open-sse/config/museCode.ts";
 import { redactVerificationUrls } from "@omniroute/open-sse/services/antigravityVerification.ts";
 import {
@@ -22,7 +27,13 @@ import { rotationGroupFor } from "@omniroute/open-sse/services/refreshSerializer
 import { saveCallLog } from "@/lib/usageDb";
 import { shouldHideLogs } from "@/lib/tokenHealthCheck";
 import { logProxyEvent } from "@/lib/proxyLogger";
-import { runWithProxyContext } from "@omniroute/open-sse/utils/proxyFetch.ts";
+import {
+  isAccountProxyLevel,
+  runWithDirectFetchContext,
+  runWithoutProxyContext,
+  runWithProxyContext,
+} from "@omniroute/open-sse/utils/proxyFetch.ts";
+import { proxyConfigToUrl } from "@omniroute/open-sse/utils/proxyDispatcher.ts";
 import {
   buildGitLabDuoProbeBody,
   buildGitLabDuoProbeHeaders,
@@ -233,7 +244,10 @@ async function refreshOAuthToken(connection: any) {
       }
       await updateProviderConnection(connection.id, update);
     });
-    return isPassiveCodex(provider) && !result?.accessToken ? null : result; // { accessToken, expiresIn, refreshToken } or null
+    return (isPassiveCodex(provider) || provider === "google-ai-ultra-hermes") &&
+      !result?.accessToken
+      ? null
+      : result;
   } catch (err) {
     console.error(
       `Error refreshing ${provider} token:`,
@@ -392,8 +406,8 @@ export async function testOAuthConnection(
 
   const fetchProbe = config.fetchProbe ?? getOAuthTestFetcher(connection);
 
-  // Check if token exists
-  if (!connection.accessToken) {
+  const hermes = connection.provider === "google-ai-ultra-hermes";
+  if (!connection.accessToken && !(hermes && connection.refreshToken)) {
     // If the refresh token is also missing on a refreshable provider,
     // this means re-authentication is needed (e.g. after refresh_token_reused)
     if (config.refreshable && !connection.refreshToken) {
@@ -423,7 +437,11 @@ export async function testOAuthConnection(
   // connection test. Under a shared Auth0 client (Codex/OpenAI) a test-time
   // refresh can cascade-invalidate sibling accounts' refresh_token families
   // (openai/codex#9648). Leave rotation to the reactive, mutex-guarded 401 path.
-  const tokenExpired = isTokenExpired(connection);
+  const tokenExpired = hermes
+    ? !accessToken ||
+      (parseTokenExpiryMs(connection.tokenExpiresAt || connection.expiresAt) || Infinity) <=
+        Date.now()
+    : isTokenExpired(connection);
   const isRotatingProvider = rotationGroupFor(connection.provider) !== null;
   if (config.refreshable && tokenExpired && connection.refreshToken && !isRotatingProvider) {
     const tokens = await refreshOAuthToken(connection);
@@ -526,6 +544,7 @@ export async function testOAuthConnection(
     // connection, not an "inconclusive" one. acceptStatuses (Codex's
     // intentional auth-ok 400) is checked first so that contract is untouched.
     if (
+      !hermes &&
       isReactive400Recoverable({
         status: res.status,
         config,
@@ -715,13 +734,11 @@ export async function testOAuthConnection(
       }
     }
 
-    // If 401/403 and we haven't tried refresh yet, only attempt refresh
-    // if the token is actually expired. This prevents corrupting valid tokens
-    // when the upstream returns transient 401/403 errors (rate-limiting, etc.).
+    // Hermes rejects revoked access tokens before expiry. Retry one 401, never a scope-only 403.
     if (
       (res.status === 401 || res.status === 403) &&
       !refreshed &&
-      isTokenExpired(connection) &&
+      (hermes ? res.status === 401 : isTokenExpired(connection)) &&
       connection.refreshToken &&
       typeof connection.refreshToken === "string"
     ) {
@@ -1021,10 +1038,25 @@ export async function testSingleConnection(
   }
   retirement.assertProviderAvailable(provider);
 
-  let proxyInfo: any = null;
+  const hermes = provider === "google-ai-ultra-hermes";
+  let proxyInfo: Awaited<ReturnType<typeof resolveAssignedConnectionDecision>> | null = null;
   try {
-    proxyInfo = await resolveProxyForConnection(connectionId);
+    proxyInfo = hermes
+      ? await resolveAssignedConnectionDecision(connectionId)
+      : await resolveProxyForConnection(connectionId);
+    if (hermes && proxyInfo.proxy && !proxyConfigToUrl(proxyInfo.proxy))
+      throw new Error("Invalid proxy");
   } catch (proxyErr: unknown) {
+    if (hermes) {
+      const error = "The assigned proxy is unavailable";
+      return {
+        valid: false,
+        skipped: true,
+        error,
+        diagnosis: makeDiagnosis("runtime_error", "local", error, "assigned_proxy_unavailable"),
+        latencyMs: 0,
+      };
+    }
     console.log(
       `[ConnectionTest] Failed to resolve proxy for ${connectionId}:`,
       toSafeMessage(proxyErr, "Proxy resolution failed")
@@ -1060,11 +1092,10 @@ export async function testSingleConnection(
     // instead. The probe spawns a local process, so it obeys the same spawn
     // gate as the API-key path (S-01): a remote caller cannot make the host run
     // the CLI.
-    // Deliberately outside runWithProxyContext: the probe is a local CLI
-    // process, and the connection's proxy belongs to OmniRoute's own egress —
-    // the CLI has its own.
+    // Reuse the selection logged below. A second lookup could rotate the proxy.
     const acpResult = await testAgyAcpConnection(connection, {
       allowLocalSpawn: options.allowLocalSpawn ?? true,
+      proxyDecision: proxyInfo,
     });
 
     if (acpResult) {
@@ -1087,9 +1118,14 @@ export async function testSingleConnection(
         testApiKeyConnection(enrichedConnection, options.allowLocalSpawn ?? true)
       );
     } else {
-      result = await runWithProxyContext(proxyInfo?.proxy || null, () =>
-        testOAuthConnection(connection)
-      );
+      const probe = () => testOAuthConnection(connection);
+      if (proxyInfo?.directBy) result = await runWithDirectFetchContext(probe);
+      else if (hermes && !proxyInfo?.proxy) result = await runWithoutProxyContext(probe);
+      else {
+        result = await runWithProxyContext(proxyInfo?.proxy || null, probe, {
+          accountPinned: hermes && isAccountProxyLevel(proxyInfo?.level),
+        });
+      }
     }
   }
 

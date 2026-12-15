@@ -5,6 +5,7 @@ import { contextCredentialFor, resolveActiveContext } from "../contexts.mjs";
 import { quoteShellArgs } from "../utils/winShellArgs.mjs";
 import { buildSafeCliLaunchEnv } from "../launch-env.mjs";
 import { claudeWindowEnv } from "../utils/claudeWindowEnv.mjs";
+import { resolvePreferredCliSpawn } from "../utils/managedCliSpawn.mjs";
 import { executePlan } from "../launch/core/execute.mjs";
 import { probeWindowsBinary as coreProbeWindowsBinary } from "../launch/core/resolve-bin.mjs";
 import { toolListHelp } from "../launch/command/options.mjs";
@@ -18,7 +19,11 @@ import { toolListHelp } from "../launch/command/options.mjs";
  */
 export function legacyProbeWindowsBinary(command) {
   const lines = coreProbeWindowsBinary(command);
-  return lines.find((line) => /\.(exe|cmd|bat|com)$/i.test(line)) || null;
+  return (
+    lines.find((line) => /\.exe$/i.test(line)) ??
+    lines.find((line) => /\.(cmd|bat|com)$/i.test(line)) ??
+    null
+  );
 }
 
 /**
@@ -217,16 +222,24 @@ export function resolveLaunchTarget(opts = {}) {
  * @param {NodeJS.Platform|string} platform
  * @param {{ probe?: (command: string) => Promise<string|null> | string | null }} [opts]
  *   injectable probe for tests (default: legacyProbeWindowsBinary, the core where.exe probe)
- * @returns {Promise<{ command: string, shell: true|undefined }>}
+ * @returns {Promise<{ command: string, shell: true|undefined, argsPrefix?: string[] }>}
  */
 export async function resolveClaudeSpawn(platform, opts = {}) {
-  if (platform !== "win32") return { command: "claude", shell: undefined };
-  const probe = opts.probe ?? legacyProbeWindowsBinary;
-  const located = await probe("claude");
-  if (located && /\.exe$/i.test(located)) {
-    return { command: located, shell: undefined };
+  return resolveLegacySpawn("claude", platform, opts);
+}
+
+export async function resolveLegacySpawn(tool, platform, opts = {}) {
+  const selected = resolvePreferredCliSpawn(tool, platform);
+  if (platform !== "win32") return selected ?? { command: tool, shell: undefined };
+  if (selected && (selected.argsPrefix || /[\\/]|\.(exe|cmd|bat|com)$/i.test(selected.command))) {
+    return selected;
   }
-  return { command: "claude.cmd", shell: true };
+  const name = selected?.command ?? tool;
+  const located = await (opts.probe ?? legacyProbeWindowsBinary)(name);
+  if (located && /\.(?:exe|com)$/i.test(located)) return { command: located, shell: undefined };
+  if (selected && !located) return selected;
+  const suffix = selected && /\.bat$/i.test(located) ? ".bat" : ".cmd";
+  return { command: name + suffix, shell: true };
 }
 
 /**
@@ -291,14 +304,14 @@ export async function runLaunchCommand(opts = {}, claudeArgs = []) {
     contextWindow,
   });
 
-  const { command, shell } = await resolveClaudeSpawn(process.platform);
+  const { command, shell, argsPrefix = [] } = await resolveClaudeSpawn(process.platform);
 
   // process.exit() is never called here: on Windows it aborted with a libuv assertion while
   // the inherited stdio handles of the exited child were still closing. Callers set exitCode.
   return await executeLegacyLaunch({
     command,
     shell,
-    args: claudeArgs,
+    args: [...argsPrefix, ...claudeArgs],
     env,
     notFoundMessage: t("launch.notFound") || "The 'claude' CLI was not found in PATH.",
     signalTimeoutMs: opts.signalTimeoutMs,

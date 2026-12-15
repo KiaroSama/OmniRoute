@@ -1,3 +1,4 @@
+import { isAstraRequest, validateAstraRequest } from "./codex/astraPolicy.ts";
 import { scopeCodexServiceTierDefault } from "../config/codexServiceTierModels.ts";
 import { getCodexRequestDefaults } from "@/lib/providers/requestDefaults";
 import { isFeatureFlagEnabled } from "@/shared/utils/featureFlags";
@@ -877,6 +878,28 @@ export class CodexExecutor extends BaseExecutor {
       };
     }
 
+    if (isAstraRequest(nextInput.model)) {
+      const selected = nextInput.credentials.astraCatalog;
+      if (selected?.status === "available" && selected.revalidate)
+        selected.status = await selected.revalidate(nextInput.credentials.connectionId);
+      const reason = validateAstraRequest(
+        nextInput,
+        isCodexAppServerRequired(nextInput.credentials),
+        getApiKeyCodexServiceTier(nextInput.credentials),
+        getCodexRequestDefaults(nextInput.credentials.providerSpecificData).reasoningEffort,
+        scopeCodexServiceTierDefault(
+          getCodexRequestDefaults(nextInput.credentials.providerSpecificData).serviceTier,
+          nextInput.model
+        )
+      );
+      if (reason)
+        return {
+          response: Response.json(buildErrorBody(400, reason), { status: 400 }),
+          url: "",
+          headers: {},
+          transformedBody: null,
+        };
+    }
     if (isCodexAppServerRequired(nextInput.credentials)) {
       // The app-server adapter does not forward service tiers. Never silently
       // ignore an API-key override (especially a cost-controlling Standard mode).
@@ -1009,7 +1032,8 @@ export class CodexExecutor extends BaseExecutor {
       true,
       nextInput.credentials
     )) as Record<string, unknown>;
-    transformedBody.model = getCodexUpstreamModel(transformedBody.model || nextInput.model);
+    // transformRequest has resolved the catalog ID. Preserve literal suffixed IDs.
+    transformedBody.model ||= getCodexUpstreamModel(nextInput.model);
     delete transformedBody.stream;
     delete transformedBody.stream_options;
 

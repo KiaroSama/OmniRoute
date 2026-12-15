@@ -14,43 +14,33 @@ import { planUsageInputPartial } from "./usageInputPartial.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const MARK = "/* fork-patch-kit */";
-const MODULES = [
-  "tokenBreakdown.mjs",
-  "cacheDiagnostics.mjs",
-  "usageLogCacheZero.mjs",
-  "diagnosticChunkPatch.mjs",
-];
+const MODULES = ["tokenBreakdown.mjs", "cacheDiagnostics.mjs"];
 
 function importFlag(name, envName) {
   return `...(env.${envName} === "0" ? [] : ["--import", new URL("../../bin/cli/runtime/${name}", import.meta.url).href]), `;
 }
 
-// Packages that ship the preload natively (3.8.56+) keep their own module pair:
-// the native preload imports the native cacheDiagnostics API, so overwriting it
-// with the kit copy breaks startup. Those packages take only the extra preload.
-function preloadsFor(nativePreload) {
-  const kitDiagnostics = nativePreload
-    ? ""
-    : importFlag("cacheDiagnostics.mjs", "OMNIROUTE_CACHE_DIAGNOSTICS");
-  return `${MARK}\n  ${kitDiagnostics}${importFlag("usageLogCacheZero.mjs", "OMNIROUTE_USAGE_LOG_CACHE_ZERO")}`;
-}
+const PRELOADS = `${MARK}\n  ${importFlag("cacheDiagnostics.mjs", "OMNIROUTE_CACHE_DIAGNOSTICS")}`;
+// Recognize the original installer block so reapplying removes obsolete imports.
+const LEGACY_PRELOADS =
+  PRELOADS +
+  importFlag("usageInputPartial.mjs", "OMNIROUTE_USAGE_INPUT_PARTIAL") +
+  importFlag("usageLogCacheZero.mjs", "OMNIROUTE_USAGE_LOG_CACHE_ZERO");
 
 function planRuntimeEnv(original) {
-  // Recognize any earlier installer block so reapplying swaps it instead of stacking.
-  const legacy = new RegExp(
-    `${MARK.replace(/[*/]/g, "\\$&")}\\n(?:\\s*\\.\\.\\.\\(env\\.[^\\n]+\\n)*\\s*`
-  );
-  const source = original.replace(legacy, "");
+  const installedBlock = [LEGACY_PRELOADS, PRELOADS].find((block) => original.includes(block));
+  const source = installedBlock ? original.replace(installedBlock, "") : original;
   const anchor =
     /(\.\.\.buildNodeHeapArgs\(env,\s*memoryLimit\),\s*)((?:\.\.\.[A-Za-z_$]+,\s*)?)(\s*serverPath\s*,?\s*\]\s*;)/g;
   if (source.includes(MARK) || [...source.matchAll(anchor)].length !== 1) {
     throw new Error("runtime-env.mjs has no unique supported launcher anchor.");
   }
-  const preloads = preloadsFor(source.includes("cacheDiagnosticsPreload.mjs"));
+  // The packaged preload imports its own runtime API. Preserve the pair and
+  // the operator's opt-in setting, even when upgrading an older installer.
+  if (source.includes("cacheDiagnosticsPreload.mjs")) return source;
   return source.replace(
     anchor,
-    (_match, leading, middle, trailing) =>
-      `${leading}${middle}${preloads}\n  ${trailing.trimStart()}`
+    (_match, leading, middle, trailing) => leading + middle + PRELOADS + trailing
   );
 }
 
@@ -78,11 +68,9 @@ function apply(installDir) {
   const runtimeEnv = planRuntimeEnv(originalEnv);
   const browserPatch =
     process.env.OMNIROUTE_USAGE_INPUT_PARTIAL === "0" ? null : planUsageInputPartial(install);
-  const modules = originalEnv.includes("cacheDiagnosticsPreload.mjs")
-    ? MODULES.filter((name) => name !== "cacheDiagnostics.mjs" && name !== "tokenBreakdown.mjs")
-    : MODULES;
-
-  for (const name of modules) copyFileSync(join(here, name), join(runtimeDir, name));
+  if (!runtimeEnv.includes("cacheDiagnosticsPreload.mjs")) {
+    for (const name of MODULES) copyFileSync(join(here, name), join(runtimeDir, name));
+  }
   if (browserPatch?.status === "ready") {
     replaceTextFile(browserPatch.file, browserPatch.original, browserPatch.source);
     console.log("Usage input hint applied to the browser asset.");

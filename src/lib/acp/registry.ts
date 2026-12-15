@@ -12,6 +12,8 @@
 
 import { execFileSync } from "child_process";
 import path from "path";
+import os from "node:os";
+import { resolvePreferredCliSpawn } from "../../../bin/cli/utils/managedCliSpawn.mjs";
 import {
   CLI_INTEGRATION_MANIFEST,
   listCliIntegrationIds,
@@ -83,6 +85,7 @@ const AGENT_DEFINITIONS: Omit<CliAgentInfo, "version" | "installed">[] = BUILT_I
 // ---------------------------------------------------------------------------
 let _cachedAgents: CliAgentInfo[] | null = null;
 let _cacheTimestamp = 0;
+let _managedCacheKey = "";
 const CACHE_TTL_MS = 60_000;
 
 /** Custom agents loaded from settings */
@@ -251,23 +254,32 @@ export function shouldUseShellForVersionProbe(
   );
 }
 
-/**
- * Detect a single agent by running its version command.
- */
+/** Only built-in launch contracts can select an operator or managed binary. */
+export function resolveAgentSpawn(id: string) {
+  if (!BUILT_IN_AGENT_IDS.includes(id)) return null;
+  const selected = resolvePreferredCliSpawn(id, os.platform());
+  if (selected?.shell) throw new Error("ACP requires a shell-free executable override");
+  return selected;
+}
+
+/** Detect a single agent by running its version command. */
 function detectAgent(
   def: Omit<CliAgentInfo, "version" | "installed">,
-  isCustom = false
+  isCustom: boolean,
+  selected: ReturnType<typeof resolveAgentSpawn> | false = null
 ): CliAgentInfo {
   let version: string | null = null;
   let installed = false;
 
   try {
     const probe = resolveVersionProbe(def.binary, def.versionCommand, isCustom);
-    if (!probe) {
-      return { ...def, version, installed, isCustom };
+    if (!probe || selected === false) return { ...def, version, installed, isCustom };
+    if (selected) {
+      probe.command = selected.command;
+      probe.args = [...(selected.argsPrefix ?? []), ...probe.args];
     }
 
-    const useShell = shouldUseShellForVersionProbe(probe.command);
+    const useShell = !selected && shouldUseShellForVersionProbe(probe.command);
     // Never put a command with whitespace or shell metacharacters on a shell command line.
     if (useShell && !isShellSafeCommand(probe.command)) {
       return { ...def, version, installed, isCustom };
@@ -297,21 +309,29 @@ function detectAgent(
  */
 export function detectInstalledAgents(): CliAgentInfo[] {
   const now = Date.now();
-  if (_cachedAgents && now - _cacheTimestamp < CACHE_TTL_MS) {
+  const selections = BUILT_IN_AGENT_IDS.map((id) => {
+    try {
+      return resolveAgentSpawn(id);
+    } catch {
+      // A bad override disables only this probe, never the rest of the inventory.
+      return false as const;
+    }
+  });
+  const managedCacheKey = JSON.stringify(selections);
+  if (
+    _cachedAgents &&
+    managedCacheKey === _managedCacheKey &&
+    now - _cacheTimestamp < CACHE_TTL_MS
+  ) {
     return _cachedAgents;
   }
 
-  // Merge built-in + custom definitions
-  const allDefs = [
-    ...AGENT_DEFINITIONS.map((d) => ({ ...d, _custom: false })),
-    ..._customAgentDefs.map((d) => ({ ...d, _custom: true })),
+  _cachedAgents = [
+    ...AGENT_DEFINITIONS.map((def, index) => detectAgent(def, false, selections[index])),
+    ..._customAgentDefs.map((def) => detectAgent(def, true)),
   ];
-
-  _cachedAgents = allDefs.map((def) => {
-    const { _custom, ...rest } = def;
-    return detectAgent(rest, _custom);
-  });
   _cacheTimestamp = now;
+  _managedCacheKey = managedCacheKey;
 
   return _cachedAgents;
 }

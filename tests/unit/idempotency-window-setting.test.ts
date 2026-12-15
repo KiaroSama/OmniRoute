@@ -21,6 +21,20 @@ test.after(() => {
   fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
 });
 
+test("Messages replay rechecks redaction before serving a cached answer", async (t) => {
+  const previous = process.env.CREDENTIAL_REDACTION_ENABLED;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CREDENTIAL_REDACTION_ENABLED;
+    else process.env.CREDENTIAL_REDACTION_ENABLED = previous;
+  });
+  process.env.CREDENTIAL_REDACTION_ENABLED = "true";
+  assert.equal(await layer.messagesReplayIsPrivate(), true);
+  delete process.env.CREDENTIAL_REDACTION_ENABLED;
+  await settings.updateSettings({ credentialRedactionEnabled: true });
+  assert.equal(await layer.messagesReplayIsPrivate(), true);
+  await settings.updateSettings({ credentialRedactionEnabled: false });
+});
+
 test("window falls back to 5000ms when the setting is unset", async () => {
   assert.equal(await layer.getIdempotencyWindowMs(), 5000);
 });

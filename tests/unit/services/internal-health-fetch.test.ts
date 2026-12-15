@@ -52,6 +52,98 @@ test("pre-spawn free-port probe bypasses patched global fetch without warnings",
   }
 });
 
+test(
+  "native health probe takes precedence over the HTTP health URL",
+  { timeout: 2000 },
+  async () => {
+    const { HealthChecker } = await import("../../../src/lib/services/healthCheck.ts");
+    let urlCalls = 0;
+    let probeCalls = 0;
+    let probeSignal: AbortSignal | undefined;
+    let reportHealthy: () => void;
+    const healthy = new Promise<void>((resolve) => {
+      reportHealthy = resolve;
+    });
+    const checker = new HealthChecker(
+      () => {
+        urlCalls++;
+        throw new Error("Native probes must not use HTTP");
+      },
+      10,
+      (health) => {
+        if (health === "healthy") reportHealthy();
+      },
+      async (signal) => {
+        probeCalls++;
+        probeSignal = signal;
+        return true;
+      }
+    );
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      checker.start();
+      await Promise.race([
+        healthy,
+        new Promise<never>((_, reject) => {
+          deadline = setTimeout(
+            () => reject(new Error("Native health probe did not complete")),
+            1000
+          );
+        }),
+      ]);
+      assert.equal(checker.getHealth(), "healthy");
+      assert.equal(probeCalls, 1);
+      assert.equal(urlCalls, 0);
+      assert.ok(probeSignal instanceof AbortSignal);
+      assert.equal(probeSignal.aborted, false);
+    } finally {
+      clearTimeout(deadline);
+      checker.stop();
+    }
+  }
+);
+
+test(
+  "stop aborts an outstanding probe and ignores its late success",
+  { timeout: 2000 },
+  async () => {
+    const { HealthChecker } = await import("../../../src/lib/services/healthCheck.ts");
+    let start!: (signal: AbortSignal) => void;
+    let finish!: (healthy: boolean) => void;
+    const started = new Promise<AbortSignal>((resolve) => {
+      start = resolve;
+    });
+    const checker = new HealthChecker(
+      () => "",
+      10,
+      () => assert.fail("A stopped probe must not publish a health change"),
+      (signal) =>
+        new Promise<boolean>((resolve) => {
+          finish = resolve;
+          start(signal);
+        })
+    );
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      checker.start();
+      const signal = await Promise.race([
+        started,
+        new Promise<never>((_, reject) => {
+          deadline = setTimeout(() => reject(new Error("Probe did not start")), 1000);
+        }),
+      ]);
+      checker.stop();
+      assert.equal(signal.aborted, true);
+      finish(true);
+      await Promise.resolve();
+      assert.equal(checker.getHealth(), "unknown");
+    } finally {
+      clearTimeout(deadline);
+      checker.stop();
+    }
+  }
+);
+
 test("periodic unhealthy probe bypasses patched global fetch and becomes unhealthy quietly", async () => {
   let patchedFetchCalls = 0;
   globalThis.fetch = (async () => {

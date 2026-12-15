@@ -20,6 +20,9 @@ const { persistAttemptLogs } = await import("../../open-sse/handlers/chatCore/at
 const { runStreamingResponse } =
   await import("../../open-sse/handlers/chatCore/streamingResponse.ts");
 const { resolveResilienceSettings } = await import("../../src/lib/resilience/settings.ts");
+const { orchestrationPricing } = await import("../../src/lib/usage/costCalculator.ts");
+const { getApiKeyCodexServiceTier } =
+  await import("../../src/lib/providers/codexApiKeyServiceMode.ts");
 
 before(() => coreDb.ensureDbInitialized());
 after(async () => {
@@ -102,6 +105,8 @@ async function fixture(provider = "antigravity") {
     noLogEnabled: undefined,
   };
   const deps = {
+    orchestrationPricing,
+    getApiKeyCodexServiceTier,
     body,
     translatedBody: body,
     currentModel: model,
@@ -267,8 +272,13 @@ test("success preserves the wire request through the existing success logging pa
 
 test("failed retry after credential refresh preserves the retry destination and response", async () => {
   const f = await fixture();
+  const tierLookups: unknown[] = [];
   const out = await runStreamingResponse({
     ...f.deps,
+    getApiKeyCodexServiceTier(credentials) {
+      tierLookups.push(credentials);
+      return null;
+    },
     executeProviderRequest: () =>
       runWithCapture(f.capture, () => f.send("expired", new Response(null, { status: 403 }))),
     getExecutionCredentials: () => f.deps.credentials,
@@ -286,6 +296,7 @@ test("failed retry after credential refresh preserves the retry destination and 
 
   assert.equal(out.response.status, 400);
   assert.equal(out.response.response.status, 400);
+  assert.deepEqual(tierLookups, [f.deps.credentials]);
   assert.match(out.response.error, /retry rejected/);
   const persisted = await persistedPipeline(f);
   assert.equal(new URL(String(persisted?.providerRequest?.url)).pathname, "/refreshed");

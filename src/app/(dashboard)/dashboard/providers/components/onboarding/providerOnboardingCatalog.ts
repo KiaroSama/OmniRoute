@@ -21,6 +21,7 @@ export type WizardProviderDefinition = {
   deprecated?: boolean;
   deprecationReason?: string;
   hiddenFromDashboard?: boolean;
+  manualSetupOnly?: boolean;
 };
 
 export type WizardProviderOption = {
@@ -39,6 +40,7 @@ export const SUPPORTED_WIZARD_OAUTH_PROVIDER_IDS = new Set([
   "codex",
   "antigravity",
   "agy",
+  "agy-acp",
   "kimi-coding",
   "github",
   "gitlab-duo",
@@ -83,7 +85,10 @@ export function getWizardApiKeyProviderOptions(): WizardProviderOption[] {
     (provider) => provider.noAuth || supportsApiKeyOnFreeProvider(provider.id)
   );
   const providers = [...Object.values(APIKEY_PROVIDERS), ...freeApiKeyProviders].filter(
-    (provider) => !(provider as WizardProviderDefinition).hiddenFromDashboard
+    (provider) => {
+      const definition = provider as WizardProviderDefinition;
+      return !definition.hiddenFromDashboard && !definition.manualSetupOnly;
+    }
   );
   return sortProviderOptions(providers.map((provider) => toProviderOption(provider, "apikey")));
 }

@@ -2280,6 +2280,10 @@ jobs:
         env:
           TEST_SHARD: ${{ matrix.shard }}/2
         run: npm run test:integration:ci
+      - name: Managed proxy runtime fixtures
+        if: matrix.shard == 1
+        timeout-minutes: 8
+        run: node scripts/test/run-managed-proxy-runtime.mjs
 
   # A PR that changes only documents or message catalogs skips the unit, Vitest and integration
   # jobs (code == 'false'), but some tests read such a file (AGENTS.md, docs/ops/OMNI_QUEUE.md,

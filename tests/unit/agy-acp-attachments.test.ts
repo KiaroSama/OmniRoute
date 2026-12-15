@@ -16,7 +16,7 @@ const link = { type: "resource_link", uri, name: "photo.jpg", mimeType: "image/j
 for (const [mimeType, type] of [
   ["image/png", "image"],
   ["audio/wav", "audio"],
-  ["application/pdf", "unsupported"],
+  ["application/zip", "unsupported"],
 ]) {
   test(`ACP renders inline ${mimeType} as ${type}`, () => {
     assert.deepEqual(render({ inlineData: { mimeType, data } }), [
@@ -24,6 +24,21 @@ for (const [mimeType, type] of [
     ]);
   });
 }
+
+test("ACP retains inline documents and nested tool-result media", () => {
+  const inlineData = { mimeType: "application/pdf", data };
+  const response = { result: "text" };
+  const parts = render({ functionResponse: { id: "doc", response, parts: [{ inlineData }] } })[0]
+    .parts;
+  assert.equal(parts[0].type, "text");
+  const attachment = parts[1];
+  assert.ok(attachment.type === "resource");
+  assert.equal(attachment.resource.blob, data);
+  assert.equal(attachment.resource.mimeType, inlineData.mimeType);
+  assert.deepEqual(render({ image_url: { url: `data:image/png;base64,${data}` } })[0].parts, [
+    { type: "image", mimeType: "image/png", data },
+  ]);
+});
 
 test("ACP keeps a URL image as a resource link", () => {
   assert.deepEqual(render({ fileData: { fileUri: uri, mimeType: "image/jpeg" } }), [

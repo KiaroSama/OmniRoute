@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { resolve } from "node:path";
 import type { McpServerHttp, StopReason } from "@agentclientprotocol/sdk";
-import { getRegisteredAgentById } from "./registry";
+import { getRegisteredAgentById, resolveAgentSpawn } from "./registry";
 import { appendCapped } from "./buffers";
 import { withDeadline } from "./deadline";
 import { buildAcpChildEnv, parseSpawnOptions, type AcpSpawnOptions } from "./launchConfig";
@@ -98,10 +98,11 @@ export class AcpManager extends EventEmitter {
       throw new TypeError("Native ACP options require a native ACP agent");
     const httpMcpServers = snapshotHttpMcpServers(nativeOptions?.httpMcpServers);
     const cwd = resolve(options.cwd || process.cwd());
-    const args = [...definition.spawnArgs];
+    const selected = resolveAgentSpawn(definition.id);
+    const args = [...(selected?.argsPrefix ?? []), ...definition.spawnArgs];
     // Antigravity requires per-session workers for HTTP MCP servers supplied by the client.
     if (definition.id === "agy" && httpMcpServers.length) args.push("--process-per-session");
-    const child = spawn(definition.binary, args, {
+    const child = spawn(selected?.command ?? definition.binary, args, {
       stdio: ["pipe", "pipe", "pipe"],
       cwd,
       env: buildAcpChildEnv(options.env),

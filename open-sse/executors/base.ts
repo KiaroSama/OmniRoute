@@ -27,6 +27,9 @@ import {
   normalizeAnthropicHeaderVariants,
   stripClaudeCodeIdentityHeaders,
   maybeAppendSkillsBeta,
+  maybeAppendInlineToolDefinitionBeta,
+  appendOfficialEndpointClientBetas,
+  isOfficialAnthropicMessagesUrl,
   syncSkillsBeta,
 } from "../config/anthropicHeaders.ts";
 import { applyContextEditingToBody } from "../config/contextEditing.ts";
@@ -245,6 +248,8 @@ export type ExecuteInput = {
   clientHeaders?: Record<string, string> | null;
   /** Caller-scoped Antigravity conversation from the authenticated router. */
   agyConversationId?: string;
+  /** Whether the caller requested generic effort before translation and defaults. */
+  agyExplicitEffort?: boolean;
   /** Response format the end client expects (e.g. "openai-responses"). Executors
    * that do their own Claude→OpenAI stream translation (GLM, zed-hosted) use
    * this to apply client-format-aware policies such as `</think>` close-marker
@@ -1633,6 +1638,16 @@ export class BaseExecutor {
         const wireIsLiveJson =
           !shouldFingerprint && !(usesClaudeCodeProtocol || this.provider === "claude");
         let serializedBody = wireIsLiveJson ? transformedBody : parseSerializedBody(bodyString);
+        // The actual wire body and endpoint determine the required beta, not
+        // the provider label. Do this after merging operator-configured headers.
+        // The client's official-only betas (#22116) follow the same endpoint test.
+        if (isOfficialAnthropicMessagesUrl(url)) {
+          maybeAppendInlineToolDefinitionBeta(finalHeaders, serializedBody);
+          appendOfficialEndpointClientBetas(
+            finalHeaders,
+            clientHeaders?.["anthropic-beta"] ?? clientHeaders?.["Anthropic-Beta"]
+          );
+        }
         // #4307 — Preserve the non-enumerable tool-name cloak/remap reverse map
         // (`_toolNameMap`, set on the live `transformedBody` by
         // remapToolNamesInRequest / cloakThirdPartyToolNames) that the JSON

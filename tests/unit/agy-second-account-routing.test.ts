@@ -344,29 +344,40 @@ test("the provider override beats the global strategy, and each pick keeps its h
   await settingsDb.updateSettings({ providerStrategies: {} });
 });
 
+async function addAcp(agyHome: string, agyTier?: string, agyTierId?: string) {
+  const row = await providersDb.createProviderConnection({
+    provider: "agy-acp",
+    authType: "none",
+    name: agyHome,
+    isActive: true,
+    testStatus: "active",
+    providerSpecificData: {
+      transport: "acp",
+      agyHome,
+      agyTier,
+      agyTierId,
+      agyStorage: "file",
+      quotaPreflightEnabled: false,
+    },
+  });
+  return String(row.id);
+}
+
 test("a dedicated ACP account choice beats session affinity and never widens its scope", async () => {
   const { selectChatCredentials } =
     await import("../../src/sse/handlers/chatCredentialSelection.ts");
-  const add = async (agyHome: string) => {
-    const row = await providersDb.createProviderConnection({
-      provider: "agy-acp",
-      authType: "none",
-      name: agyHome,
-      isActive: true,
-      testStatus: "active",
-      providerSpecificData: {
-        transport: "acp",
-        agyHome,
-        agyStorage: "file",
-        quotaPreflightEnabled: false,
-      },
-    });
-    return String(row.id);
-  };
-  const stale = await add("invalid!");
-  const missing = await add("");
-  const first = await add("aaaaaaaa");
-  const second = await add("bbbbbbbb");
+  const stale = await addAcp("invalid!");
+  const missing = await addAcp("");
+  const first = await addAcp("aaaaaaaa", "Google AI Pro · Trial");
+  const second = await addAcp("bbbbbbbb", "Google AI Pro");
+  for (const model of ["gemini-4-carbon", "gemini-4-neon-high[1m]", "claude-sonnet-5-5"]) {
+    const automatic = await getProviderCredentials("agy-acp", null, [first, second], model);
+    assert.ok(automatic && "connectionId" in automatic && automatic.connectionId === second, model);
+    const restricted = await getProviderCredentials("agy-acp", null, [first], model);
+    assert.ok(!restricted || !("connectionId" in restricted), "never widen an allowlist");
+  }
+  const sharedTrial = await getProviderCredentials("agy-acp", null, [first], "gemini-4-hydrogen");
+  assert.ok(sharedTrial && "connectionId" in sharedTrial && sharedTrial.connectionId === first);
   const eligible = await getProviderCredentials(
     "agy-acp",
     null,
@@ -419,6 +430,21 @@ test("a dedicated ACP account choice beats session affinity and never widens its
     assert.ok(auto && "connectionId" in auto && auto.connectionId === second, model);
     assert.equal(await runTurn({ ...auto }, model, variant), HOME_B);
   }
+  const broken = await addAcp("dddddddd", "Google AI Pro · Trial");
+  core
+    .getDbInstance()
+    .prepare("INSERT INTO key_value (namespace, key, value) VALUES (?, ?, ?)")
+    .run("syncedAvailableModels", `agy-acp:${broken}`, "{not-json");
+  const unsupported = await getProviderCredentials(
+    "agy-acp",
+    null,
+    [second, broken],
+    "claude-sonnet-5-5"
+  );
+  assert.ok(
+    !unsupported || !("connectionId" in unsupported),
+    "keep the intact paid catalog binding"
+  );
   const select = (
     id: string,
     allowed: string[] | null,
@@ -465,6 +491,34 @@ test("a dedicated ACP account choice beats session affinity and never widens its
     cooling && "allRateLimited" in cooling && cooling.allRateLimited,
     "the selected account is cooling down"
   );
+});
+
+test("ACP fill-first follows paid priority and failover without moving the trial", async () => {
+  await settingsDb.updateSettings({ fallbackStrategy: "fill-first", providerStrategies: {} });
+  const trial = await addAcp("eeeeeeee", "Pro", "pro-trial");
+  const pro = await addAcp("ffffffff", "Paid Pro", "pro");
+  const ultra = await addAcp("cccccccc", "Google AI Ultra", "ultra");
+  const pool = [trial, pro, ultra];
+  const { syncAgyAccountTier } = await import("../../src/lib/oauth/utils/agyAcpAccounts.ts");
+  await syncAgyAccountTier(trial, "eeeeeeee", "Google AI Pro");
+  const pick = async (model: string, excluded: string | null = null) => {
+    const selected = await getProviderCredentials("agy-acp", excluded, pool, model);
+    assert.ok(selected && "connectionId" in selected);
+    return selected.connectionId;
+  };
+  assert.equal(await pick("gemini-4-hydrogen"), trial);
+  assert.equal(await pick("gemini-4-carbon"), pro);
+  assert.equal(await pick("gemini-4-carbon", pro), ultra);
+  await providersDb.updateProviderConnection(pro, { priority: 30 });
+  await providersDb.updateProviderConnection(ultra, { priority: 20 });
+  assert.equal(await pick("gemini-4-hydrogen"), trial);
+  assert.equal(await pick("gemini-4-carbon"), ultra);
+  await providersDb.updateProviderConnection(ultra, {
+    rateLimitedUntil: new Date(Date.now() + 60_000).toISOString(),
+  });
+  assert.equal(await pick("gemini-4-carbon"), pro);
+  const exhausted = await getProviderCredentials("agy-acp", pro, pool, "gemini-4-carbon");
+  assert.ok(!exhausted || !("connectionId" in exhausted), "no fallback to an ineligible trial");
 });
 
 test("a pin keeps its account and its home across turns", async () => {

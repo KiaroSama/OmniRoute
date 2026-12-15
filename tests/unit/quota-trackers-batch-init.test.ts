@@ -36,6 +36,14 @@ test("chat route calls the batch registrar after imports, before generic", () =>
   assert.ok(generic > call, "batch registrars must run before the generic registrar");
 });
 
+test("both entry points register the monthly Hermes fetcher before the generic fallback", () => {
+  for (const entry of ["src/sse/handlers/chat.ts", "src/instrumentation-node.ts"]) {
+    const source = read(entry);
+    const monthly = source.indexOf("registerGoogleAiUltraQuotaFetcher()");
+    assert.ok(monthly >= 0 && monthly < source.indexOf("registerGenericQuotaFetchers()"), entry);
+  }
+});
+
 test("node instrumentation calls the batch registrar after the dynamic import resolves", () => {
   const source = read("src/instrumentation-node.ts");
   // contract changed by #13330: Prettier reflowed the dynamic import onto one line, so match

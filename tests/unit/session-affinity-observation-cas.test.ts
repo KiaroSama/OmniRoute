@@ -165,6 +165,57 @@ for (const obsolete of [false, true]) {
   });
 }
 
+test("a retry cannot replace a different SQLite identity with the same local id and expiry", async () => {
+  const key = "retry-rebound";
+  const observed = record(account("shared-id", "A"));
+  local.upsertShadow(key, "codex", observed);
+  const pool = [account("retry", "B")];
+  const plan = pin.planSessionAffinityConnection("codex", key, pool, 60_000);
+  assert.ok(plan);
+  const winner = {
+    ...observed,
+    accountIdentity: record(account("shared-id", "C")).accountIdentity,
+  };
+  local.upsertShadow(key, "codex", winner);
+  await plan.commitAfterRetry(pool);
+  assert.deepEqual(local.get(key, "codex", 60_000), winner);
+});
+
+test("a same-account retry cannot renew an intervening Redis winner", async () => {
+  const redis = new RedisDouble();
+  const store = inject(redis);
+  const key = "retry-reuse";
+  const pool = [account("initial", "A")];
+  redis.value = JSON.stringify(record(pool[0]));
+  const observed = await store.get(key, "codex", 60_000);
+  const plan = pin.planSessionAffinityConnection("codex", key, pool, 60_000, observed);
+  assert.ok(plan);
+  const winner = JSON.stringify(record(account("remote", "C")));
+  redis.value = winner;
+  await plan.commitAfterRetry(pool);
+  assert.equal(redis.value, winner);
+  assert.equal(redis.rejected, 1);
+  assert.equal(redis.reads, 1);
+});
+
+test("an outage during retry adoption cannot replace a newer local fallback", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const redis = new RedisDouble();
+  const store = inject(redis);
+  const key = "retry-outage";
+  const pool = [account("retry", "B")];
+  const observed = await store.get(key, "codex", 60_000);
+  const plan = pin.planSessionAffinityConnection("codex", key, pool, 60_000, observed);
+  assert.ok(plan);
+  const winner = record(account("local", "C"));
+  local.upsertShadow(key, "codex", winner);
+  t.mock.method(redis, "eval", async () => {
+    throw new Error("synthetic outage");
+  });
+  await plan.commitAfterRetry(pool);
+  assert.deepEqual(local.get(key, "codex", 60_000), winner);
+});
+
 test("ordinary obsolete replacement adopts an intervening winner without deleting it", async () => {
   const redis = new RedisDouble();
   const store = inject(redis);

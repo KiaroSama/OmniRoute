@@ -56,6 +56,39 @@ const usage = {
   },
 };
 
+test("reset-aware readings stop at the account or reset boundary", async (t) => {
+  const { fetchResetAwareQuotaWithCache } =
+    await import("../../open-sse/services/combo/quotaStrategies.ts");
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  let calls = 0;
+  const read = (agyHome: string) =>
+    fetchResetAwareQuotaWithCache({
+      provider: "agy-acp",
+      connectionId: "reset-boundaries",
+      comboName: "reset",
+      log: {},
+      connection: { requestedModel: "gemini-4-neon", providerSpecificData: { agyHome } },
+      config: { quotaCacheTtlMs: 60_000, quotaCacheMaxStaleMs: 120_000 },
+      fetcher: async () => ({
+        windows: {
+          gemini_session: {
+            percentUsed: ++calls / 10,
+            resetAt: new Date(Date.now() + 1000).toISOString(),
+          },
+        },
+      }),
+    });
+  await read("aaaabbbb");
+  await read("aaaabbbb");
+  assert.equal(calls, 1);
+  await read("ccccdddd");
+  assert.equal(calls, 2);
+  t.mock.timers.tick(1000);
+  await read("ccccdddd");
+  assert.equal(calls, 3);
+});
+
 test("reset-aware Gemini scoring ignores depleted Claude family quota", () => {
   const quota = convertUsageToQuotaInfo(usage, {
     provider: "agy",
@@ -88,6 +121,74 @@ test("opposite-family-only telemetry fails open as unknown", () => {
   assert.equal(claude, null);
   assert.equal(scoreResetAwareQuota(gemini, resolveResetAwareConfig({})).score, 0.5);
   assert.equal(scoreResetAwareQuota(claude, resolveResetAwareConfig({})).score, 0.5);
+});
+
+for (const provider of ["antigravity", "agy", "agy-acp"]) {
+  test(`${provider}: Carbon and Argon use only their own session and weekly balance`, () => {
+    const quotas = {
+      gemini_weekly: { remainingPercentage: 0, resetAt: resetAt7d },
+      claude_gpt_weekly: { remainingPercentage: 0, resetAt: resetAt7d },
+      gemini_4_argon_session: { remainingFraction: 0.9, resetAt: resetAt5h },
+      gemini_4_argon_weekly: { remainingPercentage: 95, resetAt: resetAt7d },
+    };
+    for (const requestedModel of ["gemini-4-carbon-high", "gemini-4-argon"]) {
+      const scope = { provider, requestedModel };
+      const quota = convertUsageToQuotaInfo({ quotas }, scope);
+      assert.ok(quota);
+      assert.equal(quota.percentUsed, 0.1);
+      assert.equal(quota.window5h?.resetAt, resetAt5h);
+      assert.equal(quota.window7d?.percentUsed, 0.05);
+      assert.equal(quota.window7d?.resetAt, resetAt7d);
+      assert.equal(quota.limitReached, false);
+      assert.equal(quota.windows?.gemini_weekly, undefined);
+      assert.equal(quota.windows?.claude_gpt_weekly, undefined);
+      const fallback = convertUsageToQuotaInfo(usage, scope);
+      assert.equal(fallback?.window7d?.percentUsed, 0.01);
+      assert.equal(fallback?.windows?.claude_gpt_weekly, undefined);
+    }
+  });
+
+  test(`${provider}: unrelated or unreadable windows cannot set a cutoff or a balance`, () => {
+    const scope = { provider, requestedModel: "claude-opus-4-6-thinking" };
+    const unrelated = { gemini_weekly: { remainingPercentage: 0 } };
+    const quota = convertUsageToQuotaInfo({ quotas: unrelated });
+    assert.deepEqual(preflightModule.evaluateQuotaCutoff(quota, undefined, scope), {
+      proceed: true,
+    });
+    assert.equal(
+      convertUsageToQuotaInfo({ quotas: { gemini_session: { unlimited: true } } }, scope),
+      null
+    );
+    const quotas = {
+      ...unrelated,
+      claude_gpt_session: { remainingPercentage: 0, resetAt: "2000-01-01T00:00:00Z" },
+      claude_gpt_weekly: { remainingFraction: 0.9, unlimited: true },
+    };
+    const live = convertUsageToQuotaInfo({ quotas }, scope);
+    assert.equal(live?.percentUsed, 0.1);
+    assert.equal(live?.window5h, undefined);
+    assert.equal(live?.window7d?.resetAt, null);
+    assert.equal(live?.limitReached, false);
+    for (const malformed of [
+      { remainingFraction: 90 },
+      { remainingPercentage: -1 },
+      { total: 100 },
+    ]) {
+      assert.equal(
+        convertUsageToQuotaInfo({ quotas: { claude_gpt_weekly: malformed } }, scope),
+        null
+      );
+    }
+    assert.equal(convertUsageToQuotaInfo({ quotas }, { provider, requestedModel: "custom" }), null);
+  });
+}
+
+test("a full session retains its own reset rather than an unrelated or null reset", () => {
+  const quota = convertUsageToQuotaInfo(
+    { quotas: { gemini_session: { remainingPercentage: 100, resetAt: resetAt5h } } },
+    { provider: "agy-acp", requestedModel: "gemini-4-neon" }
+  );
+  assert.equal(quota?.resetAt, resetAt5h);
 });
 
 test("Claude family excludes unknown weekly buckets", () => {
@@ -134,7 +235,10 @@ test("reset-aware fetch scope is family-wide for Antigravity and * otherwise", (
 });
 
 test("buildAutoCandidates uses the shared Antigravity fetch-scope helper", () => {
-  const combo = fs.readFileSync(new URL("../../open-sse/services/combo.ts", import.meta.url), "utf8");
+  const combo = fs.readFileSync(
+    new URL("../../open-sse/services/combo.ts", import.meta.url),
+    "utf8"
+  );
   const strategies = fs.readFileSync(
     new URL("../../open-sse/services/combo/quotaStrategies.ts", import.meta.url),
     "utf8"

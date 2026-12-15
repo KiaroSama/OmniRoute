@@ -159,7 +159,8 @@ export class RedisSessionAffinityStore implements SessionAffinityStore {
     now = Date.now(),
     ttlMs = 0,
     accountIdentity?: string,
-    observed?: SessionAccountAffinityRecord | null
+    observed?: SessionAccountAffinityRecord | null,
+    mode?: "retry"
   ): Promise<void | SessionAccountAffinityRecord | null> {
     if (!enabled(sessionKey, provider, ttlMs) || !connectionId) return;
     const key = keyFor(sessionKey, provider);
@@ -198,14 +199,19 @@ export class RedisSessionAffinityStore implements SessionAffinityStore {
         }
       },
       () => {
+        // A Redis observation cannot authorize replacing a local pin during an outage.
+        const localObservation = observed && this.observations.has(observed) ? null : observed;
         const result = this.fallback.upsert(
           sessionKey,
           provider,
           connectionId,
           now,
           ttlMs,
-          accountIdentity
+          accountIdentity,
+          localObservation,
+          mode
         );
+        if (result !== undefined) return result;
         fallbackValue = this.fallback.getSerialized(sessionKey, provider);
         return result;
       },

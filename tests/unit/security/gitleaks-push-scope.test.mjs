@@ -63,13 +63,13 @@ test("the Gitleaks push workflow visits the expected fixture commits", async (t)
   const programPath = join(root, "github-scan.py");
   writeFileSync(programPath, source[1], "utf8");
 
-  function select(head, before, defaultBranch = "main") {
+  function select(head, before, defaultBranch = "main", ref = "refs/heads/feature") {
     return spawnSync(python, ["-I", "-c", selectorHarness, programPath], {
       env,
       input: JSON.stringify([
         workspace,
         head,
-        { before, repository: { default_branch: defaultBranch } },
+        { before, ref, repository: { default_branch: defaultBranch } },
       ]),
       encoding: "utf8",
       timeout: 20_000,
@@ -88,6 +88,18 @@ test("the Gitleaks push workflow visits the expected fixture commits", async (t)
   git("switch", "-q", "--orphan", "independent");
   const independentFirst = commit("Independent root");
   const independentHead = commit("Independent change");
+
+  await t.test("a default branch push includes independent fetched history", () => {
+    const selected = select(mainHead, ancestor, "main", "refs/heads/main");
+    assert.ifError(selected.error);
+    assert.equal(selected.status, 0, selected.stderr);
+    const [suffix] = JSON.parse(selected.stdout);
+    assert.equal(suffix.trim(), "--all");
+    assert.deepEqual(
+      new Set(git("rev-list", suffix.trim()).split("\n")),
+      new Set([mainHead, ancestor, featureHead, featureFirst, independentHead, independentFirst])
+    );
+  });
 
   const cases = [
     ["ordinary push", featureHead, featureFirst, [featureHead], /pushed commit range/i],

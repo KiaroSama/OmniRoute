@@ -6,6 +6,7 @@ import path from "node:path";
 
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "omni-gemini-prefix-"));
 process.env.DATA_DIR = dataDir;
+process.env.DISABLE_SQLITE_AUTO_BACKUP = "true";
 
 const { ensureDbInitialized, getDbInstance, resetDbInstance } =
   await import("../../src/lib/db/core.ts");
@@ -52,7 +53,9 @@ before(async () => {
   await ensureDbInitialized();
 });
 
-after(() => {
+after(async () => {
+  const { closeCallLogSaves } = await import("../../src/lib/usage/callLogs.ts");
+  await closeCallLogSaves(5_000);
   resetDbInstance();
   fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
@@ -75,7 +78,7 @@ function captureExecutor(t: TestContext, provider: "gemini" | "vertex") {
   t.mock.method(
     executor,
     "execute",
-    async ({ body }: Parameters<DefaultExecutor["execute"]>[0]) => {
+    async ({ body }: Parameters<typeof DefaultExecutor.prototype.execute>[0]) => {
       sent.push(JSON.stringify(body));
       return {
         response: Response.json({
@@ -94,7 +97,7 @@ function captureExecutor(t: TestContext, provider: "gemini" | "vertex") {
 }
 
 async function dispatch(
-  provider: "gemini" | "vertex",
+  provider: "gemini" | "vertex" | "google-ai-ultra-hermes",
   session: string,
   messages: typeof history,
   geminiPromptCacheMode: "implicit" | "off" = "implicit",
@@ -106,7 +109,9 @@ async function dispatch(
     body,
     modelInfo: { provider, model },
     credentials: {
-      apiKey: "fixture-credential",
+      ...(provider === "google-ai-ultra-hermes"
+        ? { accessToken: "fixture", connectionId: "hermes-prefix" }
+        : { apiKey: "fixture-credential" }),
       projectId: "fixture-project",
       providerSpecificData: connectionOptOut ? { cache: { supportsPromptCaching: false } } : {},
     },
@@ -165,6 +170,116 @@ for (const provider of ["gemini", "vertex"] as const) {
     }
   });
 }
+
+test("implicit Hermes preserves the wire prefix when standalone LiveZone is disabled", async (t) => {
+  const provider = "google-ai-ultra-hermes";
+  const sent: { input: unknown[]; tools: unknown[]; system_instruction?: string }[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.match(String(url), /interactions:createPerUserQuota$/);
+    sent.push(JSON.parse(String(init.body)));
+    return Response.json({
+      status: "completed",
+      steps: [{ type: "model_output", content: [{ type: "text", text: answer.content }] }],
+      usage: { total_input_tokens: 4000, total_output_tokens: 2, total_tokens: 4002 },
+    });
+  });
+  await updateCompressionSettings({
+    enabled: true,
+    defaultMode: "lite",
+    autoTriggerTokens: 1,
+    liveZone: { enabled: false },
+  });
+  const turns = [{ role: "system", content: "Review only." }, ...history];
+  await dispatch(provider, "keep-hermes", structuredClone(turns));
+  await dispatch(provider, "keep-hermes", [
+    ...turns,
+    answer,
+    { role: "system", content: "New reminder" },
+    { role: "user", content: "Review." },
+  ]);
+  assert.equal(sent.length, 2);
+  const [first, second] = sent;
+  assert.ok(first.system_instruction?.includes("Review only."));
+  assert.equal(second.system_instruction, first.system_instruction);
+  assert.ok(first.tools.length > 0);
+  assert.equal(JSON.stringify(second.tools), JSON.stringify(first.tools));
+  assert.ok(second.input.length > first.input.length);
+  assert.equal(
+    JSON.stringify(second.input.slice(0, first.input.length)),
+    JSON.stringify(first.input)
+  );
+  for (const { input } of sent) {
+    const wire = JSON.stringify(input);
+    assert.ok(wire.includes(toolResultA));
+    assert.ok(wire.includes(toolResultB));
+  }
+  assert.match(JSON.stringify(second.input.slice(first.input.length)), /New reminder/);
+});
+
+test("a large Hermes stream bills inclusive input while Claude receives fresh and cached counts", async (t) => {
+  const provider = "google-ai-ultra-hermes";
+  const correlationId = "hermes-stream-receipt";
+  const { waitForCallLogSaves } = await import("../../src/lib/usage/callLogs.ts");
+  await updateCompressionSettings({ enabled: false });
+  const events = [
+    { event_type: "step.start", index: 0, step: { type: "model_output", content: [] } },
+    { event_type: "step.delta", index: 0, delta: { type: "text", text: "OK" } },
+    {
+      event_type: "interaction.completed",
+      interaction: {
+        status: "completed",
+        usage: {
+          total_input_tokens: 40_000,
+          total_cached_tokens: 38_000,
+          total_output_tokens: 2,
+          total_tokens: 40_002,
+        },
+      },
+    },
+  ];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.match(String(url), /interactions:createPerUserQuota$/);
+    assert.equal(JSON.parse(String(init.body)).stream, true);
+    return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+      headers: { "content-type": "text/event-stream" },
+    });
+  });
+  const body = {
+    model,
+    stream: true,
+    max_tokens: 128,
+    messages: [{ role: "user", content: "history ".repeat(12_000) + correlationId }],
+  };
+  const result = await handleChatCore({
+    body,
+    correlationId,
+    modelInfo: { provider, model },
+    credentials: { accessToken: "fixture", connectionId: "hermes-stream" },
+    log: { debug() {}, info() {}, warn() {}, error() {} },
+    clientRawRequest: {
+      endpoint: "/v1/messages",
+      body: structuredClone(body),
+      headers: new Headers({ accept: "text/event-stream" }),
+    },
+  } as Parameters<typeof handleChatCore>[0]);
+  assert.ok(!(result instanceof Response) && result.response?.ok);
+  const frames = (await result.response.text())
+    .split("\n")
+    .filter((line) => line.startsWith("data: {"))
+    .map((line) => JSON.parse(line.slice(6)));
+  const delta = frames.find((frame) => frame.type === "message_delta");
+  assert.equal(delta?.usage?.input_tokens, 2_000);
+  assert.equal(delta?.usage?.cache_read_input_tokens, 38_000);
+  assert.ok(await waitForCallLogSaves(5_000));
+  const row = getDbInstance()
+    .prepare(
+      `SELECT tokens_in, tokens_cache_read,
+              json_extract(context_token_counts, '$.messages') > 0 AS counted_messages
+       FROM call_logs WHERE correlation_id = ? AND provider = ? AND path = '/v1/messages'`
+    )
+    .get(correlationId, provider);
+  assert.deepEqual(row, { tokens_in: 40_000, tokens_cache_read: 38_000, counted_messages: 1 });
+});
 
 test("cache-off and a connection opt-out still allow Gemini history compression", async (t) => {
   const sent = captureExecutor(t, "gemini");

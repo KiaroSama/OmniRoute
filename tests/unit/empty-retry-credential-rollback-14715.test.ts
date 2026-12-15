@@ -190,6 +190,59 @@ test("#14914 an adopted retry replaces finalBody with the retry's captured body"
   assert.equal(result.finalBody, retryBody);
 });
 
+test("a rejected retry keeps the drained response readable on the original account", async () => {
+  const result = await runEmptyTurnRetryLoop(
+    baseDeps({
+      executeProviderRequest: async () => ({ response: new Response(null, { status: 503 }) }),
+    })
+  );
+  assert.equal(result.adopted, false);
+  assert.equal(await result.providerResponse.text(), EMPTY_TURN);
+});
+
+test("a client disconnect while selecting an account stops retry dispatch", async () => {
+  let disconnected = false;
+  let sent = false;
+  const result = await runEmptyTurnRetryLoop(
+    baseDeps({
+      isAborted: () => disconnected,
+      getProviderCredentials: async () => {
+        disconnected = true;
+        return { connectionId: "conn-retry" };
+      },
+      executeProviderRequest: async () => {
+        sent = true;
+        return { response: sseResponse(USEFUL_TURN) };
+      },
+    })
+  );
+  assert.equal(disconnected, true);
+  assert.equal(sent, false);
+  assert.equal(result.adopted, false);
+  assert.equal(await result.providerResponse.text(), EMPTY_TURN);
+});
+
+test("a late retry after client disconnect is discarded, not adopted", async () => {
+  let disconnected = false;
+  const retry = sseResponse(USEFUL_TURN);
+  const cancels = spyBodyCancels(retry);
+  const credentials = { connectionId: "conn-original" };
+  const result = await runEmptyTurnRetryLoop(
+    baseDeps({
+      credentials,
+      isAborted: () => disconnected,
+      executeProviderRequest: async () => {
+        disconnected = true;
+        return { response: retry };
+      },
+    })
+  );
+  assert.equal(cancels.count, 1);
+  assert.equal(result.adopted, false);
+  assert.equal(credentials.connectionId, "conn-original");
+  assert.equal(await result.providerResponse.text(), EMPTY_TURN);
+});
+
 test("#14914 a second retry cancels the previously adopted retry, not the original again", async () => {
   const original = sseResponse(EMPTY_TURN);
   const firstRetry = sseResponse(EMPTY_TURN);

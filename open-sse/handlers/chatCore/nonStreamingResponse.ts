@@ -1,4 +1,3 @@
-import { markSharedAttemptUsageAmbiguous } from "../../services/sharedOrchestrationDispatch.ts";
 import { captureOrchestrationUsage } from "../../services/orchestrationRequest.ts";
 import type { HttpAttemptSelection } from "../../utils/providerHttpAttempts.ts";
 /**
@@ -11,6 +10,7 @@ import { isUnpricedMeteredCost, meteredBudgetCost } from "@/lib/usage/meteredBud
 import { isRegisteredFeatureFlagEnabled } from "../../utils/registeredFeatureFlag.ts";
 import { readCpaAuthIndex, toFailureUsageAggregate } from "./failureUsage.ts";
 import { recordNonStreamingKeyUsage } from "./nonStreamingUsageStats.ts";
+import { processingRequest } from "./providerRequestRegistration.ts";
 import {
   emitFamilyFallbackFailureEvent,
   resolveFamilyFallbackBillingModel,
@@ -757,7 +757,6 @@ export async function runNonStreamingResponse(deps: NonStreamingDeps) {
     // so no cast is involved.
     let okLeg: NonStreamingProviderLegResult & { kind: "ok" } = legResult;
     if (loopApply.kind === "ok") {
-      markSharedAttemptUsageAmbiguous();
       toolLoopRan = true;
       toolLoopUsage = loopApply.usage;
       okLeg = loopApply.leg;
@@ -877,7 +876,7 @@ export async function runNonStreamingResponse(deps: NonStreamingDeps) {
       skillRequestId,
       log,
     });
-    const recordRoleUsage = captureOrchestrationUsage(okLeg.upstreamResponse);
+    const recordRoleUsage = toolLoopRan ? null : captureOrchestrationUsage(okLeg.upstreamResponse);
     const recordSuccessUsage = () => {
       appendRequestLog({
         model: billingModel,
@@ -886,7 +885,7 @@ export async function runNonStreamingResponse(deps: NonStreamingDeps) {
         tokens: usage,
         status: "200 OK",
       }).catch(() => {});
-      recordRoleUsage(isEstimatedUsage(usage) ? null : usage, 200, reportedServiceTier);
+      recordRoleUsage?.(isEstimatedUsage(usage) ? null : usage, 200, reportedServiceTier);
       recordNonStreamingUsageStats(usage, {
         traceEnabled,
         provider,
@@ -1257,6 +1256,11 @@ export async function runNonStreamingResponse(deps: NonStreamingDeps) {
       buyerCostMicro: okLeg.buyerCostMicro,
       responseBody,
       providerRequest: finalBody || translatedBody,
+      contextRequest: processingRequest(
+        provider,
+        finalBody,
+        okLeg.providerRequest ?? translatedBody
+      ),
       providerResponse: looksLikeSSE
         ? {
             _streamed: true,
@@ -1291,6 +1295,7 @@ export async function runNonStreamingResponse(deps: NonStreamingDeps) {
     });
     const responseHeaders = buildNonStreamingResponseHeaders({
       provider,
+      providerHeaders: providerResponse.headers,
       model: responseModel,
       contextWindow: getSourcedTokenLimit(provider, currentModel),
       startTime,

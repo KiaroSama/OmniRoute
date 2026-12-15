@@ -162,6 +162,18 @@ export const COLLECTORS = [
       "playwright.config.ts": 'testDir: "./tests/e2e"',
     },
   },
+  ...["deletion-dispatch.test.ts", "managedProxy*.test.ts", "managedProxy*.test.tsx"].map(
+    (file) => ({
+      glob: `tests/integration/managed-proxy/${file}`,
+      sources: ["scripts/test/run-managed-proxy-runtime.mjs", ".github/workflows/ci.yml"],
+      anchors: {
+        "scripts/test/run-managed-proxy-runtime.mjs": file.includes("*")
+          ? "tests/integration/managed-proxy"
+          : `tests/integration/managed-proxy/${file}`,
+        ".github/workflows/ci.yml": "run: node scripts/test/run-managed-proxy-runtime.mjs",
+      },
+    })
+  ),
   // Runners custom — test:ecosystem / test:protocols:e2e (spawnam vitest com o arquivo)
   { glob: "tests/e2e/ecosystem.test.ts", sources: ["scripts/dev/run-ecosystem-tests.mjs"] },
   {

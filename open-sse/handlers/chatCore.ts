@@ -23,7 +23,11 @@ import type {
 import { finalizeTranslatedRequest } from "./chatCore/translatedRequestFinalize.ts";
 import { isPassiveCodex, adoptPassiveCodex } from "../services/tokenRefresh/passiveCodex.ts";
 import { isAntigravityRequestRefusal } from "../services/antigravity429Guard.ts";
-import { enforceResponsesToolHistory } from "../translator/helpers/responsesToolHistory.ts";
+import { isAgyNativeOrchestratorUnavailable } from "../services/agyNativeOrchestrator.ts";
+import {
+  enforceResponsesToolHistory,
+  isHermesTransport,
+} from "../translator/helpers/responsesToolHistory.ts";
 import {
   injectMemoryAndSkills,
   mergeInjectedFallbackOwnerNames,
@@ -37,6 +41,7 @@ import {
 } from "./chatCore/openAICompatibleTools.ts";
 import {
   buildFailureUsageRecord,
+  reportedFailureUsage,
   readCpaAuthIndex,
   type FailureUsageAggregate,
 } from "./chatCore/failureUsage.ts";
@@ -66,7 +71,11 @@ import {
   acquireTurnExecutionWithWait,
   createTurnInProgressResult,
 } from "./chatCore/turnExecutionGuard.ts";
-import { checkSemanticCache, isSemanticCacheEnabled } from "./chatCore/semanticCache.ts";
+import {
+  checkSemanticCache,
+  isSemanticCacheEnabled,
+  scopeCodexCache,
+} from "./chatCore/semanticCache.ts";
 import { checkLifecycle, resolveLifecycle } from "./chatCore/modelLifecyclePolicy.ts";
 import {
   shouldDefaultAllowClassifier,
@@ -133,7 +142,11 @@ import {
   resolveRequestMemoryOwnerId,
   runMemoryExtractionGate,
 } from "./chatCore/memoryExtraction.ts";
-import { checkResourcePressureGuard } from "../utils/resourcePressure.ts";
+import { resolveRequestPriorityClass } from "../utils/requestPriority.ts";
+import {
+  checkResourcePressureGuard,
+  recordBackgroundPressureShed,
+} from "../utils/resourcePressure.ts";
 import { normalizeHeaders } from "../utils/headers.ts";
 import { resolveChatCoreRequestFormat } from "./chatCore/requestFormat.ts";
 import { getRegisteredDotHooshModelResolver } from "../utils/registeredDotHooshModelResolver.ts";
@@ -332,10 +345,12 @@ import {
 } from "@/lib/guardrails/videoBridgeSnapshotRedaction";
 import {
   isImplicitGeminiCacheTarget,
-  isOpenCodeLane,
   normalizeGeminiPromptCacheMode,
   shouldPreserveCacheControl,
   clientSentHonoredCacheControl,
+  claimCacheControlDropWarning,
+  countCacheControlMarkers,
+  providerHonorsOpenAIFormatCacheControl,
   resolveConnectionCacheOverride,
 } from "../utils/cacheControlPolicy.ts";
 import { getCachedSettings } from "@/lib/db/readCache";
@@ -348,10 +363,12 @@ import {
 } from "@/lib/providers/codexApiKeyServiceMode";
 import { applyCodexGlobalFastServiceTier } from "@/lib/providers/codexFastTier";
 import { agyConversationScope } from "../services/agyTransport.ts";
+import { readBodyReasoningEffort } from "../executors/base/reasoningEffort.ts";
 import { buildUpstreamHeadersForExecute as buildUpstreamHeadersForExecuteFor } from "./chatCore/upstreamExecuteHeaders.ts";
 import {
   applyModelReasoningEffort,
   applyModelServiceTier,
+  getCodexRequestDefaults,
   resolveEffectiveServiceTier as resolveEffectiveServiceTierFor,
   resolveReportedServiceTier as resolveReportedServiceTierFor,
   selectModelServiceTier,
@@ -396,8 +413,7 @@ import type {
 } from "../services/compression/types.ts";
 import {
   detectCachingContext,
-  mustKeepAutomaticPrefixHistoryVerbatim,
-  mustKeepOpenCodeHistoryVerbatim,
+  resolveLiveZonePolicy,
   type CachingDetectionContext,
 } from "../services/compression/cachingAware.ts";
 import { runLiveZoneCompression } from "./chatCore/liveZoneCompression.ts";
@@ -438,6 +454,17 @@ import { incrementTokenUsage, isTpmExhausted } from "../services/geminiRateLimit
  * the whole destructure to a typed object.
  */
 type VideoBridgeLogParam = { observed: boolean; redaction: VideoBridgeLogRedactionEntry[] } | null;
+
+function checkDirectChatPressure() {
+  try {
+    const priority = resolveRequestPriorityClass();
+    const guard = checkResourcePressureGuard(priority);
+    if (guard && priority === "background") recordBackgroundPressureShed();
+    return guard;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Core chat handler - shared between SSE and Worker
@@ -612,6 +639,7 @@ async function handleChatCoreInner({
   requestUpstreamStartTimeoutMs = undefined,
   forcedConnectionId = null, // #14116: caller's pinned/requested connection, vs credentials.connectionId below
   allowedConnections = null, // routing allowlist; in-request account rotation must stay inside it
+  excludedConnectionIds = undefined,
   previousResponseResumed = undefined, // rehydrated-continuation flag from chat.ts; noted below, no semantics.
 }) {
   delete (body as Record<string, unknown>)._omniroutePreviousResponseResumed;
@@ -628,6 +656,15 @@ async function handleChatCoreInner({
     modelServiceTier?: ModelServiceTierSelection;
   };
   let { provider, model, extendedContext } = modelInfo;
+  const agyExplicitEffort =
+    provider === "agy-acp" || provider === "agy" || provider === "antigravity"
+      ? Boolean(
+          readBodyReasoningEffort(body) ||
+          resolvedThinkingEffort ||
+          body?.generationConfig?.thinkingConfig ||
+          body?.request?.generationConfig?.thinkingConfig
+        )
+      : undefined;
   const getExecutorClientHeaders = () =>
     buildExecutorClientHeaders(clientRawRequest?.headers, userAgent, { provider, body });
   // Keep the selected rule across format conversion, retries and refreshed credentials.
@@ -657,14 +694,8 @@ async function handleChatCoreInner({
     getCanonicalLockProvider(String(provider)),
     resilienceSettings
   );
-  if (!skipResourcePressureGuard) {
-    try {
-      const pressureGuard = checkResourcePressureGuard();
-      if (pressureGuard) return pressureGuard;
-    } catch {
-      /* fail open */
-    }
-  }
+  const pressureGuard = skipResourcePressureGuard ? null : checkDirectChatPressure();
+  if (pressureGuard) return pressureGuard;
   // Per-request model-routing metadata (first extracted slice of the request-setup phase).
   const { apiFormat, customModelTargetFormat, requestedModel } = resolveChatCoreRequestSetup(
     modelInfo,
@@ -769,7 +800,7 @@ async function handleChatCoreInner({
     aggregate?: FailureUsageAggregate | null,
     servedModel?: string
   ) => {
-    recordFailedRoleUsage(aggregate, statusCode);
+    recordFailedRoleUsage(reportedFailureUsage(aggregate), statusCode);
     saveRequestUsage(
       buildFailureUsageRecord({
         provider,
@@ -1081,10 +1112,10 @@ async function handleChatCoreInner({
   const pendingRequestId =
     trackPendingRequest(model, provider, pendingConnId, true, {
       clientEndpoint: clientRawRequest?.endpoint || "/v1/chat/completions",
-      clientRequest: upstreamOnlyBody
+      clientRequest: noLogEnabled
         ? upstreamOnlyPendingPayload()
         : redactPendingBody(clientRawRequest?.body ?? body, videoBridgeObserved),
-      providerRequest: initialPendingBody(body, effectiveModel, videoBridgeObserved, upstreamOnlyBody),
+      providerRequest: initialPendingBody(body, effectiveModel, videoBridgeObserved, noLogEnabled),
       stage: "registered",
       correlationId,
       sessionTag: resolveCallLogSessionTag(launchSessionTag, conversationId, null),
@@ -1424,6 +1455,7 @@ async function handleChatCoreInner({
   // A fallback can have its own defaults, and the existing cache keys do not cover
   // all of these parameters. Keep requests for this provider out of response reuse.
   const semanticCacheEnabled =
+    (provider !== "codex" || !!pendingConnId) &&
     !orchestrationTurn &&
     !agentProfile &&
     modelRequestDefaultsById.size === 0 &&
@@ -1445,7 +1477,7 @@ async function handleChatCoreInner({
     provider,
     connectionId: pendingConnId,
     videoTranscriptSensitive: videoBridgeObserved,
-    upstreamOnly: upstreamOnlyBody,
+    upstreamOnly: noLogEnabled,
   };
   const providerRequestCapture = createPreparedRequestLogger(reqLogger, pendingScope);
   providerRequestCapture.diagnosticsOptOut = noLogEnabled;
@@ -1493,7 +1525,17 @@ async function handleChatCoreInner({
   // cache store path runs at Phase 9.1 (non-streaming) / Phase 9.2 (streaming).
   // Without this snapshot, the write-time signature differs from the read-time
   // one, producing 0% hit rate. (#cache-signature-asymmetry)
-  const bodyForCacheWrite = body;
+  const bodyForCacheWrite = provider === "codex" && semanticCacheEnabled
+    ? scopeCodexCache(body, {
+        connection: pendingConnId,
+        project: credentials?.projectId,
+        workspace: credentials?.providerSpecificData?.workspaceId,
+        account: credentials?.providerSpecificData?.accountId,
+        defaults: getCodexRequestDefaults(credentials?.providerSpecificData),
+        originModel, resolvedThinkingEffort, defaultThinkingEffort,
+        tier: effectiveServiceTier,
+      })
+    : body;
 
   // ── Phase 9.1: Semantic cache check (temp=0, any streaming mode) ──
   const semanticCacheLookup = {
@@ -1549,11 +1591,14 @@ async function handleChatCoreInner({
     sourceFormat,
     body: body as Record<string, unknown>,
   });
+  const connectionCacheOverride = resolveConnectionCacheOverride(credentials?.providerSpecificData);
   const injectionResult = await injectMemoryAndSkills({
     body,
     memoryOwnerId,
     provider,
     effectiveModel,
+    geminiPromptCacheMode: isScopedGeminiCacheTarget ? geminiPromptCacheMode : null,
+    connectionCacheOverride,
     sourceFormat,
     targetFormat,
     backgroundReason,
@@ -1622,11 +1667,12 @@ async function handleChatCoreInner({
       ? { limit: dotHooshModel.contextWindow, specific: true }
       : resolveTokenLimit(provider, effectiveModel);
   let contextLimit = ownTokenLimit.limit;
-  // False when `contextLimit` is only a passthrough provider's unsourced default for a model it
-  // has no data for (resolveTokenLimit().placeholder): the upstream may serve a far larger window,
-  // so the number must neither reject the request nor trigger compaction. An explicit
+  // False for an unsourced contextLimit: a passthrough placeholder for a model without data
+  // (resolveTokenLimit().placeholder), or the step 5 generic default (specific: false) for an
+  // unregistered provider and a model with no known family. The upstream may serve a much larger
+  // window, so enforcing this number could wrongly reject or compact the request. An explicit
   // max_input_tokens cap (effectiveInputCap) and a combo's own context_length stay enforced.
-  let contextLimitEnforced = !ownTokenLimit.placeholder;
+  let contextLimitEnforced = ownTokenLimit.specific;
   const contextWindowChecksDisabled = areContextWindowChecksDisabled();
   const effectiveInputCap = contextWindowChecksDisabled
     ? null
@@ -1841,9 +1887,6 @@ async function handleChatCoreInner({
         apiKeyInfo?.compressionEngines,
         compressionHeader
       );
-      const connectionCacheOverride = resolveConnectionCacheOverride(
-        credentials?.providerSpecificData
-      );
       const cacheCtx: CachingDetectionContext = {
         provider,
         targetFormat,
@@ -2023,14 +2066,11 @@ async function handleChatCoreInner({
         // even if the operator disabled preserveSystemPrompt — honors the cache-aware flag
         // that selectCompressionStrategy can only partially apply via the mode string.
         const compressionConfig = resolveCacheAwareConfig(config, compressionInputBody, cacheCtx);
-        // #18787 keeps the upstream cacheable prefix untouched for an automatic
-        // prefix and for an opencode transcript until a live-zone baseline exists.
-        const preserveRawPrefixOnMiss =
-          mustKeepAutomaticPrefixHistoryVerbatim(compressionInputBody, cacheCtx) ||
-          mustKeepOpenCodeHistoryVerbatim(compressionInputBody, cacheCtx);
-        const useLiveZone =
-          compressionConfig.liveZone?.enabled === true ||
-          (preserveRawPrefixOnMiss && isOpenCodeLane(provider));
+        const { useLiveZone, preserveRawPrefixOnMiss } = resolveLiveZonePolicy(
+          compressionInputBody,
+          cacheCtx,
+          compressionConfig.liveZone?.enabled === true
+        );
         const compressionPrincipalId = apiKeyInfo?.id ? String(apiKeyInfo.id) : undefined;
         const compressionOptions = {
           model: effectiveModel,
@@ -2301,7 +2341,8 @@ async function handleChatCoreInner({
           comboContextLength,
         });
         contextLimit = resolved.limit;
-        contextLimitEnforced = !resolved.placeholder;
+        // "fallback" is the generic default when the target and siblings lack a sourced window.
+        contextLimitEnforced = !resolved.placeholder && resolved.source !== "fallback";
         log?.info?.(
           "CONTEXT",
           `Combo context limit: ${resolved.limit} (source=${resolved.source})`
@@ -2609,7 +2650,6 @@ async function handleChatCoreInner({
   // Determine if we should preserve client-side cache_control headers
   // Fetch settings from DB to get user preference
   const cacheControlMode = await getCacheControlSettings().catch(() => "auto" as const);
-  const connectionCacheOverride = resolveConnectionCacheOverride(credentials?.providerSpecificData);
   const preserveCacheControl = shouldPreserveCacheControl({
     userAgent,
     isCombo,
@@ -2628,6 +2668,14 @@ async function handleChatCoreInner({
       `Preserving client cache_control (client=${userAgent?.substring(0, 20)}, combo=${isCombo}, strategy=${comboStrategy}, provider=${provider})`
     );
   }
+
+  const stripsOpenAIFormatCacheControl =
+    targetFormat === FORMATS.OPENAI &&
+    !providerHonorsOpenAIFormatCacheControl(provider, connectionCacheOverride, model);
+  const clientCacheControlCount =
+    log?.warn && (!preserveCacheControl || stripsOpenAIFormatCacheControl)
+      ? countCacheControlMarkers(body)
+      : 0;
 
   // extractSystemMessagesToBody + normalizeClaudeUpstreamMessages extracted to
   // chatCore/claudeUpstreamMessages.ts (#3501); bind `log` once so the call sites stay byte-identical.
@@ -2654,7 +2702,12 @@ async function handleChatCoreInner({
     sourceFormat
   );
   try {
-    if (sourceFormat === FORMATS.OPENAI_RESPONSES) {
+    // These transports validate mixed typed and role-based items together in translateRequest.
+    if (
+      sourceFormat === FORMATS.OPENAI_RESPONSES &&
+      !(provider === "agy-acp" && targetFormat === FORMATS.ANTIGRAVITY) &&
+      !(isHermesTransport(provider) && targetFormat === FORMATS.OPENAI)
+    ) {
       enforceResponsesToolHistory(body as Record<string, unknown>);
     }
     if (nativeResponsesPassthrough) {
@@ -2825,6 +2878,20 @@ async function handleChatCoreInner({
     });
     trackPendingRequest(model, provider, pendingConnId, false, undefined, pendingRequestOwner ?? pendingRequestId);
     return result;
+  }
+
+  if (clientCacheControlCount > 0) {
+    // On the regular Claude translation path, managed breakpoints replace client markers.
+    const usesManagedClaudeMarkers =
+      targetFormat === FORMATS.CLAUDE && !isClaudePassthrough && !isClaudeCodeCompatible;
+    const preservedCount = usesManagedClaudeMarkers ? 0 : countCacheControlMarkers(translatedBody);
+    const droppedCount = clientCacheControlCount - preservedCount;
+    if (droppedCount > 0 && claimCacheControlDropWarning(`${provider}/${effectiveModel}`)) {
+      log?.warn?.(
+        "CACHE",
+        `Stripped ${droppedCount} client cache_control markers for ${provider}/${effectiveModel}. For upstreams that accept OpenAI-format markers, set providerSpecificData.cache.cacheControlPassthrough="openai-format" and enable client cache preservation.`
+      );
+    }
   }
 
   // The latest OmniGlyph release has protocol-native OpenAI transforms. Run
@@ -3087,6 +3154,7 @@ async function handleChatCoreInner({
 
   const dedupRequestBody: Record<string, unknown> = {
     ...(preparedAttempt?.body ?? translatedBody),
+    ...(provider === "codex" ? { service_tier: effectiveServiceTier } : {}),
     model: `${provider}/${model}`,
     stream,
   };
@@ -3126,6 +3194,7 @@ async function handleChatCoreInner({
     getApiKeyCodexServiceTier,
     agentGoalPolicy,
     agyConversationId: agyConversationScope(provider, apiKeyInfo?.id, antigravitySessionKey),
+    agyExplicitEffort,
     assertManagedLeaseFence,
     buildUpstreamHeadersForExecute,
     clientResponseFormat,
@@ -3385,7 +3454,9 @@ async function handleChatCoreInner({
           lastErrorType: "unauthorized",
           errorCode: "401",
         },
-        "production"
+        "production",
+        // A live request parked the account: its connection.auth_failed event is a request-stage one.
+        { stage: "request", status: 401, code }
       );
       log?.warn?.(
         "TOKEN",
@@ -3439,7 +3510,7 @@ async function handleChatCoreInner({
     targetModel: string;
   }) => {
     const code = (upstreamErrorBody as { error?: { code?: unknown } } | null)?.error?.code;
-    if (isAntigravityRequestRefusal(provider, statusCode, code)) return;
+    if (isAgyNativeOrchestratorUnavailable(provider, code) || isAntigravityRequestRefusal(provider, statusCode, code)) return;
 
     let errorType = classifyProviderError(statusCode, message, provider, upstreamErrorBody);
     if (statusCode === 429 && isModelScope()) {
@@ -3812,6 +3883,8 @@ async function handleChatCoreInner({
   if (stream) {
     const streamingOutcome = await runStreamingResponse({
       cachePrincipalId,
+      orchestrationPricing,
+      getApiKeyCodexServiceTier,
       reportSignatureFailure,
       apiKeyInfo,
       allowedConnections,
@@ -4059,6 +4132,10 @@ async function handleChatCoreInner({
     agentGoalPolicy,
     modelInfo,
     forcedConnectionId,
+    allowedConnections,
+    excludedConnectionIds,
+    comboName,
+    sessionAffinityKey,
     apiKeyInfo,
     attachCompressionUsageReceiptAfterAnalytics,
     body,

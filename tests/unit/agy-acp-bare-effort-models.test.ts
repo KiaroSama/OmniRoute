@@ -161,3 +161,48 @@ test("an id the account never had lists what the account does offer", async () =
   assert.equal(resolved.errorType, "model_not_found");
   assert.match(resolved.errorMessage, /only offers: gemini-4-hydrogen-high/);
 });
+
+test("all five bare effort selectors resolve against their own registered live tiers", async () => {
+  const selectors = [
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+  ];
+  await seedLiveCatalog(selectors.map((id) => `${id}-high`));
+  for (const id of selectors) {
+    const resolved = await getModelInfo(`agy-acp/${id}`);
+    assert.equal(resolved.errorType, undefined, JSON.stringify(resolved));
+    assert.equal(resolved.model, id);
+  }
+});
+
+test("an unregistered tier cannot enable a bare effort selector", async () => {
+  await seedLiveCatalog(["gemini-4-carbon-xhigh"]);
+  const resolved = await getModelInfo("agy-acp/gemini-4-carbon");
+  assert.equal(resolved.errorType, "model_not_found");
+});
+
+test("an active ACP transport remains eligible alone and after the first declared sibling", async () => {
+  const model = "gemini-4-neon-high";
+  await seedLiveCatalog([model]);
+  const { getModelInfoCore } = await import("../../open-sse/services/model.ts");
+  const { invalidateDbCache } = await import("../../src/lib/db/readCache.ts");
+  invalidateDbCache("connections");
+  assert.equal((await getModelInfoCore(model, null)).provider, PROVIDER);
+
+  const now = new Date().toISOString();
+  core
+    .getDbInstance()
+    .prepare(
+      `INSERT INTO provider_connections (id, provider, is_active, created_at, updated_at)
+     VALUES (?, ?, 1, ?, ?)`
+    )
+    .run("primary", "antigravity", now, now);
+  invalidateDbCache("connections");
+  const both = await getModelInfoCore(model, null);
+  assert.equal(both.provider, "antigravity");
+  assert.deepEqual((both as Record<string, unknown>).failoverTargets, [`${PROVIDER}/${model}`]);
+  assert.equal((await getModelInfoCore(`${PROVIDER}/${model}`, null)).provider, PROVIDER);
+});

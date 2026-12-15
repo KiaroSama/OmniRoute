@@ -1,4 +1,5 @@
 import {
+  ANTIGRAVITY_QUOTA_VISIBLE_NON_CHAT_MODEL_IDS,
   isUserCallableAntigravityModelId,
   toClientAntigravityModelId,
 } from "@omniroute/open-sse/config/antigravityModelAliases.ts";
@@ -17,6 +18,7 @@ export function isRecord(value: unknown): value is JsonRecord {
 const ANTIGRAVITY_FAMILY_QUOTA_KEYS = new Set([
   "gemini_session",
   "gemini_weekly",
+  "gemini_4_argon_session",
   "claude_gpt_session",
   "claude_gpt_weekly",
 ]);
@@ -38,7 +40,12 @@ export function isUsageQuotaKeyAllowed(
   if (provider !== "antigravity" && provider !== "agy" && provider !== "agy-acp") return true;
   if (ANTIGRAVITY_FAMILY_QUOTA_KEYS.has(quotaKey)) return true;
   if (liveModelIds?.has(quotaKey)) return true;
-  if (provider === "antigravity") return isUserCallableAntigravityModelId(quotaKey);
+  if (provider === "antigravity") {
+    return (
+      isUserCallableAntigravityModelId(quotaKey) ||
+      ANTIGRAVITY_QUOTA_VISIBLE_NON_CHAT_MODEL_IDS.has(quotaKey)
+    );
+  }
   return isUserVisibleAgyQuotaModelId(quotaKey);
 }
 
@@ -80,13 +87,14 @@ export function normalizeUsageQuotasForProvider(
       continue;
     }
 
+    if (normalizedKey !== quotaKey) changed = true;
     const existing = normalized[normalizedKey];
     if (existing && isRecord(existing) && isRecord(quota)) {
       const existingSource = String(existing.quotaSource ?? "");
       const nextSource = String(quota.quotaSource ?? "");
       const sourceRank: Record<string, number> = {
         fetchAvailableModels: 0,
-        localUsageHistory: 1,
+        localUsageHistory: -1,
         retrieveUserQuota: 2,
         // The CLI is the account's own reading on the ACP transport; it must
         // never be displaced by a catalog-derived `fetchAvailableModels` value
@@ -99,7 +107,6 @@ export function normalizeUsageQuotasForProvider(
     }
 
     normalized[normalizedKey] = quota as JsonRecord;
-    if (normalizedKey !== quotaKey) changed = true;
   }
 
   return changed ? normalized : quotas;
@@ -110,7 +117,7 @@ export function sanitizeUsageQuotasForProvider(
   usage: JsonRecord,
   liveModelIds?: ReadonlySet<string>
 ): JsonRecord {
-  if (provider !== "antigravity" && provider !== "agy") return usage;
+  if (provider !== "antigravity" && provider !== "agy" && provider !== "agy-acp") return usage;
   if (!isRecord(usage.quotas)) return usage;
 
   const sanitizedQuotas = normalizeUsageQuotasForProvider(provider, usage.quotas, liveModelIds);

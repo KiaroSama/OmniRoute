@@ -1,3 +1,4 @@
+import { selectedAstraCatalog, refreshAstraCatalog } from "./astraInventory.ts";
 import {
   MODEL_UNAVAILABLE_SELECTION,
   type CredentialSelectionOptions,
@@ -21,6 +22,7 @@ import {
 } from "./geminiProjectBlock.ts";
 import { isCooldownRetrySkipRefusalsEnabled } from "./cooldownAwareRetry.ts";
 import { isPerAccountCatalogProvider } from "./perAccountCatalogFilter.ts";
+import { canServeAgyAcpModel } from "@omniroute/open-sse/services/agyAcpEligibility.ts";
 import { requiresAgySignIn } from "@omniroute/open-sse/services/agyCliPlatform.ts";
 import { describeUpstreamFailure } from "@/shared/utils/upstreamError";
 import { isRequestScopedMisalignmentRefusal } from "@omniroute/open-sse/utils/providerSafety.ts";
@@ -152,6 +154,7 @@ import { isOpencodeFreeTierSkipped } from "@omniroute/open-sse/services/opencode
 import { isLocalProvider } from "@omniroute/open-sse/config/providerRegistry.ts";
 import { COOLDOWN_MS, RateLimitReason } from "@omniroute/open-sse/config/constants.ts";
 import * as oauthAuthBackoff from "./oauthAuthFailureBackoff.ts";
+import { notifyRequestAuthFailure } from "@/lib/webhooks/connectionAuthFailed";
 import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/errorSanitization.ts";
 import {
   honorsRuleLockScope,
@@ -943,6 +946,11 @@ async function materializeConnection(
   } = {}
 ) {
   const providerSpecificData = await hydrateConnectionProviderSpecificData(connection);
+  const astra = await selectedAstraCatalog(
+    connection,
+    extra.requestedModel,
+    options.codexClientVersion
+  );
   const apiKeyHealth = providerSpecificData.apiKeyHealth as Record<string, KeyHealth> | undefined;
   if (apiKeyHealth) syncHealthFromDB(connection.id, apiKeyHealth);
   const releaseOAuthSession =
@@ -977,6 +985,7 @@ async function materializeConnection(
     quotaWindowThresholds: connection.quotaWindowThresholds ?? null,
     ...(releaseOAuthSession ? { releaseOAuthSession } : {}),
     ...buildAntigravityRoutingFields(extra.routingLease, connection.id, extra.requestedModel),
+    ...astra,
     ...extra,
   };
 }
@@ -1249,6 +1258,27 @@ export async function getProviderCredentials(
       provider === "codex" || resolvedId === "azure-openai"
         ? activeInventoryConnections
         : connections;
+    // A previous Hydrogen turn may have pinned a trial. Filter before affinity can
+    // narrow a subsequent premium request to that same account.
+    const acpOffers =
+      provider === "agy-acp" && requestedModel
+        ? await loadAdvertisedModelsForConnections(
+            connections,
+            requestedModel,
+            inventoryPoolConnections
+          )
+        : null;
+    const acpProbe = options.explicitConnectionPin || probeConnectionId ? forcedConnectionId : null;
+    const eligibleForAcp = (connection: ProviderConnectionView) =>
+      !acpOffers ||
+      !requestedModel ||
+      connection.id === acpProbe ||
+      canServeAgyAcpModel(
+        requestedModel,
+        connection.providerSpecificData,
+        acpOffers.get(connection.id)
+      );
+    if (acpOffers) connections = connections.filter(eligibleForAcp);
     let explicitProbeKind: "probe" | "suppressed" | "skip" = "skip";
     if (
       !probeConnectionId &&
@@ -1433,6 +1463,7 @@ export async function getProviderCredentials(
       allConnections = filterQoderCredentialCapabilities(resolvedId, allConnections, options);
       // An ineligible Codex plan cannot make a paid-only model appear rate-limited.
       allConnections = filterCodexPlanEligible(provider, allConnections, requestedModel);
+      if (acpOffers) allConnections = allConnections.filter(eligibleForAcp);
       log.debug("AUTH", `${provider} | all connections (incl inactive): ${allConnections.length}`);
       if (allConnections.length > 0) {
         const earliest = getEarliestRateLimitedUntil(allConnections);
@@ -1547,16 +1578,19 @@ export async function getProviderCredentials(
     // inventory. Without it, a request can be routed to a host that never had
     // the model, producing a spurious model-not-found instead of pinning to
     // the host that does. Empty map = no inventory known = no filtering.
-    const advertisedModelsByConnection = await loadAdvertisedModelsForConnections(
-      connections,
-      requestedModel,
-      inventoryPoolConnections
-    );
+    const advertisedModelsByConnection =
+      acpOffers ??
+      (await loadAdvertisedModelsForConnections(
+        connections,
+        requestedModel,
+        inventoryPoolConnections,
+        options.codexClientVersion
+      ));
     // An account the operator pinned for this request (dashboard test) is their call: the inferred
     // per-account inventory must not veto it, or an entitlement Google under-reports is untestable.
     if (
       forcedConnectionId &&
-      options.explicitConnectionPin &&
+      (options.explicitConnectionPin || (provider === "agy-acp" && probeConnectionId)) &&
       isPerAccountCatalogProvider(provider)
     ) {
       advertisedModelsByConnection.delete(forcedConnectionId);
@@ -2184,36 +2218,34 @@ export async function getProviderCredentials(
           const open = skipFullAccounts(provider, pool);
           return strategy === "cost-optimized" ? pickLowestPriority(open) : open[0];
         };
-    // Redis lease planning can use a pin evicted after prefetch (accepted synchronous window).
-    // After claim, rejected CAS keeps the claimed account; it never overwrites the shared winner.
-    const affinityPlan =
-      options.lease && !connection
-        ? planSessionAffinityConnection(
-            provider,
-            options.sessionKey,
-            allOrderedConnections,
-            sessionAffinityTtlMs,
-            affinityRecord,
-            pickNewSessionPin
-          )
-        : null;
-    const affinityConnection = connection
-      ? connection
-      : options.lease
-        ? affinityPlan?.connection
-        : await selectSessionAffinityConnection(
-            provider,
-            options.sessionKey,
-            allOrderedConnections,
-            sessionAffinityTtlMs,
-            undefined,
-            pickNewSessionPin
-          );
-    if (affinityConnection) {
-      connection = affinityConnection;
-      if (options.lease) commitSelectionSideEffects = affinityPlan?.commit;
-      else syncSessionAffinityRuntimeFields(connectionsRaw, connection);
-    } else if (options.sessionKey) {
+    // A stale Redis prefetch loses the CAS without switching the claimed or dispatched account.
+    if (!connection && (options.lease || options.deferSessionAffinity)) {
+      const affinityPlan = planSessionAffinityConnection(
+        provider,
+        options.sessionKey,
+        allOrderedConnections,
+        sessionAffinityTtlMs,
+        affinityRecord,
+        pickNewSessionPin
+      );
+      if (affinityPlan) {
+        connection = affinityPlan.connection;
+        if (options.lease) commitSelectionSideEffects = affinityPlan.commit;
+        else options.deferSessionAffinity?.(() => affinityPlan.commitAfterRetry(connectionsRaw));
+      }
+    } else if (!options.lease) {
+      connection ??=
+        (await selectSessionAffinityConnection(
+          provider,
+          options.sessionKey,
+          allOrderedConnections,
+          sessionAffinityTtlMs,
+          undefined,
+          pickNewSessionPin
+        )) ?? undefined;
+      if (connection) syncSessionAffinityRuntimeFields(connectionsRaw, connection);
+    }
+    if (!connection && options.sessionKey) {
       // A miss gets a new pin, so null means affinity is off or no candidate is left.
       log.debug(
         "AUTH",
@@ -2412,6 +2444,7 @@ export async function getProviderCredentials(
         });
       if (options.deferLeaseClaim) {
         return materializeConnection(connection, options, {
+          requestedModel,
           commitSelectionSideEffects,
           selectNextLeaseCandidate,
           selectedByApiKeyPreference,
@@ -2611,6 +2644,7 @@ export async function getProviderCredentialsWithQuotaPreflight(
             isConfiguredCutoff(provider, credentials, resilience.quotaPreflight, windowName),
         }
       );
+      if (preflight.proceed) await refreshAstraCatalog(credentials, connectionId);
     } catch (error) {
       selectedCredentials.releaseOAuthSession?.();
       releaseRoutingLeaseFromCredentials(credentials);
@@ -3922,12 +3956,25 @@ export async function markAccountUnavailable(
         ...(oauthAuthCooldownMs === null ? { testStatus: "unavailable" } : {}),
       });
     } else {
-      await updateProviderConnection(connectionId, {
-        ...baseUpdate,
-        rateLimitedUntil: null,
-        ...(terminalStatus ? { testStatus: terminalStatus } : {}),
-      });
+      await updateProviderConnection(
+        connectionId,
+        {
+          ...baseUpdate,
+          rateLimitedUntil: null,
+          ...(terminalStatus ? { testStatus: terminalStatus } : {}),
+        },
+        { authFailure: { stage: "request", status, code: providerErrorType } }
+      );
     }
+    notifyRequestAuthFailure({
+      connection: conn,
+      connectionId,
+      provider,
+      status,
+      providerErrorType,
+      terminalStatus,
+      code: options.structuredError?.code,
+    });
 
     // T-AUTODISABLE: permanent bans disable immediately when the setting allows it.
     await maybeAutoDisableBannedAccount({

@@ -105,6 +105,8 @@ function cacheEvidence(value: unknown): Pick<UsageEvidence, "cacheRead" | "cache
     u.cache_write_tokens,
     p.cache_creation_tokens,
     i.cache_creation_tokens,
+    p.cache_creation_input_tokens,
+    i.cache_creation_input_tokens,
     p.cache_write_tokens,
     i.cache_write_tokens,
   ]);
@@ -138,6 +140,15 @@ export function carryUsageEvidence<T>(from: unknown, to: T): T {
   Object.assign(to, { usage_evidence: e }, hasEstimatedUsageEvidence(e) ? { estimated: true } : {});
   return to;
 }
+
+/** A partial output keeps its provenance, but an omitted Claude read cannot certify a hit. */
+export function carryChatToClaudeEvidence<T>(from: unknown, projected: T): T {
+  const evidence = deriveUsageEvidence(from);
+  if (record(projected).cache_read_input_tokens === undefined)
+    evidence.cacheRead = { source: "unknown" };
+  return carryUsageEvidence(evidence, projected);
+}
+
 /** Normalize cache reads and reject malformed counts without creating measured misses. */
 export function withoutInvalidCacheCounters<T extends Record<string, unknown>>(usage: T): T {
   let changed = false,
@@ -179,6 +190,7 @@ export function withoutInvalidCacheCounters<T extends Record<string, unknown>>(u
       result[key] = clean(record(usage[key]), [
         "cached_tokens",
         "cache_creation_tokens",
+        "cache_creation_input_tokens",
         "cache_write_tokens",
       ]);
   if (invalidWrite) result.cache_creation_tier_status = "invalid";

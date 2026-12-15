@@ -45,11 +45,24 @@ import os from "node:os";
 import path from "node:path";
 
 import { AcpConnection, AcpTimeoutError, type JsonRecord } from "./agyAcpConnection.ts";
-import { AgentTextFilter } from "./agyAgentText.ts";
+import {
+  assertAttachmentsSupported,
+  createTurn,
+  consumeTurnChunk,
+  nextReplayCallId,
+  type AgyPromptInput,
+  type AgyToolCall,
+  type AgyTurnResult,
+  type TurnState,
+} from "./agyTurn.ts";
+import { AgyClientTools } from "./agyClientTools.ts";
 import { outgoing } from "./antigravityPromptCloak.ts";
 import {
   ACP_PROTOCOL_VERSION,
   AGENT_NAME,
+  AgyNativeOrchestratorError,
+  assertNativeSelection,
+  type ModelSelectionOptions,
   AgyTurnError,
   CLIENT_INFO,
   EFFORT_ORDER,
@@ -59,42 +72,62 @@ import {
   closestEffort,
   configModelSelection,
   configSelect,
+  configSelectById,
   configured,
   ensureShimDir,
   firstTurnParts,
   fitBridgeTools,
   isRecord,
+  legacyModelChoices,
   maxSessionTokens,
   promptTokens,
+  readAgyAccountTier,
+  readUsage,
   resetShimDir,
   resolveAgyBinary,
+  selectedAgyEffort,
   selectValues,
   systemAppend,
   transcriptTokens,
   turnFailure,
   unadvertisedModel,
   userTurnParts,
+  type AgyAccountTier,
+  type AgyConfigModelSelection,
+  type AgyOfferedModel,
   type PromptPart,
 } from "./agyCliProtocol.ts";
 import {
   appendPrompt,
   hasPrefix,
+  renderFunctionCall,
   renderContinuedTurnParts,
   renderInitialPromptParts,
   type AgyMessage,
 } from "./agyPromptRender.ts";
-import { agySpawnSpec, childEnv, currentHome, windowsTreeKill } from "./agyCliPlatform.ts";
+import {
+  agySpawnSpec,
+  agyRuntimeIdentity,
+  childEnv,
+  currentHome,
+  inAccount,
+  windowsTreeKill,
+} from "./agyCliPlatform.ts";
+import { agyNativeOrchestrator } from "./agyNativeOrchestrator.ts";
+import { agyProxyFingerprint, connectionProxyEnv } from "./agyCliProxy.ts";
 import {
   BridgeToolCatalog,
   closeControlServer,
   ensureControlServer,
   ideToolOf,
   registerBridgePeer,
+  stableJSON,
   unregisterBridgePeer,
   type BridgePeer,
   type BridgeTool,
 } from "./agyMcpBridge.ts";
 import { estimateTokens } from "./contextManager.ts";
+import { stripSentGeminiPlaceholderArgs } from "../translator/helpers/geminiPlaceholderArgs.ts";
 
 // The state-free half of the transport lives in agyCliProtocol.ts. Re-exported
 // so the executor and the tests keep a single entry point.
@@ -118,17 +151,6 @@ const setupTimeoutMs = (): number =>
 /** agy's stderr is kept for the death message, bounded. */
 const STDERR_TAIL = 32 * 1024;
 
-/** The chunk kinds a running turn consumes. */
-function isChunk(kind: unknown): boolean {
-  return kind === "agent_message_chunk" || kind === "agent_thought_chunk";
-}
-
-/** The text a chunk carries; other content kinds carry none. */
-function chunkText(update: JsonRecord): string {
-  const content = isRecord(update.content) ? update.content : {};
-  return content.type === "text" && typeof content.text === "string" ? content.text : "";
-}
-
 /**
  * Write the agent definition into `workspace`, which is what keeps agy from
  * reaching the operator's own tools.
@@ -142,146 +164,9 @@ function chunkText(update: JsonRecord): string {
 
 // ── One agy process ─────────────────────────────────────────────────────────
 
-/** The plan agy reports for the signed-in account. */
-export type AgyAccountTier = {
-  name: string;
-  id?: string;
-  upgradeUri?: string;
-};
+export type { AgyAccountTier } from "./agyCliProtocol.ts";
 
-/** The usage counts a terminal reply actually reported; absent fields stay absent. */
-function readUsage(result: JsonRecord | null): AgyTurnResult["usage"] {
-  if (!isRecord(result?.usage)) return undefined;
-  const usage: NonNullable<AgyTurnResult["usage"]> = {};
-  for (const key of [
-    "inputTokens",
-    "outputTokens",
-    "thoughtTokens",
-    "cachedReadTokens",
-    "cachedWriteTokens",
-    "totalTokens",
-  ] as const) {
-    const value = result.usage[key];
-    if (typeof value === "number" && Number.isFinite(value)) usage[key] = value;
-  }
-  return usage;
-}
-
-function readAgyAccountTier(value: unknown): AgyAccountTier | null {
-  const tier = isRecord(value) ? value : null;
-  if (!tier || typeof tier.name !== "string" || !tier.name.trim()) return null;
-  return {
-    name: tier.name.trim(),
-    ...(typeof tier.id === "string" && tier.id ? { id: tier.id } : {}),
-    ...(typeof tier.upgradeUri === "string" && tier.upgradeUri
-      ? { upgradeUri: tier.upgradeUri }
-      : {}),
-  };
-}
-
-export type AgyTurnResult = {
-  /** The reply text the caller should see. */
-  text: string;
-  /** agy's thinking, when the caller asked for it. */
-  thinking: string;
-  /** The reason agy gave for stopping. */
-  stopReason: string;
-  /** The plan agy reports for the account, when it reported one. */
-  tier?: AgyAccountTier | null;
-  /** The session this turn ran in, so the caller may resume it. */
-  sessionId: string | null;
-  /** The model agy actually ran. */
-  model: string | null;
-  /**
-   * The client tools agy ran this turn, in the order it ran them.
-   *
-   * A proxied caller asked for tool calls and gets them as part of its reply, so
-   * the executor has to know which ones ran and with what arguments — agy's own
-   * reply text is the final answer, not the calls.
-   */
-  toolCalls: AgyToolCall[];
-  /**
-   * The transcript the session now holds, estimated in tokens.
-   *
-   * Measured here rather than in the caller because only this process knows what
-   * it has actually handed agy: the caller resends its whole conversation every
-   * call, which says nothing about how much of it agy was told twice.
-   */
-  estimatedSessionTokens?: number;
-  /** Whether this turn retired a full session and reopened it before sending. */
-  preCompacted?: boolean;
-  usage?: {
-    inputTokens?: number;
-    outputTokens?: number;
-    thoughtTokens?: number;
-    cachedReadTokens?: number;
-    cachedWriteTokens?: number;
-    totalTokens?: number;
-  };
-};
-
-/** One client tool agy ran, as the caller's own tool-call shape needs it. */
-export type AgyToolCall = {
-  /** The tool name without agy's `mcp_ide-tools_` prefix, as the client declared it. */
-  name: string;
-  /** The arguments agy passed, verbatim. */
-  arguments: unknown;
-};
-
-export type AgyPromptInput = {
-  /** A session to continue; a new one is created when absent. */
-  sessionId?: string | null;
-  /** The parts of the user's turn. */
-  parts: PromptPart[];
-  /**
-   * The whole conversation, when the caller has one.
-   *
-   * Preferred over `parts` whenever available: only this object can tell
-   * whether the session has already been sent the earlier turns, and only the
-   * process knows that. Rendering here also keeps the replay under one prompt
-   * budget instead of trusting the caller to have done it.
-   */
-  messages?: AgyMessage[];
-  /** The client's system prompt. */
-  instructions?: string;
-  /** The model to select, when the caller named one. */
-  model?: string | null;
-  effort?: string | null;
-  directive?: string | null;
-  maxOutputTokens?: number | null;
-  /** The tools the caller declared, which agy is offered over the bridge. */
-  tools?: BridgeTool[];
-  /** Called as text arrives, so a caller can stream. */
-  onText?: (chunk: string) => void;
-  /** Called as thinking arrives. */
-  onThinking?: (chunk: string) => void;
-  /** Called for each client tool agy runs; its answer goes back to agy. */
-  onToolCall?: (name: string, args: unknown) => unknown;
-  /** Aborting asks agy to cancel the turn. */
-  signal?: AbortSignal;
-};
-
-/** One turn in flight: the filter that classifies it, and what it has produced. */
-type TurnState = {
-  text: AgentTextFilter;
-  thinking: string;
-  /** Everything already handed to `onText`, which the result must repeat. */
-  emitted: string;
-  onText?: (chunk: string) => void;
-  onThinking?: (chunk: string) => void;
-  cancelRequested: boolean;
-  /** The client tools agy ran, in the order it ran them. */
-  toolCalls: AgyToolCall[];
-  /**
-   * The turn handed its tools to the caller instead of running them here.
-   *
-   * agy stops as soon as a call it cannot answer comes back, and the caller
-   * (a Codex CodeMode request, typically) is the one that runs it. Keeping this
-   * apart from `cancelRequested` matters: a cancel discards the reply, a
-   * handoff keeps it and the calls with it.
-   */
-  handoffRequested: boolean;
-};
+export type { AgyPromptInput, AgyToolCall, AgyTurnResult } from "./agyTurn.ts";
 
 export class AgyAcpProcess implements BridgePeer {
   readonly token = crypto.randomUUID();
@@ -293,13 +178,17 @@ export class AgyAcpProcess implements BridgePeer {
   private sessionId: string | null = null;
   private currentModel: string | null = null;
   private configOptions: unknown[] = [];
+  private legacyModels: AgyOfferedModel[] = [];
+  private nativeOrchestratorSelected = false;
   private configMethodUnsupported = false;
   private outputOverride: { id: string; previous: string } | null = null;
   private agentVersion: string | null = null;
   private accountTier: AgyAccountTier | null = null;
   private supportsImages = false;
   private supportsAudio = false;
+  private supportsDocuments = false;
   private instructionsInSession = false;
+  private instructionHash?: string;
   private systemAppendSupported = false;
   private resumeSupported = false;
   private hasSentFirstTurn = false;
@@ -333,17 +222,20 @@ export class AgyAcpProcess implements BridgePeer {
   private starting = false;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private turn: TurnState | null = null;
+  private nextCallId = 0;
+  private readonly clientTools = new AgyClientTools(() =>
+    this.dispose("agy bridge: tool wait ended")
+  );
   private toolHandler: ((name: string, args: unknown) => unknown) | null = null;
   private workspace: string | null = null;
 
   constructor(
     private readonly key: string,
-    private readonly options: {
+    private readonly options: ModelSelectionOptions & {
       agyPath: string;
       workDir: string;
       tools: BridgeTool[];
       model?: string | null;
-      effort?: string | null;
       extraEnv?: Record<string, string>;
     },
     private readonly onDispose: (
@@ -365,6 +257,10 @@ export class AgyAcpProcess implements BridgePeer {
 
   get isIdle(): boolean {
     return !this.dead && !this.disposed && !this.turn && !this.reserved && !this.starting;
+  }
+
+  get canEvict(): boolean {
+    return this.isIdle && !this.clientTools.waiting;
   }
 
   get version(): string | null {
@@ -389,46 +285,36 @@ export class AgyAcpProcess implements BridgePeer {
     this.catalog.addWatcher(socket);
   }
 
-  /**
-   * Answer one MCP call from agy.
-   *
-   * The socket stays open until the caller's tool answers — that is how a slow
-   * tool works here, and why nothing in this method may end it early.
-   *
-   * A turn with no handler is not an error: that is a Mode request (Codex
-   * CodeMode and relatives) where the *client* runs the tool and the model's job
-   * is to emit the call. Failing the call with `-32603` there makes agy report a
-   * broken bridge instead of returning the call, which the client cannot act on.
-   * The call is recorded, the turn is asked to stop, and the reply is what the
-   * client gets.
-   */
+  /** A client-run tool must keep its original MCP socket until the client answers. */
   acceptMcpCall(message: { name: string; arguments: unknown }, socket: net.Socket): void {
     const handler = this.toolHandler;
     const turn = this.turn;
-    if (!handler) {
-      if (!turn) {
-        this.reply(socket, {
-          error: { code: -32603, message: "agy bridge: no active turn for MCP call" },
-        });
-        return;
-      }
-      // agy names the tool with the prefix it exposes it under; the client only
-      // ever knew the bare name, and that is what its tool-call record must carry.
-      turn.toolCalls.push({ name: bareToolName(message.name), arguments: message.arguments });
-      turn.handoffRequested = true;
-      // A result rather than an error, so agy finishes its turn instead of
-      // retrying the call; the cancel below is what actually stops it.
-      this.reply(socket, { result: { content: [{ type: "text", text: "" }] } });
-      this.conn?.notify("session/cancel", { sessionId: this.sessionId });
+    if (!turn || turn.cancelRequested || this.clientTools.waiting) {
+      this.reply(socket, { error: { code: -32603, message: "No active ACP tool request." } });
       return;
     }
-    // agy names the tool with the prefix it exposes it under; the client only
-    // ever knew the bare name, and that is what its tool-call record must carry.
+    if (!turn.parallelToolCalls && turn.handoffRequested) {
+      this.reply(socket, { error: { code: -32600, message: "Parallel tool calls are disabled." } });
+      return;
+    }
     const name = bareToolName(message.name);
-    this.turn?.toolCalls.push({ name, arguments: message.arguments });
+    const tool = this.catalog.current().find((entry) => entry.name === name);
+    if (!tool) {
+      this.reply(socket, { error: { code: -32602, message: "Tool not declared for this turn." } });
+      return;
+    }
+    const id = `agy_call_${this.nextCallId++}`;
+    const args = stripSentGeminiPlaceholderArgs(tool.inputSchema, message.arguments);
+    turn.toolCalls.push({ id, name, arguments: args });
+    if (!handler) {
+      turn.handoffRequested = true;
+      this.clientTools.add(id, socket, turn.parallelToolCalls, ideCallDeadlineMs());
+      return;
+    }
     let result: unknown;
     try {
-      result = handler(message.name, message.arguments);
+      // Managed handlers use agy's wire name, not the bare name in the transcript.
+      result = handler(message.name, args);
     } catch (error) {
       this.reply(socket, { error: { code: -32603, message: this.messageOf(error) } });
       return;
@@ -450,7 +336,7 @@ export class AgyAcpProcess implements BridgePeer {
 
   private reply(socket: net.Socket, payload: unknown): void {
     try {
-      socket.end(`${JSON.stringify(payload)}\n`);
+      socket.end(`${stableJSON(payload)}\n`);
     } catch {
       socket.destroy();
     }
@@ -499,6 +385,8 @@ export class AgyAcpProcess implements BridgePeer {
    */
   private spawnChild(port: number, binDir: string, workspace: string): ChildProcess {
     const args = ["acp", "--agent", AGENT_NAME, "--ide-mcp-port", String(port)];
+    const effort = this.options.effort;
+    if (effort && /^(none|low|medium|high|xhigh|max)$/.test(effort)) args.push("--effort", effort);
     if (this.options.workDir) args.push("--add-dir", this.options.workDir);
     const spawnSpec = agySpawnSpec(this.options.agyPath, args, process.platform, process.env);
     const env = childEnv(process.env, {
@@ -627,6 +515,9 @@ export class AgyAcpProcess implements BridgePeer {
         : {};
     this.supportsImages = promptCapabilities.image === true;
     this.supportsAudio = promptCapabilities.audio === true;
+    this.supportsDocuments = Boolean(
+      promptCapabilities.embeddedContext ?? promptCapabilities.embedded_context
+    );
 
     const meta = isRecord(capabilities._meta) ? capabilities._meta : {};
     const antigravity = isRecord(meta.antigravity) ? meta.antigravity : {};
@@ -642,7 +533,7 @@ export class AgyAcpProcess implements BridgePeer {
       : isRecord(capabilities.session_capabilities)
         ? capabilities.session_capabilities
         : {};
-    this.resumeSupported = sessionCapabilities.resume === true;
+    this.resumeSupported = Boolean(sessionCapabilities.resume);
   }
 
   private readSessionTier(session: JsonRecord | null): void {
@@ -690,27 +581,54 @@ export class AgyAcpProcess implements BridgePeer {
     const models = isRecord(session?.models) ? session.models : {};
     this.currentModel = typeof models.currentModelId === "string" ? models.currentModelId : null;
     this.configOptions = Array.isArray(session?.configOptions) ? session.configOptions : [];
+    this.legacyModels = legacyModelChoices(session?.models);
+    this.nativeOrchestratorSelected = false;
     this.outputOverride = null;
     this.readSessionTier(session);
 
-    if (this.options.model) {
-      await this.selectModel(
-        this.options.model,
-        { effort: this.options.effort ?? undefined },
-        true
-      );
+    if (this.options.model) await this.selectModel(this.options.model, this.options, true);
+  }
+
+  /** Read the caller's real session catalog without sending a prompt. */
+  async modelChoices(): Promise<AgyOfferedModel[]> {
+    if (!this.isIdle) throw conversationBusy();
+    this.reserved = true;
+    try {
+      await this.start();
+      await this.ensureSession("");
+      const model = configSelect(this.configOptions, "model");
+      return model ? selectValues(model.options) : this.legacyModels;
+    } finally {
+      this.reserved = false;
     }
   }
 
-  /** Apply a model (and its effort) through the session's own config. */
-  async selectModel(
+  /** The CLI can report the account tier on initialize or session/new, without a prompt. */
+  async probeTier(): Promise<AgyAccountTier | null> {
+    await this.start();
+    if (!this.accountTier) await this.ensureSession("");
+    return this.accountTier;
+  }
+
+  private resolveModel(model: string, selection: ModelSelectionOptions | null | undefined) {
+    const target = configModelSelection(this.configOptions, model, {
+      effort: selection?.effort ?? undefined,
+    });
+    const legacy = this.legacyModels.find((option) => option.value === model);
+    const native = Boolean(
+      target?.nativeOrchestrator ||
+      agyNativeOrchestrator(model, legacy?.name) ||
+      selection?.nativeOrchestrator ||
+      (this.nativeOrchestratorSelected && this.currentModel === model)
+    );
+    return { target, legacy, native };
+  }
+
+  private assertEffortAvailable(
     model: string,
-    selection?: { model?: string; effort?: string } | null,
-    force = false
-  ): Promise<void> {
-    const target = this.configMethodUnsupported
-      ? null
-      : configModelSelection(this.configOptions, model, selection);
+    target: AgyConfigModelSelection | null,
+    selection: ModelSelectionOptions | null | undefined
+  ): void {
     if (
       !target &&
       selection?.effort &&
@@ -723,25 +641,50 @@ export class AgyAcpProcess implements BridgePeer {
         true
       );
     }
+  }
+
+  /** Apply a model (and its effort) through the session's own config. */
+  async selectModel(
+    model: string,
+    selection?: ModelSelectionOptions | null,
+    force = false
+  ): Promise<void> {
+    const { target, legacy, native } = this.resolveModel(model, selection);
+    if (native) {
+      assertNativeSelection(model, target, selection);
+      try {
+        await this.selectNativeModel(model, target, legacy);
+      } catch (error) {
+        if (error instanceof AgyNativeOrchestratorError) throw error;
+        throw new AgyNativeOrchestratorError(
+          error instanceof Error ? error.message : "Native Orchestrator selection failed.",
+          502
+        );
+      }
+      this.nativeOrchestratorSelected = true;
+      this.currentModel = model;
+      return;
+    }
+
+    this.nativeOrchestratorSelected = false;
+    this.assertEffortAvailable(model, target, selection);
     if (
       !force &&
       this.currentModel === model &&
       (!target || target.config.currentValue === target.value)
     )
       return;
-    if (target && (await this.applyConfig(target, force))) {
+    if (!this.configMethodUnsupported && target && (await this.applyConfig(target, force))) {
       this.currentModel = model;
       return;
     }
-    if (!this.configMethodUnsupported) {
-      const offered = unadvertisedModel(this.configOptions, model);
-      if (offered) {
-        throw new AgyTurnError(
-          `agy: the agy CLI does not offer ${model} on this connection (the Antigravity app may). The CLI offers: ${offered.slice(0, 10).join(", ")}.`,
-          404,
-          true
-        );
-      }
+    const offered = !this.configMethodUnsupported && unadvertisedModel(this.configOptions, model);
+    if (offered) {
+      throw new AgyTurnError(
+        `agy: the agy CLI does not offer ${model} on this connection (the Antigravity app may). The CLI offers: ${offered.slice(0, 10).join(", ")}.`,
+        404,
+        true
+      );
     }
     // An older agy has no session/set_config_option; the documented
     // session/set_model is the only route, and it carries no effort.
@@ -751,6 +694,44 @@ export class AgyAcpProcess implements BridgePeer {
       setupTimeoutMs()
     );
     this.currentModel = model;
+  }
+
+  private async selectNativeModel(
+    model: string,
+    target: AgyConfigModelSelection | null,
+    legacy: AgyOfferedModel | undefined
+  ): Promise<void> {
+    if (target?.value === model && !this.configMethodUnsupported) {
+      if (target.config.currentValue === model) return;
+      try {
+        await this.setConfig(target.config, model, true);
+        return;
+      } catch (error) {
+        if (!this.detectUnsupportedConfig(error)) throw error;
+      }
+    }
+
+    if (legacy && (this.configMethodUnsupported || !configSelect(this.configOptions, "model"))) {
+      if (this.currentModel === model) return;
+      // The legacy protocol acknowledges the requested operation with an empty
+      // success result. Only use it when the session advertised this exact value.
+      await this.request(
+        "session/set_model",
+        { sessionId: this.sessionId, modelId: model },
+        setupTimeoutMs()
+      );
+      return;
+    }
+
+    throw new AgyNativeOrchestratorError(
+      "Native Orchestrator is unavailable for this Antigravity ACP session."
+    );
+  }
+
+  private detectUnsupportedConfig(error: unknown): boolean {
+    if ((error as { acpError?: { code?: number } }).acpError?.code !== -32601) return false;
+    this.configMethodUnsupported = true;
+    return true;
   }
 
   /**
@@ -770,8 +751,7 @@ export class AgyAcpProcess implements BridgePeer {
       await this.applyEffort(target.effort, force);
       return true;
     } catch (error) {
-      if ((error as { acpError?: { code?: number } }).acpError?.code !== -32601) throw error;
-      this.configMethodUnsupported = true;
+      if (!this.detectUnsupportedConfig(error)) throw error;
       return false;
     }
   }
@@ -783,13 +763,25 @@ export class AgyAcpProcess implements BridgePeer {
     if (!thought) return;
     const levels = selectValues(thought.options)
       .map((option) => option.value)
-      .filter((value) => EFFORT_ORDER.includes(value));
+      .filter((value) => value === "none" || EFFORT_ORDER.includes(value));
     if (!levels.length) return;
-    const level = closestEffort(effort, levels);
+    const level = levels.includes(effort)
+      ? effort
+      : closestEffort(effort === "none" ? "minimal" : effort, levels);
     if (force || thought.currentValue !== level) await this.setConfig(thought, level);
   }
 
-  private async setConfig(config: JsonRecord, value: string): Promise<void> {
+  private async setConfig(
+    config: JsonRecord,
+    value: string,
+    requireAcknowledgement = false
+  ): Promise<void> {
+    if (requireAcknowledgement && (typeof config.id !== "string" || !config.id)) {
+      throw new AgyNativeOrchestratorError(
+        "Antigravity ACP did not provide a valid model selector.",
+        502
+      );
+    }
     const result = await this.request(
       "session/set_config_option",
       { sessionId: this.sessionId, configId: config.id, value },
@@ -799,7 +791,13 @@ export class AgyAcpProcess implements BridgePeer {
       throw new Error("agy returned no configOptions after setting a session option");
     }
     this.configOptions = result.configOptions;
-    const updated = configSelect(this.configOptions, String(config.id));
+    const updated = configSelectById(this.configOptions, config.id);
+    if (requireAcknowledgement && updated?.currentValue !== value) {
+      throw new AgyNativeOrchestratorError(
+        "Antigravity ACP did not acknowledge the native Orchestrator selection.",
+        502
+      );
+    }
     if (updated && updated.currentValue !== value) {
       throw new Error(`agy did not apply session option ${String(config.id)}`);
     }
@@ -813,7 +811,7 @@ export class AgyAcpProcess implements BridgePeer {
   // ── What agy says while a turn runs ───────────────────────────────────────
 
   private onNotification(method: string, params: JsonRecord): void {
-    if (method !== "session/update" || params.sessionId !== this.sessionId) return;
+    if (this.dead || method !== "session/update" || params.sessionId !== this.sessionId) return;
     const update = isRecord(params.update) ? params.update : {};
 
     if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
@@ -821,20 +819,10 @@ export class AgyAcpProcess implements BridgePeer {
       return;
     }
 
-    const turn = this.turn;
-    if (!turn || !isChunk(update.sessionUpdate)) return;
-    const text = chunkText(update);
-    if (!text) return;
-    if (update.sessionUpdate === "agent_message_chunk") {
-      const outcome = turn.text.push(text);
-      if (outcome.text) {
-        turn.emitted += outcome.text;
-        turn.onText?.(outcome.text);
-      }
-      return;
+    if (this.turn && !consumeTurnChunk(this.turn, update)) {
+      this.markDead(new AgyTurnError("ACP exceeded the thought buffer limit.", 502, true));
+      this.dispose("agy bridge: oversized thought transcript");
     }
-    turn.thinking += text;
-    turn.onThinking?.(text);
   }
 
   /**
@@ -874,6 +862,26 @@ export class AgyAcpProcess implements BridgePeer {
 
   // ── One turn ──────────────────────────────────────────────────────────────
 
+  private assertCanPrompt(): void {
+    if (this.dead) throw this.deadError || new Error("agy process is not running");
+    if (!this.isIdle) throw conversationBusy();
+  }
+
+  private promptInstructions(input: AgyPromptInput) {
+    const instructions = (input.instructions || "").trim();
+    const instructionHash = crypto.createHash("sha256").update(instructions).digest("hex");
+    const changed = this.instructionHash && this.instructionHash !== instructionHash;
+    if (changed && this.clientTools.waiting) {
+      throw new AgyTurnError("System instructions changed during a pending ACP call.", 400, true);
+    }
+    return { instructions, instructionHash, changed };
+  }
+
+  private toolReplyMessage(input: AgyPromptInput): AgyMessage | undefined {
+    const messages = input.messages ?? [];
+    return this.holdsHistory(messages) ? messages.at(-1) : undefined;
+  }
+
   /**
    * Run one prompt and resolve with what the caller should see.
    *
@@ -883,8 +891,7 @@ export class AgyAcpProcess implements BridgePeer {
    * caller that retries continues instead of replaying its history.
    */
   async prompt(input: AgyPromptInput): Promise<AgyTurnResult> {
-    if (this.dead) throw this.deadError || new Error("agy process is not running");
-    if (!this.isIdle) throw conversationBusy();
+    this.assertCanPrompt();
 
     this.reserved = true;
     try {
@@ -895,13 +902,35 @@ export class AgyAcpProcess implements BridgePeer {
         throw error;
       }
       if (input.signal?.aborted) return this.cancelledBeforeStart([]);
-      const instructions = (input.instructions || "").trim();
+      const { instructions, instructionHash, changed } = this.promptInstructions(input);
+      if (changed) {
+        this.retireSession();
+        input = { ...input, sessionId: undefined };
+      }
+      this.instructionHash = instructionHash;
+      if (this.clientTools.waiting) {
+        const message = this.toolReplyMessage(input);
+        const resume = this.clientTools.prepareResume(message);
+        if (input.tools) await this.catalog.syncTools(input.tools);
+        if (input.signal?.aborted) return this.cancelledBeforeStart([]);
+        return await this.runTurn(input, {
+          turn: this.startTurn(input),
+          parts: message?.parts ?? [],
+          instructions,
+          preCompacted: false,
+          resume,
+        });
+      }
       const { preCompacted, directive } = await this.prepareTurn(input, instructions);
       // The abort listener is bound with the turn, so an abort that landed
       // during setup has not been heard yet: honour it before agy is sent anything.
       if (input.signal?.aborted) return this.cancelledBeforeStart([]);
       const parts = this.turnParts(input, instructions, directive);
-      this.assertAttachmentsSupported(parts);
+      assertAttachmentsSupported(parts, {
+        images: this.supportsImages,
+        audio: this.supportsAudio,
+        documents: this.supportsDocuments,
+      });
       this.toolHandler = input.onToolCall || null;
 
       return await this.runTurn(input, {
@@ -924,8 +953,13 @@ export class AgyAcpProcess implements BridgePeer {
     const preCompacted = await this.openSession(input, instructions);
     const modelChanged = input.model && this.currentModel !== input.model;
     if (modelChanged) await this.restoreOutputLimit();
-    if (input.model) await this.selectModel(input.model, { effort: input.effort ?? undefined });
-    if (!modelChanged && input.effort && !this.configMethodUnsupported) {
+    if (input.model) await this.selectModel(input.model, input);
+    if (
+      !modelChanged &&
+      input.effort &&
+      !this.configMethodUnsupported &&
+      !this.nativeOrchestratorSelected
+    ) {
       await this.applyEffort(input.effort, false);
     }
     const directive = await this.outputDirective(input);
@@ -975,11 +1009,21 @@ export class AgyAcpProcess implements BridgePeer {
       parts: PromptPart[];
       instructions: string;
       preCompacted: boolean;
+      resume?: () => void;
     }
   ): Promise<AgyTurnResult> {
     const abort = this.bindAbort(input, ctx.turn);
     try {
-      return this.finishTurn(input, ctx, await this.sendPrompt(ctx.parts));
+      if (!this.nativeOrchestratorSelected && !this.configMethodUnsupported) {
+        input.onSelectedEffort?.(selectedAgyEffort(this.configOptions, this.currentModel));
+      }
+      const result = await this.clientTools.wait(() => this.sendPrompt(ctx.parts), ctx.resume);
+      if (ctx.turn.handoffRequested && (ctx.turn.cancelRequested || !this.clientTools.waiting)) {
+        // The prompt ended before the batch was published. No client action is pending.
+        this.dispose("agy bridge: cancelled during tool handoff");
+        return this.cancelledBeforeStart([]);
+      }
+      return this.finishTurn(input, ctx, result);
     } catch (error) {
       if (error instanceof AcpTimeoutError) {
         this.conn?.notify("session/cancel", { sessionId: this.sessionId });
@@ -991,11 +1035,10 @@ export class AgyAcpProcess implements BridgePeer {
         this.dispose("agy bridge: turn timed out");
         throw error;
       }
-      // agy reports a cancelled turn as an error often enough that the handoff
-      // has to be read before the error is: the call is the reply, and turning
-      // it into a failure is exactly the `-32603` this path exists to avoid.
-      const settled = this.settleAbortedTurn(ctx.turn, ctx.preCompacted);
-      if (settled) return settled;
+      if (ctx.turn.cancelRequested) {
+        if (ctx.turn.handoffRequested) this.dispose("agy bridge: aborted tool batch");
+        return this.cancelledBeforeStart([]);
+      }
       throw error;
     } finally {
       input.signal?.removeEventListener("abort", abort);
@@ -1046,24 +1089,24 @@ export class AgyAcpProcess implements BridgePeer {
   /** Record the assistant side of a finished turn as the session's transcript boundary. */
   private recordTurn(messages: AgyMessage[] | undefined, turn: TurnState, text: string): void {
     if (!messages?.length) return;
-    const deliveredText = text || (!turn.cancelRequested && turn.thinking) || "";
-    const parts: PromptPart[] = deliveredText ? [{ type: "text", text: deliveredText }] : [];
-    for (const [index, call] of turn.toolCalls.entries()) {
-      appendPrompt(
+    if (!text.trim() && !turn.toolCalls.length && turn.thinking) {
+      // No public assistant turn exists for the client to replay.
+      this.dispose("agy bridge: incomplete turn");
+      return;
+    }
+    const parts: PromptPart[] = text ? [{ type: "text", text }] : [];
+    for (const call of turn.toolCalls) {
+      const args = isRecord(call.arguments) ? call.arguments : {};
+      appendPrompt(parts, renderFunctionCall({ name: call.name, id: call.id, args }));
+    }
+    const toolCallIds = turn.toolCalls.map((call) => call.id ?? "");
+    if (parts.length) {
+      this.noteSent(messages, {
+        role: "assistant",
         parts,
-        `[tool call ${call.name} id=agy_call_${index} args=${JSON.stringify(call.arguments ?? {})}]`
-      );
+        ...(toolCallIds.length && { toolCallIds }),
+      });
     }
-    if (parts.length) this.noteSent(messages, { role: "assistant", parts });
-  }
-
-  /** The result a turn that died after a handoff or a cancel still owes. */
-  private settleAbortedTurn(turn: TurnState, preCompacted: boolean): AgyTurnResult | null {
-    if (turn.handoffRequested) {
-      return this.turnResult(turn, turn.emitted, "tool_use", preCompacted);
-    }
-    if (turn.cancelRequested) return this.turnResult(turn, "", "cancelled", preCompacted);
-    return null;
   }
 
   /** The result of a turn that never reached agy, because it was already aborted. */
@@ -1076,33 +1119,6 @@ export class AgyAcpProcess implements BridgePeer {
       model: this.currentModel,
       toolCalls,
     };
-  }
-
-  /** Refuse, before inference, anything this agy cannot carry as a prompt part. */
-  private assertAttachmentsSupported(parts: PromptPart[]): void {
-    for (const part of parts) {
-      if (part.type === "image" && !this.supportsImages) {
-        throw new AgyTurnError(
-          "agy: image input needs an image-capable agy version; update agy",
-          400,
-          true
-        );
-      }
-      if (part.type === "audio" && !this.supportsAudio) {
-        throw new AgyTurnError(
-          "agy: audio input needs an audio-capable agy version; update agy",
-          400,
-          true
-        );
-      }
-      if (part.type === "unsupported") {
-        throw new AgyTurnError(
-          `agy: inline ${part.mimeType} input is not supported by ACP; send it as a URL`,
-          400,
-          true
-        );
-      }
-    }
   }
 
   /**
@@ -1137,17 +1153,8 @@ export class AgyAcpProcess implements BridgePeer {
 
   /** The bookkeeping one running turn needs, made current. */
   private startTurn(input: AgyPromptInput): TurnState {
-    const turn: TurnState = {
-      text: new AgentTextFilter(),
-      thinking: "",
-      /** Everything already handed to `onText`, which the result must repeat. */
-      emitted: "",
-      onText: input.onText,
-      onThinking: input.onThinking,
-      cancelRequested: false,
-      toolCalls: [] as AgyToolCall[],
-      handoffRequested: false,
-    };
+    if (!this.nextCallId) this.nextCallId = nextReplayCallId(input.messages);
+    const turn = createTurn(input);
     this.turn = turn;
     this.touch();
     return turn;
@@ -1173,6 +1180,7 @@ export class AgyAcpProcess implements BridgePeer {
       if (turn.cancelRequested) return;
       turn.cancelRequested = true;
       this.conn?.notify("session/cancel", { sessionId: this.sessionId });
+      if (turn.handoffRequested) this.dispose("agy bridge: aborted pending tool");
     };
     input.signal?.addEventListener("abort", abort, { once: true });
     return abort;
@@ -1213,6 +1221,12 @@ export class AgyAcpProcess implements BridgePeer {
    */
   private continuation(messages: AgyMessage[]): number | null {
     if (this.hasSentFirstTurn && !hasPrefix(messages, this.sentMessages)) return null;
+    // Only the next user turn can answer the suspended prompt.
+    if (this.clientTools.waiting) {
+      const last = messages.at(-1);
+      if (messages.length !== this.sentMessages.length + 1) return null;
+      if (last?.role !== "user" || !last.toolResults) return null;
+    }
     return this.sentMessages.length;
   }
 
@@ -1264,6 +1278,9 @@ export class AgyAcpProcess implements BridgePeer {
     this.sessionTokens = 0;
     this.sentMessages = [];
     this.instructionsInSession = false;
+    this.nativeOrchestratorSelected = false;
+    this.configOptions = [];
+    this.legacyModels = [];
   }
 
   /**
@@ -1294,6 +1311,8 @@ export class AgyAcpProcess implements BridgePeer {
       this.currentModel =
         typeof models.currentModelId === "string" ? models.currentModelId : this.currentModel;
       if (Array.isArray(session.configOptions)) this.configOptions = session.configOptions;
+      else if (this.nativeOrchestratorSelected) this.configOptions = [];
+      this.legacyModels = legacyModelChoices(session.models);
     } catch {
       // agy does not have it any more; a new session is the only answer that
       // still serves the caller.
@@ -1322,7 +1341,7 @@ export class AgyAcpProcess implements BridgePeer {
     }
     const idleMs = configured("AGY_BRIDGE_IDLE_MS", DEFAULT_IDLE_MS);
     this.idleTimer = setTimeout(() => {
-      if (this.turn || this.reserved || this.starting) this.touch();
+      if (this.turn || this.reserved || this.starting || this.clientTools.waiting) this.touch();
       else this.dispose("agy bridge: idle");
     }, idleMs);
     this.idleTimer.unref?.();
@@ -1333,6 +1352,7 @@ export class AgyAcpProcess implements BridgePeer {
     this.disposed = true;
     if (this.idleTimer) clearTimeout(this.idleTimer);
     unregisterBridgePeer(this.token);
+    this.clientTools.close();
     this.catalog.dispose();
     this.markDead(new Error(reason));
     if (this.child?.pid) {
@@ -1372,6 +1392,23 @@ export class AgyAcpProcess implements BridgePeer {
 // names, and a caller of this module should not have to reach into the bridge.
 export { ideToolOf };
 
+/** Read CLI metadata at sign-in without starting a model turn or borrowing a pooled session. */
+export async function probeAgyAccountTier(agyPath: string, home: string, connectionId?: string) {
+  return inAccount(home, async () => {
+    const extraEnv = await connectionProxyEnv(connectionId, undefined, "account");
+    const probe = new AgyAcpProcess(
+      crypto.randomUUID(),
+      { agyPath, workDir: process.cwd(), tools: [], extraEnv },
+      () => {}
+    );
+    try {
+      return await probe.probeTier();
+    } finally {
+      probe.dispose("agy bridge: sign-in tier probe finished");
+    }
+  });
+}
+
 // ── The pool ────────────────────────────────────────────────────────────────
 
 const processes = new Map<string, AgyAcpProcess>();
@@ -1400,11 +1437,22 @@ export function processKey(parts: {
   agyPath: string;
   model?: string | null;
   home?: string | null;
+  accountContext?: string;
+  extraEnv?: Record<string, string>;
 }): string {
   const { connectionId, conversationId, agyPath, model, home } = parts;
+  const route = agyProxyFingerprint(parts.extraEnv);
   return crypto
     .createHash("sha256")
-    .update([connectionId, conversationId, agyPath, model || "", home || ""].join("\0"))
+    .update(
+      JSON.stringify([
+        connectionId,
+        conversationId,
+        agyRuntimeIdentity(agyPath, home ?? null, parts.accountContext),
+        model || "",
+        route,
+      ])
+    )
     .digest("hex");
 }
 
@@ -1423,6 +1471,7 @@ export type AgyPromptRequest = AgyPromptInput & {
   conversationId?: string;
   workDir: string;
   agyPath?: string | null;
+  accountContext?: string;
   /** Per-account egress (sticky proxy) and other spawn-only variables. */
   extraEnv?: Record<string, string>;
 };
@@ -1442,16 +1491,18 @@ export async function runAgyPrompt(request: AgyPromptRequest): Promise<AgyTurnRe
     agyPath,
     model: request.model,
     home: currentHome(),
+    accountContext: request.accountContext,
+    extraEnv: request.extraEnv,
   });
 
   const existing = reuseInstance(key, request);
-  if (existing) return existing.prompt(request);
+  if (existing) return existing.prompt({ ...request, sessionId: existing.activeSessionId });
 
   const limit = Math.max(1, configured("AGY_BRIDGE_MAX_PROCS", DEFAULT_MAX_PROCS));
   if (processes.size + retiring.size >= limit) {
     await makeRoom();
     const admitted = reuseInstance(key, request);
-    if (admitted) return admitted.prompt(request);
+    if (admitted) return admitted.prompt({ ...request, sessionId: admitted.activeSessionId });
     if (processes.size + retiring.size >= limit) throw poolBusy();
   }
   const instance = createInstance(key, request, agyPath);
@@ -1459,6 +1510,26 @@ export async function runAgyPrompt(request: AgyPromptRequest): Promise<AgyTurnRe
     return await instance.prompt(request);
   } finally {
     if (singleUse) instance.dispose("agy bridge: scoped request ended");
+  }
+}
+
+export async function inspectAgyAcpModels(
+  connectionId: string,
+  agyPath: string,
+  workDir: string,
+  extraEnv?: Record<string, string>
+): Promise<AgyOfferedModel[]> {
+  const capacity = Math.max(1, configured("AGY_BRIDGE_MAX_PROCS", DEFAULT_MAX_PROCS));
+  if (processes.size + retiring.size >= capacity) throw poolBusy();
+  const instance = createInstance(
+    `catalog:${crypto.randomUUID()}`,
+    { connectionId, workDir, agyPath, extraEnv, parts: [] },
+    agyPath
+  );
+  try {
+    return await instance.modelChoices();
+  } finally {
+    instance.dispose("agy bridge: catalog read ended");
   }
 }
 
@@ -1470,7 +1541,7 @@ function poolBusy(): AgyTurnError {
 async function makeRoom(): Promise<void> {
   if (waitingForRetirement) throw poolBusy();
   if (!retiring.size) {
-    const idle = [...processes.values()].find((instance) => instance.isIdle);
+    const idle = [...processes.values()].find((instance) => instance.canEvict);
     if (!idle) throw poolBusy();
     idle.dispose("agy bridge: pool pressure");
   }
@@ -1518,6 +1589,11 @@ function reuseInstance(key: string, request: AgyPromptRequest): AgyAcpProcess | 
     return undefined;
   }
   if (!instance.isIdle) throw conversationBusy();
+  // Text cannot replace a missing result. Only attachments still require a full prompt replay.
+  const last = request.messages?.at(-1);
+  if (!instance.canEvict && (last?.toolResults || !last?.parts.some((p) => p.type !== "text"))) {
+    return instance;
+  }
   if (request.messages?.length && !instance.holdsHistory(request.messages)) {
     instance.dispose("agy bridge: conversation diverged");
     processes.delete(key);
@@ -1537,6 +1613,8 @@ function createInstance(key: string, request: AgyPromptRequest, agyPath: string)
       tools: request.tools || [],
       model: request.model,
       effort: request.effort,
+      explicitEffort: request.explicitEffort,
+      nativeOrchestrator: request.nativeOrchestrator,
       extraEnv: request.extraEnv,
     },
     (disposedKey, disposed, closed) => {

@@ -177,6 +177,16 @@ test("Codex quota rows use stable OpenAI Codex order with banked reset credits l
   assert.equal(providerLimitUtils.formatQuotaLabel(parsed[4].name), "Banked Reset Credits");
 });
 
+test("a small measured Antigravity balance does not display as exhausted", () => {
+  for (const provider of ["antigravity", "agy", "agy-acp", "google-ai-ultra-hermes"]) {
+    const [row] = providerLimitUtils.parseQuotaData(provider, {
+      quotas: { monthly: { remainingPercentage: 0.25, unlimited: true } },
+    });
+    assert.equal(providerLimitUtils.getQuotaRemainingPercentage(row), 0.25);
+    assert.equal(providerLimitUtils.displayQuotaPercent(row), 0.25);
+  }
+});
+
 test("percentage-only quotas hide redundant usage counts while counted quotas keep them", () => {
   const codex = providerLimitUtils.parseQuotaData("codex", {
     quotas: {

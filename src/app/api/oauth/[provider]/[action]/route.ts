@@ -16,6 +16,7 @@ import {
   findExistingOAuthConnectionMatch,
 } from "@/lib/oauth/connectionPersistence";
 import { persistAgyAcpOAuthConnection } from "@/lib/oauth/utils/agyAcpAccounts";
+import { ensureAgyBinary } from "@omniroute/open-sse/services/agyCliPlatform.ts";
 import { AgyAuthFileError } from "@/lib/oauth/utils/agyAuthImport";
 import { createDeviceFlowTicket, getDeviceFlowTicketStatus } from "@/lib/oauth/deviceFlowTickets";
 import {
@@ -619,7 +620,9 @@ export async function POST(
       if (provider === "agy-acp") {
         // The ACP executor spawns `agy` in the connection's home, so the token
         // has to reach the CLI's token file — the row alone cannot carry it.
-        connection = await persistAgyAcpOAuthConnection({ tokenData, existing: match });
+        const local = request.headers.get(AUTHZ_HEADER_PEER_LOCALITY) === "loopback";
+        const binary = local ? await ensureAgyBinary() : null;
+        connection = await persistAgyAcpOAuthConnection({ tokenData, existing: match, binary });
       } else {
         const matchId = typeof match?.id === "string" ? match.id : null;
         if (matchId) {

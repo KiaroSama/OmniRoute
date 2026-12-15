@@ -1,4 +1,12 @@
 import { readCacheReadCounter } from "../../utils/usageEvidence.ts";
+import { isHermesTransport } from "./responsesToolHistory.ts";
+
+/** A conflicting Hermes receipt remains available to accounting, but cannot prove a client hit. */
+export function hasConflictingHermesRead(provider: unknown, value: unknown): boolean {
+  if (!isHermesTransport(provider)) return false;
+  const prompt = toRecord(value).prompt_tokens;
+  return typeof prompt === "number" && (readChatCacheReadCounter(value) ?? 0) > prompt;
+}
 
 function toRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)

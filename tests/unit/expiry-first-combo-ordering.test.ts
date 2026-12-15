@@ -411,6 +411,21 @@ describe("expiry-first combo ordering", () => {
     assert.ok(scoreB > scoreA, `unscoped control: B ${scoreB} should beat A ${scoreA}`);
   });
 
+  it("uses fresh tiered telemetry instead of an expired exact Antigravity window", async () => {
+    const id = await createConnection("agy", "tiered");
+    const resetAt = new Date(Date.now() + 60_000).toISOString();
+    setQuotaCache(id, "agy", {
+      "gemini-3.8-flash-high": {
+        remainingPercentage: 0,
+        resetAt: new Date(Date.now() - 1).toISOString(),
+      },
+      "gemini-3.8-flash-tiered": { remainingPercentage: 75, resetAt },
+    });
+    assert.deepEqual(buildScopedExpiryQuotaView(id, "agy", "gemini-3.8-flash-high"), {
+      windows: { "gemini-3.8-flash-tiered": { percentUsed: 0.25, resetAt } },
+    });
+  });
+
   it("case 17: Codex Spark scope selects only Spark-keyed windows", async () => {
     const aId = await createConnection("codex", "c17-a");
     setQuotaCache(aId, "codex", {

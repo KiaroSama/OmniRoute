@@ -90,7 +90,7 @@ from that server.
 | Command                    | Tool                           | What it writes                                                                                                                                                    | Key flags                                                                                                                                  | Local vs remote |
 | -------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | --------------- |
 | `omniroute setup-codex`    | OpenAI Codex CLI               | `~/.codex/<name>.config.toml` — one profile per compatible text model (`codex --profile <name>`)                                                                  | `--remote` `--api-key` `--only` `--dry-run` `--port` `--codex-home`                                                                        | Both            |
-| `omniroute setup-claude`   | Claude Code                    | `~/.claude/profiles/<name>/settings.json` — one profile per matched model (`CLAUDE_CONFIG_DIR`)                                                                   | `--remote` `--api-key` `--only` `--dry-run` `--port` `--claude-home`                                                                       | Both            |
+| `omniroute setup-claude`   | Claude Code                    | `~/.claude/profiles/<name>/settings.json` — one profile per matched model (`CLAUDE_CONFIG_DIR`)                                                                   | `--remote` `--api-key` `--only` `--dry-run` `--port` `--claude-home` `--media` `--profile`                                                 | Both            |
 | `omniroute setup-opencode` | OpenCode (openai-compatible)   | `~/.config/opencode/opencode.json` — `omniroute` provider with every catalog model (`opencode -m omniroute/<model>`)                                              | `--remote` `--api-key` `--only` `--model` `--dry-run` `--port`                                                                             | Both            |
 | `omniroute setup-cline`    | Cline                          | `~/.cline/data/{globalState,secrets}.json` (CLI mode) + prints VS Code extension settings                                                                         | `--remote` `--api-key` `--model` `--yes` `--dry-run` `--port` `--cline-dir`                                                                | Both            |
 | `omniroute setup-kilo`     | Kilo Code                      | `~/.local/share/kilo/auth.json` (CLI) + merges `kilocode.*` into VS Code `settings.json` if present                                                               | `--remote` `--api-key` `--model` `--yes` `--dry-run` `--port` `--auth-path` `--vscode-settings`                                            | Both            |
@@ -471,6 +471,20 @@ Optional: `OMNIROUTE_SMOKE_TARGETS="codex,opencode,qwen"` restricts the sweep;
 
 ---
 
+## Disconnect, reconnect or uninstall
+
+`omniroute config disconnect <tool>` takes OmniRoute out of Claude Code (`claude`) or Codex
+(`codex`). When a backup from before OmniRoute exists, it puts back the values those settings
+had there. The Codex `OPENAI_API_KEY` in `~/.codex/auth.json` is the exception: it is only
+removed, never restored, so put your own key back yourself if you had one. `omniroute config reconnect <tool>` copies the OmniRoute settings back from the
+newest backup taken while the tool was connected. Both work with OmniRoute stopped: they edit
+the tool's own files and reuse the backups in `<DATA_DIR>/backups/<tool>/`. See
+[When OmniRoute itself is unreachable](../architecture/RESILIENCE_GUIDE.md#when-omniroute-itself-is-unreachable).
+
+`omniroute uninstall` removes the global npm package and keeps the data directory.
+`omniroute uninstall --full` also erases the data directory, after copying the client
+configuration backups out of it. See the [Uninstall Guide](./UNINSTALL.md).
+
 ## See also
 
 - [Claude Code configuration](./CLAUDE-CODE-CONFIGURATION.md) — the deeper Claude Code guide
@@ -478,3 +492,4 @@ Optional: `OMNIROUTE_SMOKE_TARGETS="codex,opencode,qwen"` restricts the sweep;
 - [Remote Mode](./REMOTE-MODE.md) — contexts, scoped access tokens, driving a remote server
 - [CLI Tools reference](../reference/CLI-TOOLS.md) — the full catalog of supported tools + dashboard pages
 - [Setup Guide](./SETUP_GUIDE.md) — install methods and first-run onboarding
+- [Uninstall Guide](./UNINSTALL.md) — revert client configuration and remove OmniRoute

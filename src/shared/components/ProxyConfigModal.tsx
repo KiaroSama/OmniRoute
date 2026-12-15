@@ -1,20 +1,25 @@
 "use client";
 
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useTranslations } from "next-intl";
 import { Field } from "@omniroute/ui-kit/field";
 import Icon from "./Icon";
+import ProxyExitLocation from "./ProxyExitLocation";
 import Modal from "./Modal";
 import Button from "./Button";
-import Input from "./Input";
 import SegmentedControl from "./SegmentedControl";
 import SearchableSelectField from "@/shared/components/SearchableSelectField";
 import {
-  type ProxyAssignmentItem,
-  normalizeScopeId,
-  isSameScopeAssignment,
-  selectScopeAssignment,
-} from "./proxyAssignment";
+  readJson,
+  fetchAssignmentForScope,
+  fetchRegistryProxy,
+  fetchProxyUsage,
+  isRedactedSecret,
+} from "./proxyConfigPersistence";
+import ProxyCustomFields, { isManagedProxySource } from "./ProxyCustomFields";
+import { saveManagedSource } from "./managedProxySave";
+import { probeManagedSource } from "./managedProxyProbe";
+import { isSameScopeAssignment, selectScopeAssignment } from "./proxyAssignment";
 
 const ALL_PROXY_TYPES = [
   { value: "http", label: "HTTP" },
@@ -44,6 +49,7 @@ type ProxyRegistryItem = {
   username?: string | null;
   password?: string | null;
   source?: string | null;
+  notes?: string | null;
 };
 
 type ProxyConfigModalProps = {
@@ -75,52 +81,7 @@ function getCustomProxyName(level: ProxyConfigLevel, levelId?: string, levelLabe
   return `Custom Provider Proxy${suffix}`;
 }
 
-async function readJson(response: Response) {
-  return response.json().catch(() => ({}));
-}
-
-async function fetchAssignmentForScope(scope: string, scopeId: string | null) {
-  const params = new URLSearchParams({ scope });
-  if (scopeId) params.set("scopeId", scopeId);
-
-  const res = await fetch(`/api/settings/proxies/assignments?${params}`);
-  if (!res.ok) return null;
-
-  const payload = await readJson(res);
-  const items: ProxyAssignmentItem[] = Array.isArray(payload?.items) ? payload.items : [];
-  return selectScopeAssignment(items, scope, scopeId);
-}
-
-async function fetchRegistryProxy(proxyId: string, cachedProxies: ProxyRegistryItem[]) {
-  const cached = cachedProxies.find((proxy) => proxy.id === proxyId);
-  if (cached) return cached;
-
-  const res = await fetch(`/api/settings/proxies?id=${encodeURIComponent(proxyId)}`);
-  if (!res.ok) return null;
-  return (await readJson(res)) as ProxyRegistryItem;
-}
-
-async function fetchProxyUsage(proxyId: string) {
-  const res = await fetch(`/api/settings/proxies?id=${encodeURIComponent(proxyId)}&whereUsed=1`);
-  if (!res.ok) return [];
-
-  const payload = await readJson(res);
-  const assignments: ProxyAssignmentItem[] = Array.isArray(payload?.assignments)
-    ? payload.assignments
-    : [];
-  const seen = new Set<string>();
-  return assignments.filter((assignment) => {
-    const key = `${assignment.scope || ""}:${normalizeScopeId(assignment.scopeId) || ""}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-}
-
-function isRedactedSecret(value?: string | null) {
-  return value === "***";
-}
-
+/** Configure a scope with a saved proxy, ordinary endpoint, or managed-core source. */
 export default function ProxyConfigModal({
   isOpen,
   onClose,
@@ -141,6 +102,7 @@ export default function ProxyConfigModal({
   );
   const [proxyType, setProxyType] = useState("http");
   const [host, setHost] = useState("");
+  const [managedCore, setManagedCore] = useState("");
   const [port, setPort] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -148,23 +110,46 @@ export default function ProxyConfigModal({
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null);
+  const testRequest = useRef<AbortController | null>(null);
+  // A response belongs only to the proxy that was tested.
+  useEffect(() => {
+    return () => {
+      testRequest.current?.abort();
+      testRequest.current = null;
+      setTesting(false);
+      setTestResult(null);
+    };
+  }, [
+    isOpen,
+    level,
+    levelId,
+    mode,
+    selectedProxyId,
+    proxyType,
+    host,
+    managedCore,
+    port,
+    username,
+    password,
+  ]);
   const [loading, setLoading] = useState(true);
   const [inheritedFrom, setInheritedFrom] = useState(null);
   const [hasOwnProxy, setHasOwnProxy] = useState(false);
   const [formError, setFormError] = useState(null);
 
-  const getDefaultPort = (type) => {
+  const getDefaultPort = (type: string) => {
     if (type === "socks5") return "1080";
     if (type === "https") return "443";
     return "8080";
   };
 
-  // Reset transient state when the modal opens (render-time adjustment per
-  // react.dev "You Might Not Need an Effect" — replaces the synchronous
-  // setStates the load effect used to issue).
-  const [prevIsOpen, setPrevIsOpen] = useState(isOpen);
-  if (isOpen !== prevIsOpen) {
-    setPrevIsOpen(isOpen);
+  // Never carry a pasted source or core choice into another scope or opening.
+  const openScope = isOpen ? `${level}:${levelId ?? ""}` : null;
+  const [prevScope, setPrevScope] = useState(openScope);
+  if (openScope !== prevScope) {
+    setPrevScope(openScope);
+    setManagedCore("");
+    setHost("");
     if (isOpen) {
       setTestResult(null);
       setFormError(null);
@@ -194,14 +179,19 @@ export default function ProxyConfigModal({
   useEffect(() => {
     if (!isOpen) return;
 
+    const controller = new AbortController();
+    const options = { cache: "no-store", signal: controller.signal } as const;
+
     const loadProxy = async () => {
       try {
         let hasSavedAssignment = false;
         let registryItems: ProxyRegistryItem[] = [];
         let runtimeSocks5 = BUILD_TIME_SOCKS5;
-        const registryRes = await fetch("/api/settings/proxies");
+        const registryRes = await fetch("/api/settings/proxies", options);
+        if (controller.signal.aborted) return;
         if (registryRes.ok) {
           const registryPayload = await registryRes.json();
+          if (controller.signal.aborted) return;
           registryItems = Array.isArray(registryPayload?.items) ? registryPayload.items : [];
           setSavedProxies(registryItems);
           if (typeof registryPayload?.socks5Enabled === "boolean") {
@@ -219,9 +209,14 @@ export default function ProxyConfigModal({
         if (scopeId) {
           assignmentParams.set("scopeId", scopeId);
         }
-        const assignmentRes = await fetch(`/api/settings/proxies/assignments?${assignmentParams}`);
+        const assignmentRes = await fetch(
+          `/api/settings/proxies/assignments?${assignmentParams}`,
+          options
+        );
+        if (controller.signal.aborted) return;
         if (assignmentRes.ok) {
           const assignmentPayload = await assignmentRes.json();
+          if (controller.signal.aborted) return;
           const items = Array.isArray(assignmentPayload?.items) ? assignmentPayload.items : [];
           const target = selectScopeAssignment(items, scope, scopeId);
           if (target?.proxyId) {
@@ -229,7 +224,10 @@ export default function ProxyConfigModal({
             setHasOwnProxy(true);
             hasSavedAssignment = true;
             const assignedProxy = registryItems.find((item) => item.id === target.proxyId);
-            if (assignedProxy?.source === DASHBOARD_CUSTOM_PROXY_SOURCE) {
+            if (
+              assignedProxy?.source === DASHBOARD_CUSTOM_PROXY_SOURCE &&
+              !assignedProxy.notes?.includes('"managedProxyId"')
+            ) {
               const normalizedType = String(assignedProxy.type || "http").toLowerCase();
               const hasTypeOption = runtimeProxyTypes.some(
                 (entry) => entry.value === normalizedType
@@ -264,9 +262,11 @@ export default function ProxyConfigModal({
         // Load own proxy
         const params = new URLSearchParams({ level });
         if (levelId) params.set("id", levelId);
-        const res = await fetch(`/api/settings/proxy?${params}`);
+        const res = await fetch(`/api/settings/proxy?${params}`, options);
+        if (controller.signal.aborted) return;
         if (res.ok) {
           const data = await res.json();
+          if (controller.signal.aborted) return;
           const proxy = data.proxy;
           if (proxy && proxy.host) {
             const normalizedType = String(proxy.type || "http").toLowerCase();
@@ -293,9 +293,11 @@ export default function ProxyConfigModal({
         // Check inherited proxy (for non-global levels)
         if (level !== "global" && levelId) {
           // Try to resolve the effective proxy to show inheritance info
-          const fullConfig = await fetch("/api/settings/proxy");
+          const fullConfig = await fetch("/api/settings/proxy", options);
+          if (controller.signal.aborted) return;
           if (fullConfig.ok) {
             const config = await fullConfig.json();
+            if (controller.signal.aborted) return;
             // Determine inheritance source
             if (level === "key") {
               // Check combo, provider, global
@@ -312,15 +314,24 @@ export default function ProxyConfigModal({
           }
         }
       } catch (error) {
-        console.error("Error loading proxy config:", error);
+        if (!controller.signal.aborted) console.error("Error loading proxy config:", error);
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
 
-    loadProxy();
+    void loadProxy();
+    return () => controller.abort();
   }, [isOpen, level, levelId, resetFields, socks5HiddenError, levelGlobalLabel]);
 
+  const managedSource = mode === "custom" && isManagedProxySource(host);
+  const managedError = !socks5Enabled
+    ? socks5HiddenError
+    : !managedCore
+      ? t("errorSelectManagedCore")
+      : null;
+
+  /** Reuse custom entries only when this scope owns them exclusively. */
   const handleSave = async () => {
     if (mode === "saved" && !selectedProxyId) {
       setFormError(t("errorSelectSavedProxy"));
@@ -350,6 +361,18 @@ export default function ProxyConfigModal({
           if (levelId) clearParams.set("id", levelId);
           await fetch(`/api/settings/proxy?${clearParams.toString()}`, { method: "DELETE" });
         }
+      } else if (managedSource) {
+        if (managedError) {
+          setFormError(managedError);
+          return;
+        }
+        res = await saveManagedSource(
+          managedCore,
+          host.trim(),
+          getCustomProxyName(level, levelId, levelLabel),
+          scope,
+          scopeId
+        );
       } else {
         const trimmedHost = String(host || "").trim();
         const normalizedPort = Number(String(port || "").trim() || getDefaultPort(proxyType));
@@ -360,11 +383,10 @@ export default function ProxyConfigModal({
           type: proxyType,
           host: trimmedHost,
           port: normalizedPort,
-          status: "active",
           source: DASHBOARD_CUSTOM_PROXY_SOURCE,
           notes: DASHBOARD_CUSTOM_PROXY_NOTES,
         };
-        const createPayload: Record<string, unknown> = { ...proxy };
+        const createPayload: Record<string, unknown> = { ...proxy, status: "active" };
         const assignmentPayload = { scope, scopeId };
 
         if (username !== "***" && normalizedUsername) {
@@ -377,8 +399,11 @@ export default function ProxyConfigModal({
         const existingAssignment = await fetchAssignmentForScope(scope, scopeId);
         let safeExistingProxyId: string | null = null;
         if (existingAssignment?.proxyId) {
-          const existingProxy = await fetchRegistryProxy(existingAssignment.proxyId, savedProxies);
-          if (existingProxy?.source === DASHBOARD_CUSTOM_PROXY_SOURCE) {
+          const existingProxy = await fetchRegistryProxy(existingAssignment.proxyId);
+          if (
+            existingProxy?.source === DASHBOARD_CUSTOM_PROXY_SOURCE &&
+            !existingProxy.notes?.includes('"managedProxyId"')
+          ) {
             const usage = await fetchProxyUsage(existingAssignment.proxyId);
             if (
               usage.length === 1 &&
@@ -430,7 +455,7 @@ export default function ProxyConfigModal({
       if (!payload) {
         payload = await readJson(res);
       }
-      if (!res.ok) {
+      if (!res.ok || (managedSource && !payload?.id)) {
         setFormError(payload?.error?.message || t("errorSaveProxy"));
         return;
       }
@@ -492,10 +517,27 @@ export default function ProxyConfigModal({
   };
 
   const handleTest = async () => {
+    testRequest.current?.abort();
+    const controller = new AbortController();
+    testRequest.current = controller;
     setFormError(null);
     setTesting(true);
     setTestResult(null);
     try {
+      if (managedSource) {
+        if (managedError) {
+          setFormError(managedError);
+          return;
+        }
+        const result = await probeManagedSource(
+          managedCore,
+          String(host).trim(),
+          t("connectionFailed"),
+          controller.signal
+        );
+        if (!controller.signal.aborted) setTestResult(result);
+        return;
+      }
       let proxy: {
         type: string;
         host: string;
@@ -538,11 +580,13 @@ export default function ProxyConfigModal({
       }
 
       const res = await fetch("/api/settings/proxy/test", {
+        signal: controller.signal,
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(testProxyId ? { proxy, proxyId: testProxyId } : { proxy }),
       });
       const data = await res.json().catch(() => ({}));
+      if (controller.signal.aborted) return;
       if (!res.ok) {
         const message = data?.error?.message || t("connectionFailed");
         setTestResult({ success: false, error: message });
@@ -551,10 +595,14 @@ export default function ProxyConfigModal({
       }
       setTestResult(data);
     } catch (error) {
+      if (controller.signal.aborted) return;
       setTestResult({ success: false, error: error.message });
       setFormError(error.message || t("connectionFailed"));
     } finally {
-      setTesting(false);
+      if (testRequest.current === controller) {
+        testRequest.current = null;
+        setTesting(false);
+      }
     }
   };
 
@@ -562,7 +610,9 @@ export default function ProxyConfigModal({
     level === "global"
       ? t("titleGlobal")
       : t("titleLevel", {
-          level: t(`level${level.charAt(0).toUpperCase() + level.slice(1)}` as any),
+          level: t(
+            level === "key" ? "levelKey" : level === "combo" ? "levelCombo" : "levelProvider"
+          ),
           label: levelLabel || levelId || "",
         });
 
@@ -614,69 +664,24 @@ export default function ProxyConfigModal({
           )}
 
           {mode === "custom" && (
-            <>
-              <Field label={t("proxyType")}>
-                <SegmentedControl
-                  semantics="radio"
-                  aria-label={t("proxyType")}
-                  className="w-full"
-                  value={proxyType}
-                  onChange={setProxyType}
-                  options={proxyTypes.map((pt) => ({ value: pt.value, label: pt.label }))}
-                />
-              </Field>
-
-              {/* Host + Port */}
-              <div className="grid grid-cols-3 gap-3">
-                <Input
-                  className="col-span-2"
-                  label={t("host")}
-                  type="text"
-                  value={host}
-                  onChange={(e) => setHost(e.target.value)}
-                  placeholder={t("hostPlaceholder")}
-                />
-                <Input
-                  label={t("port")}
-                  type="text"
-                  value={port}
-                  onChange={(e) => setPort(e.target.value)}
-                  placeholder={getDefaultPort(proxyType)}
-                />
-              </div>
-
-              {/* Auth Toggle */}
-              <div>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  aria-expanded={showAuth}
-                  onClick={() => setShowAuth(!showAuth)}
-                  className="gap-2 px-0 text-text-muted hover:text-text-main"
-                >
-                  <Icon name={showAuth ? "expand_less" : "expand_more"} size={16} />
-                  {t("authOptional")}
-                </Button>
-                {showAuth && (
-                  <div className="grid grid-cols-2 gap-3 mt-3">
-                    <Input
-                      label={t("username")}
-                      type="text"
-                      value={username}
-                      onChange={(e) => setUsername(e.target.value)}
-                      placeholder={t("usernamePlaceholder")}
-                    />
-                    <Input
-                      label={t("password")}
-                      type="password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder={t("passwordPlaceholder")}
-                    />
-                  </div>
-                )}
-              </div>
-            </>
+            <ProxyCustomFields
+              proxyTypes={proxyTypes}
+              proxyType={proxyType}
+              setProxyType={setProxyType}
+              host={host}
+              setHost={setHost}
+              port={port}
+              setPort={setPort}
+              username={username}
+              setUsername={setUsername}
+              password={password}
+              setPassword={setPassword}
+              showAuth={showAuth}
+              setShowAuth={setShowAuth}
+              core={managedCore}
+              setCore={setManagedCore}
+              getDefaultPort={getDefaultPort}
+            />
           )}
 
           {/* Test Result */}
@@ -699,15 +704,18 @@ export default function ProxyConfigModal({
                 size={20}
                 className={testResult.success ? "text-success" : "text-error"}
               />
-              <div className="flex-1">
+              <div className="min-w-0 flex-1" role="status">
                 {testResult.success ? (
                   <div>
                     <span className="text-sm font-medium text-success">{t("connected")}</span>
-                    <span className="text-text-muted text-xs ml-2">
-                      {t("ip")}{" "}
-                      <span className="font-mono text-success">{testResult.publicIp}</span>
-                      {testResult.latencyMs && ` · ${testResult.latencyMs}ms`}
-                    </span>
+                    {testResult.latencyMs != null && (
+                      <span className="text-text-muted text-xs ms-2">{testResult.latencyMs}ms</span>
+                    )}
+                    <ProxyExitLocation
+                      publicIp={testResult.publicIp}
+                      country={testResult.country}
+                      observedAt={testResult.observedAt}
+                    />
                   </div>
                 ) : (
                   <div className="text-sm text-error">
@@ -732,7 +740,11 @@ export default function ProxyConfigModal({
                 icon="speed"
                 onClick={handleTest}
                 loading={testing}
-                disabled={mode === "saved" ? !selectedProxyId : !String(host || "").trim()}
+                disabled={
+                  mode === "saved"
+                    ? !selectedProxyId
+                    : (managedSource && !!managedError) || !String(host || "").trim()
+                }
               >
                 {t("testConnection")}
               </Button>

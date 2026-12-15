@@ -19,8 +19,15 @@
  * as they do for HTTP. Nothing about this transport leaks into the caller.
  */
 
-import os from "node:os";
+import { agyAccountContext, isCachedAgyNativeModel } from "../services/agyCliModels.ts";
 import { randomBytes } from "node:crypto";
+
+import {
+  AGY_NATIVE_ORCHESTRATOR_UNAVAILABLE,
+  agyNativeOrchestrator,
+  markAgyNativeOrchestratorFailure,
+} from "../services/agyNativeOrchestrator.ts";
+import { AgyNativeOrchestratorError } from "../services/agyCliProtocol.ts";
 
 import { buildErrorBody } from "../utils/error.ts";
 import { AGY_PROMPT_USAGE_SOURCE } from "../utils/agyPromptUsage.ts";
@@ -43,6 +50,8 @@ import {
   requiresAgySignIn,
   writeAccountToken,
 } from "../services/agyCliPlatform.ts";
+import { agyAcpTierPatch } from "../services/agyAcpTier.ts";
+import { connectionProxyEnv } from "../services/agyCliProxy.ts";
 import { antigravityBodyToMessages } from "../services/agyPromptRender.ts";
 import { classify429, decide429, SHORT_COOLDOWN_MS } from "../services/antigravity429Engine.ts";
 import { markConnectionQuotaExhausted } from "./antigravity.ts";
@@ -134,6 +143,9 @@ function checkTurnOutcome(
   if (result.stopReason === "cancelled" && !result.toolCalls.length) {
     throw new AgyTurnError("The ACP runtime cancelled the turn.", 502, true);
   }
+  if (result.thinking && !result.text.trim() && !result.toolCalls.length) {
+    throw new AgyTurnError("The ACP runtime returned no answer or tool call.", 502, true);
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -143,6 +155,29 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** The model names agy reports for this provider, so a bare id is passed through. */
 export function agyModelId(model: string): string {
   return model.replace(/^(?:antigravity|agy|agy-acp)\//, "");
+}
+
+const EFFORT_SUFFIX = /-(none|low|medium|high|xhigh|max)$/i;
+
+function bodyEffort(body: Record<string, unknown>): string | undefined {
+  const generation = isRecord(body.generationConfig) ? body.generationConfig : body;
+  const thinking = isRecord(generation.thinkingConfig) ? generation.thinkingConfig : {};
+  const output = isRecord(body.output_config) ? body.output_config : {};
+  for (const level of [output.effort, body.reasoning_effort, thinking.thinkingLevel]) {
+    if (typeof level !== "string") continue;
+    const normalized = level.trim().toLowerCase();
+    if (normalized === "minimal") return "none";
+    if (/^(none|low|medium|high|xhigh|max)$/.test(normalized)) return normalized;
+  }
+  return undefined;
+}
+
+export function agyEffort(model: string, ...bodies: Record<string, unknown>[]): string | undefined {
+  for (const body of bodies) {
+    const effort = bodyEffort(body);
+    if (effort !== undefined) return effort;
+  }
+  return model.match(EFFORT_SUFFIX)?.[1].toLowerCase();
 }
 
 // ── Rendering the reply as Antigravity frames ───────────────────────────────
@@ -162,7 +197,7 @@ function functionCallPart(call: AgyToolCall, index: number): CandidatePart {
       args: isRecord(call.arguments) ? call.arguments : {},
       // agy's own MCP layer does not mint a client-visible id, so one is made
       // here: the caller must be able to send the result back against it.
-      id: `agy_call_${index}`,
+      id: call.id ?? `agy_call_${index}`,
     },
   };
 }
@@ -183,8 +218,10 @@ export function replyParts(
   result: Pick<AgyTurnResult, "text" | "toolCalls" | "stopReason" | "usage"> & { thinking?: string }
 ): AgyReplyParts {
   const parts: CandidatePart[] = [];
-  const text = result.text || (result.stopReason === "cancelled" ? "" : result.thinking);
-  if (text) parts.push(textPart(text));
+  if (result.thinking && (result.text || result.toolCalls.length)) {
+    parts.push({ text: result.thinking, thought: true });
+  }
+  if (result.text) parts.push(textPart(result.text));
   result.toolCalls.forEach((call, index) => parts.push(functionCallPart(call, index)));
   const reply: AgyReplyParts = {
     parts,
@@ -228,6 +265,15 @@ export function finishReasonOf(stopReason: string, hasToolCalls: boolean): strin
 /** One Antigravity SSE frame, as `alt=sse` produces it. */
 function sseFrame(payload: Record<string, unknown>): string {
   return `data: ${JSON.stringify(payload)}\n\n`;
+}
+
+function agyPartFrame(model: string, part: CandidatePart): string {
+  return sseFrame({
+    response: {
+      candidates: [{ content: { role: "model", parts: [part] } }],
+      modelVersion: model,
+    },
+  });
 }
 
 /**
@@ -276,10 +322,16 @@ export function agyErrorResponse(error: unknown): Response {
       : status >= 500
         ? "provider_error"
         : "invalid_request_error";
-  return new Response(JSON.stringify(buildErrorBody(status, message, undefined, { type })), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
+  const code =
+    error instanceof AgyNativeOrchestratorError ? AGY_NATIVE_ORCHESTRATOR_UNAVAILABLE : undefined;
+  const response = new Response(
+    JSON.stringify(buildErrorBody(status, message, undefined, { type, code })),
+    {
+      status,
+      headers: { "Content-Type": "application/json" },
+    }
+  );
+  return code ? markAgyNativeOrchestratorFailure(response) : response;
 }
 
 // ── The plan agy reported ───────────────────────────────────────────────────
@@ -291,14 +343,12 @@ function persistAgyTier(
 ): void {
   const { connectionId, providerSpecificData } = credentials;
   if (!connectionId || !tier?.name) return;
-  if (providerSpecificData?.agyTier === tier.name && providerSpecificData.agyTierId === tier.id)
-    return;
+  if (providerSpecificData && !agyAcpTierPatch(providerSpecificData, tier.name, tier.id)) return;
   void getRegisteredConnectionStore()
     ?.mergeConnectionProviderSpecificData(connectionId, (current) => {
       // A turn may finish after the same connection has signed in to a new home.
       if (agyHomeOf({ providerSpecificData: current }) !== home) return null;
-      if (current.agyTier === tier.name && current.agyTierId === tier.id) return null;
-      return { agyTier: tier.name, agyTierId: tier.id };
+      return agyAcpTierPatch(current, tier.name, tier.id);
     })
     .catch(() => {
       // A failed badge write must not fail a completed turn.
@@ -315,6 +365,8 @@ export type AgyCliRequest = {
   provider?: string | null;
   signal?: AbortSignal | null;
   conversationId?: string;
+  explicitEffort?: boolean;
+  onSelectedEffort?: (effort: string | undefined) => void;
 };
 
 /**
@@ -331,29 +383,7 @@ export function clientInstructions(system: string): string {
   return text;
 }
 
-/**
- * The connection's own egress as proxy variables for the spawned CLI.
- *
- * The CLI runs outside OmniRoute's fetch, so the connection proxy has to be
- * handed to it. Keeping it per connection is what keeps rotating accounts on
- * their own IPs instead of hopping between them.
- */
-export async function connectionProxyEnv(connectionId?: string): Promise<Record<string, string>> {
-  if (!connectionId) return {};
-  const { resolveConnectionProxy } = await import("../services/connectionProxyFetch.ts");
-  const raw = (await resolveConnectionProxy(connectionId)) as Record<string, unknown> | null;
-  if (!raw) return {};
-  const host = typeof raw.host === "string" ? raw.host : "";
-  const port = typeof raw.port === "number" ? raw.port : Number(raw.port);
-  if (!host || !Number.isFinite(port)) return {};
-  const rawScheme = String(raw.protocol ?? raw.scheme ?? raw.type ?? "http").replace(":", "");
-  const scheme = rawScheme.startsWith("socks") ? "socks5" : rawScheme;
-  const user = typeof raw.username === "string" ? raw.username : "";
-  const pass = typeof raw.password === "string" ? raw.password : "";
-  const auth = user ? `${encodeURIComponent(user)}:${encodeURIComponent(pass)}@` : "";
-  const url = `${scheme}://${auth}${host}:${port}`;
-  return { HTTP_PROXY: url, HTTPS_PROXY: url, ALL_PROXY: url };
-}
+export { connectionProxyEnv };
 
 /**
  * Give a token-holding `agy-acp` row the home the CLI needs.
@@ -425,7 +455,11 @@ async function agyTurnHome(request: AgyCliRequest, credentials: AgyCliRequest["c
       );
     }
   }
-  return { home, agyPath: await ensureAgyBinary(process.env, home ?? os.homedir()) };
+  return { home, agyPath: await ensureAgyBinary() };
+}
+
+function outputTokenLimit(limit: unknown): number | undefined {
+  return typeof limit === "number" && Number.isInteger(limit) && limit > 0 ? limit : undefined;
 }
 
 /** The request one ACP turn runs with, from the translated body and the tool choice. */
@@ -434,29 +468,40 @@ async function agyTurnInput(
   inner: Record<string, unknown>,
   parsed: ReturnType<typeof antigravityBodyToMessages>,
   choice: ReturnType<typeof agyToolChoice>,
-  agyPath: string | null
+  agyPath: string | null,
+  home: string | null
 ) {
   const generation = isRecord(inner.generationConfig) ? inner.generationConfig : {};
   const limit = generation.maxOutputTokens;
-  const thinkingLevel = isRecord(generation.thinkingConfig)
-    ? generation.thinkingConfig.thinkingLevel
-    : undefined;
+  const envelope = isRecord(request.body) ? request.body : {};
+  const connectionId = request.credentials.connectionId || "default";
+  const model = agyModelId(request.model);
+  const accountContext = agyAccountContext(request.provider, request.credentials.authType);
+  const extraEnv = await connectionProxyEnv(request.credentials.connectionId);
+  const nativeOrchestrator =
+    Boolean(agyNativeOrchestrator(model)) ||
+    isCachedAgyNativeModel(connectionId, model, agyPath, home, accountContext, extraEnv);
+  const effort = agyEffort(nativeOrchestrator ? "" : model, envelope, inner);
   return {
-    connectionId: request.credentials.connectionId || "default",
-    conversationId: request.conversationId,
+    connectionId,
+    accountContext,
+    conversationId: request.credentials.connectionId ? request.conversationId : undefined,
     workDir: typeof inner.cwd === "string" ? inner.cwd : process.cwd(),
-    model: agyModelId(request.model),
+    model: nativeOrchestrator ? model : model.replace(EFFORT_SUFFIX, ""),
+    nativeOrchestrator,
     messages: parsed.messages,
     parts: parsed.messages.at(-1)?.parts ?? [],
     instructions: clientInstructions(parsed.system),
     tools: choice.tools,
     directive: choice.directive,
-    maxOutputTokens:
-      typeof limit === "number" && Number.isInteger(limit) && limit > 0 ? limit : undefined,
-    effort: typeof thinkingLevel === "string" ? thinkingLevel.toLowerCase() : undefined,
+    maxOutputTokens: outputTokenLimit(limit),
+    effort,
+    parallelToolCalls: (inner.parallel_tool_calls ?? envelope.parallel_tool_calls) !== false,
+    explicitEffort: request.explicitEffort,
+    onSelectedEffort: request.onSelectedEffort,
     signal: request.signal ?? undefined,
     agyPath,
-    extraEnv: await connectionProxyEnv(request.credentials.connectionId),
+    extraEnv,
   };
 }
 
@@ -475,6 +520,7 @@ export async function executeViaAgyCli(
   const inner = isRecord(envelope.request) ? envelope.request : envelope;
   const parsed = antigravityBodyToMessages(body);
   const modelId = agyModelId(model);
+  let nativeOrchestrator = Boolean(agyNativeOrchestrator(modelId));
   const noteQuotaFailure = (error: unknown) => {
     if (error instanceof AgyTurnError && error.status === 429) {
       markConnectionQuotaExhausted(
@@ -488,7 +534,8 @@ export async function executeViaAgyCli(
   try {
     const choice = agyToolChoice(inner, bridgeTools(body));
     const { home, agyPath } = await agyTurnHome(request, credentials);
-    const input = await agyTurnInput(request, inner, parsed, choice, agyPath);
+    const input = await agyTurnInput(request, inner, parsed, choice, agyPath, home);
+    nativeOrchestrator ||= input.nativeOrchestrator;
     const url = `agy-cli://${modelId}`;
 
     if (stream) {
@@ -519,7 +566,14 @@ export async function executeViaAgyCli(
     };
   } catch (error) {
     noteQuotaFailure(error);
-    return { response: agyErrorResponse(error), url: "agy-cli://error" };
+    const failure =
+      nativeOrchestrator && !(error instanceof AgyNativeOrchestratorError)
+        ? new AgyNativeOrchestratorError(
+            error instanceof Error ? error.message : "Native Orchestrator turn failed.",
+            error instanceof AgyTurnError ? error.status : 502
+          )
+        : error;
+    return { response: agyErrorResponse(failure), url: "agy-cli://error" };
   }
 }
 
@@ -546,28 +600,32 @@ async function streamAgyTurn(args: {
         started = true;
         ready.resolve();
       };
-      const chunk = (part: CandidatePart) =>
-        enqueue(
-          sseFrame({
-            response: {
-              candidates: [{ content: { role: "model", parts: [part] } }],
-              modelVersion: model,
-            },
-          })
-        );
+      const chunk = (part: CandidatePart) => enqueue(agyPartFrame(model, part));
+      // Delay the first frame until there is an answer or call. A thought alone is not a successful response.
+      let pendingThought = "";
       try {
         const result = await inAccount(home, () =>
           runAgyPrompt({
             ...input,
             signal: signal ? AbortSignal.any([signal, abort.signal]) : abort.signal,
-            onText: (text) => chunk({ text }),
-            onThinking: (text) => chunk({ text, thought: true }),
+            onText: (text) => {
+              if (pendingThought) {
+                chunk({ text: pendingThought, thought: true });
+                pendingThought = "";
+              }
+              chunk({ text });
+            },
+            onThinking: (text) => {
+              if (started) chunk({ text, thought: true });
+              else pendingThought += text;
+            },
           })
         );
         checkTurnOutcome(result, choice, signal);
         persistAgyTier(credentials, home, result.tier);
         const reply = replyParts(result);
-        if (result.text) reply.parts.shift();
+        if (pendingThought) chunk({ text: pendingThought, thought: true });
+        reply.parts = reply.parts.filter((part) => part.functionCall);
         enqueue(agySseBody(model, reply));
       } catch (error) {
         if (!started) {

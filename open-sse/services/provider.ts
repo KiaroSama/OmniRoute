@@ -32,7 +32,7 @@ const ANTHROPIC_COMPATIBLE_DEFAULTS = {
   baseUrl: "https://api.anthropic.com/v1",
 };
 
-function isOpenAICompatible(provider) {
+export function isOpenAICompatible(provider: unknown): provider is string {
   return typeof provider === "string" && provider.startsWith(OPENAI_COMPATIBLE_PREFIX);
 }
 

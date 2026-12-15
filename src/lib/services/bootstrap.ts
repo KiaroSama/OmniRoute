@@ -2,6 +2,7 @@ import { getVersionManagerTool } from "@/lib/db/versionManager";
 import { getSettings } from "@/lib/db/settings";
 import { markAllUnavailable } from "@/lib/db/serviceModels";
 import { isStoreEdition } from "@/lib/env/storeEdition";
+import { isSocks5ProxyEnabled } from "@omniroute/open-sse/utils/proxyDispatcher";
 import { resolveDedicatedCliproxyapiApiKey } from "@omniroute/open-sse/handlers/chatCore/cliproxyapiCredentials";
 import { registerSupervisor, getSupervisor } from "./registry";
 import { ServiceSupervisor } from "./ServiceSupervisor";
@@ -22,6 +23,7 @@ import { resolveSpawnArgs as singboxSpawnArgs, SINGBOX_DEFAULT_PORT } from "./in
 import { getOrCreateApiKey } from "./apiKey";
 import { scheduleServiceModelSync, stopServiceModelSync } from "./modelSync";
 import type { ServiceStatus } from "./types";
+import { restoreManagedProxyCoresSafely } from "./managedProxy/restore";
 import { getServiceProviderPlugin } from "./providerPlugins/registry";
 
 // 9router's port/health/lifecycle config is sourced from the plugin registry (#7333
@@ -159,6 +161,7 @@ const SERVICES: ServiceEntry[] = [
   },
 ];
 
+/** Bind each embedded service's configured port and credentials to its installer spawn factory. */
 function buildSpawnArgsFactory(
   cfg: ServiceEntry,
   apiKey: string
@@ -220,6 +223,7 @@ export async function bootstrapEmbeddedServices(): Promise<void> {
   }
 
   markStoreEditionModelsUnavailable(skipAutoStart);
+  if (!skipAutoStart && isSocks5ProxyEnabled()) await restoreManagedProxyCoresSafely();
 
   for (const cfg of SERVICES) {
     if (getSupervisor(cfg.tool)) continue;

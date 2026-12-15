@@ -76,7 +76,14 @@ function streamingDeps(rejection: unknown) {
 
 async function runLeg(rejection: unknown) {
   const ctx = streamingDeps(rejection);
-  const outcome = (await runStreamingResponse(ctx.deps)) as {
+  const { orchestrationPricing } = await import("../../../src/lib/usage/costCalculator.ts");
+  const { getApiKeyCodexServiceTier } =
+    await import("../../../src/lib/providers/codexApiKeyServiceMode.ts");
+  const outcome = (await runStreamingResponse({
+    ...ctx.deps,
+    orchestrationPricing,
+    getApiKeyCodexServiceTier,
+  })) as {
     response: { status?: number; errorCode?: string };
   };
   return { ...ctx, outcome };

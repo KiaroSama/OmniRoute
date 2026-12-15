@@ -1,0 +1,1 @@
+- **feat(sse):** Select native Orchestrator through Antigravity ACP when the signed-in session offers it.

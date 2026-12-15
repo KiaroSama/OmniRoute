@@ -54,6 +54,22 @@ const typesOf = (r: unknown): string[] => {
   return Array.isArray(content) ? content.map((b) => b?.type ?? "?") : [];
 };
 
+test("non-stream tool use never needs reasoning or a placeholder as visible text", () => {
+  const message = {
+    ...reasoningOnlyResponse.choices[0].message,
+    tool_calls: [
+      { id: "agy_call_0", type: "function", function: { name: "list", arguments: "{}" } },
+    ],
+  };
+  const response = {
+    ...reasoningOnlyResponse,
+    choices: [{ message, finish_reason: "tool_calls" }],
+  };
+  const translated = translateNonStreamingResponse(response, "openai", "claude", null, null, false);
+  assert.deepEqual(typesOf(translated), ["tool_use"]);
+  assert.doesNotMatch(JSON.stringify(translated), /The user just said|empty response/);
+});
+
 test("REGRESSION guard: non-stream reasoning-only with requestedThinking=false relays reasoning as a TEXT block (no thinking leak, no 502)", () => {
   // requestedThinking EXPLICITLY false — client opted out of thinking.
   const translated = translateNonStreamingResponse(

@@ -85,7 +85,11 @@ function geminiParts(body: JsonRecord): JsonRecord[] {
   return records(record(records(body.candidates)[0].content).parts);
 }
 
-function sendGemini(key: string, contents: JsonRecord[]): Promise<Response> {
+function sendGemini(
+  key: string,
+  contents: JsonRecord[],
+  functionCallingConfig?: JsonRecord
+): Promise<Response> {
   const modelAction = `${COMBO}:generateContent`;
   return postGemini(
     harness.buildRequest({
@@ -93,6 +97,7 @@ function sendGemini(key: string, contents: JsonRecord[]): Promise<Response> {
       authKey: key,
       body: {
         contents,
+        ...(functionCallingConfig && { toolConfig: { functionCallingConfig } }),
         tools: [{ functionDeclarations: [{ name: TOOL_NAME, parameters: PARAMETERS }] }],
       },
     }),
@@ -135,7 +140,7 @@ const clients: Record<ClientName, Client> = {
     },
   },
   anthropic: {
-    send(key, continuation) {
+    async send(key, continuation) {
       const messages: JsonRecord[] = [{ role: "user", content: REQUEST }];
       if (continuation) {
         messages.push({
@@ -698,3 +703,76 @@ test("A28 the planner's routing decision and the client's strict final JSON use 
   assert.deepEqual(answer.response_format, responseFormat);
   assert.deepEqual(answer.stop, stop);
 });
+
+for (const mode of ["ANY", "AUTO", "NONE"]) {
+  test(`Gemini ${mode} survives conversion before orchestration decides whether to run tools`, async () => {
+    const key = await seedCombo();
+    const calls = trackUpstream((model, attempt) => {
+      if (mode !== "NONE" && attempt === 1) return completion(model, planningResponse("finalize"));
+      return model === "o4-mini" ? completion(model, null, FOLLOW_UP) : completion(model, "Done.");
+    });
+    const result = await json(
+      await sendGemini(key, [{ role: "user", parts: [{ text: REQUEST }] }], {
+        mode,
+        ...(mode === "ANY" && { allowedFunctionNames: [TOOL_NAME] }),
+      })
+    );
+    const models = calls.map(({ body }) => body.model);
+    if (mode === "ANY") {
+      assert.deepEqual(models, ["o3-mini", "o4-mini"]);
+      assert.deepEqual(calls[1].body.tool_choice, NAMED_TOOL);
+      assert.deepEqual(clients.gemini.readTools(result), FOLLOW_UP);
+    } else {
+      assert.deepEqual(models, mode === "AUTO" ? ["o3-mini", "o3-mini"] : ["o3-mini"]);
+      assert.deepEqual(geminiParts(result), [{ text: "Done." }]);
+    }
+  });
+}
+
+for (const scenario of ["limit", "stall", "fresh"]) {
+  test(`Gemini tool image retains the native round boundary for ${scenario}`, async () => {
+    const key = await seedCombo(PLAN_MODEL, scenario === "stall" ? 3 : 1);
+    assert.ok(setModelCapabilityOverride(PLAN_MODEL, "vision", true));
+    assert.ok(setModelCapabilityOverride(EXECUTE_MODEL, "vision", true));
+    const round = [
+      { role: "model", parts: [{ functionCall: { name: TOOL_NAME, args: CALLS[0].args } }] },
+      {
+        role: "user",
+        parts: [
+          { functionResponse: { name: TOOL_NAME, response: { available: true } } },
+          { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } },
+        ],
+      },
+    ];
+    const calls = trackUpstream((model) => {
+      if (scenario !== "fresh") return completion(model, "Checked.");
+      return model === "o3-mini"
+        ? completion(model, planningResponse("execute"))
+        : completion(model, null, FOLLOW_UP);
+    });
+    const result = await json(
+      await sendGemini(key, [
+        { role: "user", parts: [{ text: REQUEST }] },
+        ...round,
+        ...(scenario === "stall" ? round : []),
+        ...(scenario === "fresh"
+          ? [{ role: "user", parts: [{ text: "Check another item." }] }]
+          : []),
+      ])
+    );
+    if (scenario === "fresh") {
+      assert.deepEqual(clients.gemini.readTools(result), FOLLOW_UP);
+      assert.deepEqual(
+        calls.map(({ body }) => body.model),
+        ["o3-mini", "o4-mini"]
+      );
+    } else {
+      assert.deepEqual(geminiParts(result), [{ text: "Checked." }]);
+      assert.equal(calls.length, 1);
+      assert.match(
+        JSON.stringify(calls[0].body.messages),
+        scenario === "stall" ? /same tool calls/ : /limit on observed completed tool rounds/
+      );
+    }
+  });
+}

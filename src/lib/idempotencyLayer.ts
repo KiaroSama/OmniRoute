@@ -11,6 +11,18 @@
  */
 
 import { getCachedSettings } from "@/lib/db/readCache";
+import { isFeatureFlagEnabled } from "@/shared/utils/featureFlags";
+
+export async function messagesReplayIsPrivate(): Promise<boolean> {
+  try {
+    if (isFeatureFlagEnabled("PII_RESPONSE_SANITIZATION")) return true;
+    if (process.env.CREDENTIAL_REDACTION_ENABLED === "true") return true;
+    const settings = await getCachedSettings();
+    return settings.credentialRedactionEnabled === true;
+  } catch {
+    return true;
+  }
+}
 
 const DEFAULT_WINDOW_MS = 5000;
 

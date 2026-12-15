@@ -153,6 +153,7 @@ export type ExecuteProviderRequestDeps = {
   getApiKeyCodexServiceTier?: (credentials: unknown) => EffectiveServiceTier | null;
   agentGoalPolicy: AgentGoalPolicy;
   agyConversationId?: string;
+  agyExplicitEffort?: boolean;
   assertManagedLeaseFence: (attemptConnectionId: string | null | undefined) => void;
   buildUpstreamHeadersForExecute: (modelToCall: string) => Record<string, string>;
   clientRawRequest: {
@@ -288,6 +289,7 @@ export async function executeProviderRequest(
   const {
     agentGoalPolicy,
     agyConversationId,
+    agyExplicitEffort,
     assertManagedLeaseFence,
     buildUpstreamHeadersForExecute,
     clientRawRequest,
@@ -560,6 +562,7 @@ export async function executeProviderRequest(
                             contextEditing: { enabled: contextEditingEnabled },
                             correlationId,
                             ...(agyConversationId && { agyConversationId }),
+                            agyExplicitEffort,
                           });
                         },
                         signal
@@ -711,7 +714,8 @@ export async function executeProviderRequest(
               let continueMidStreamEnabled = false;
               let throughputWatchdog =
                 resolveResilienceSettings(null).streamRecovery.throughputWatchdog;
-              if (okStatus && !orchestrationTurn) {
+              const canReplay = !orchestrationTurn && !nonReplayableRequest;
+              if (canReplay) {
                 try {
                   // Reuse the request-consolidated settings read (see line ~2076) — no
                   // second DB/cache hit. Default OFF when the setting is absent.
@@ -796,6 +800,8 @@ export async function executeProviderRequest(
                               nonReplayableRequest,
                               contextEditing: { enabled: contextEditingEnabled },
                               correlationId,
+                              ...(agyConversationId && { agyConversationId }),
+                              agyExplicitEffort,
                             });
                           },
                           signal
@@ -822,7 +828,7 @@ export async function executeProviderRequest(
               // Opt-in bounded continuation after a genuine finish_reason "length" (default OFF;
               // returns the stream untouched when the flag is off or the turn is not eligible).
               const guardLength = (source: ReadableStream<Uint8Array>) =>
-                orchestrationTurn
+                !canReplay
                   ? source
                   : maybeWrapLengthContinuation({
                       stream: source,
@@ -835,7 +841,7 @@ export async function executeProviderRequest(
                     });
 
               let clientBody: ReadableStream<Uint8Array>;
-              if (streamRecoveryEnabled || throughputWatchdog.enabled) {
+              if (canReplay && (streamRecoveryEnabled || throughputWatchdog.enabled)) {
                 // Mid-stream continuation (Fase 4.4): re-request with the partial text as an
                 // assistant prefill. Gated by its own setting and only for OpenAI-compatible
                 // bodies (makeContinuationBody returns null otherwise).

@@ -1,3 +1,7 @@
+import {
+  hasMeasuredWindows,
+  isAntigravityQuotaProvider,
+} from "@omniroute/open-sse/services/antigravityQuotaFamily.ts";
 import { getQuotaCacheState, type QuotaCacheEntry } from "@/domain/quotaCacheState";
 import { getAllProviderLimitsCache, type ProviderLimitsCacheEntry } from "@/lib/db/providerLimits";
 import { AGY_SIGN_IN_REQUIRED } from "@omniroute/open-sse/services/agyCliPlatform.ts";
@@ -27,6 +31,19 @@ function datedQuotas(cached: ProviderLimitsCacheEntry | undefined): Record<strin
     })
   );
 }
+function snapshotBase(
+  cached: ProviderLimitsCacheEntry | undefined,
+  row: QuotaDisplaySnapshot
+): Quota {
+  const prior = { ...record(cached?.quotas?.[row.window_key]) };
+  delete prior.retainedUntil;
+  if (hasMeasuredWindows(cached?.quotaProvider)) {
+    if (prior.quotaSource === "localUsageHistory") delete prior.quotaSource;
+    delete prior.remainingFraction;
+    delete prior.unlimited;
+  }
+  return prior;
+}
 function applyWindow(
   cached: ProviderLimitsCacheEntry | undefined,
   row: QuotaDisplaySnapshot
@@ -35,9 +52,10 @@ function applyWindow(
   // Restamping the envelope must not make an untouched sibling appear newly observed.
   const quotas = datedQuotas(cached);
   if (info.retired === true) delete quotas[row.window_key];
-  else
+  else {
+    const prior = snapshotBase(cached, row);
     quotas[row.window_key] = {
-      ...record(cached?.quotas?.[row.window_key]),
+      ...prior,
       used: 0,
       total: 0,
       isPercentageOnly: true,
@@ -47,9 +65,23 @@ function applyWindow(
       fractionReported: info.fractionReported !== false,
       staleAfterReset: false,
     };
+  }
+  const match = isAntigravityQuotaProvider(cached?.quotaProvider)
+    ? /^(gemini|gemini_4_argon|claude_gpt)_(session|weekly)$/.exec(row.window_key)
+    : null;
+  const quotaGroups =
+    match &&
+    cached?.quotaGroups?.map((group) => {
+      if (group.id !== match[1]) return group;
+      const windows = { ...record(group.windows) };
+      if (info.retired === true) delete windows[match[2]];
+      else windows[match[2]] = quotas[row.window_key];
+      return { ...group, windows };
+    });
   const fetchedAt = Math.max(Date.parse(row.created_at), Date.parse(cached?.fetchedAt || "") || 0);
   return {
     ...cached,
+    ...(quotaGroups && { quotaGroups }),
     quotas,
     plan: cached?.plan ?? null,
     message: cached?.message ?? null,
@@ -85,9 +117,10 @@ export function projectQuotaDisplay(
   }
   for (const row of latest.values()) {
     const previous = record(result[row.connection_id]?.quotas?.[row.window_key]);
-    const prior = Date.parse(
-      String(previous.observedAt ?? caches[row.connection_id]?.fetchedAt ?? "")
-    );
+    const prior =
+      typeof previous.observedAt === "number"
+        ? previous.observedAt
+        : Date.parse(String(previous.observedAt ?? caches[row.connection_id]?.fetchedAt ?? ""));
     if (Date.parse(row.created_at) <= prior) continue;
     result[row.connection_id] = applyWindow(result[row.connection_id], row);
   }
@@ -101,10 +134,7 @@ export function getProviderLimitsDisplayMap(): Record<string, ProviderLimitsCach
   const known = new Set([...Object.keys(caches), ...snapshots.map((row) => row.connection_id)]);
   // Runtime reads are raw observations, not the optimistic exhaustion predicate. They also
   // cover unchanged percentages whose durable history write was deliberately deduplicated.
-  for (const [id, entry] of getQuotaCacheState().cache) {
-    if (!known.has(id) || entry.provider === "codex") continue;
-    appendRuntimeSnapshots(snapshots, id, entry);
-  }
+  appendRuntimeSnapshots(snapshots, known, getQuotaCacheState().cache);
   if (!known.size) return caches;
   const cutoffs = new Map<string, number>();
   for (const profile of getAgyAccountProfiles()) {
@@ -140,19 +170,22 @@ export function getProviderLimitsDisplayMap(): Record<string, ProviderLimitsCach
 }
 function appendRuntimeSnapshots(
   snapshots: QuotaDisplaySnapshot[],
-  id: string,
-  entry: QuotaCacheEntry
+  known: ReadonlySet<string>,
+  cache: ReadonlyMap<string, QuotaCacheEntry>
 ): void {
-  for (const [key, quota] of Object.entries(entry.quotas)) {
-    const observed = quota.observedAt ?? entry.fetchedAt;
-    if (!Number.isFinite(observed)) continue;
-    snapshots.push({
-      connection_id: id,
-      window_key: key,
-      remaining_percentage: quota.remainingPercentage,
-      next_reset_at: quota.resetAt,
-      created_at: new Date(observed).toISOString(),
-      raw_data: quota.fractionReported === false ? '{"fractionReported":false}' : null,
-    });
+  for (const [id, entry] of cache) {
+    if (!known.has(id) || entry.provider === "codex") continue;
+    for (const [key, quota] of Object.entries(entry.quotas)) {
+      const observed = quota.observedAt ?? entry.fetchedAt;
+      if (!Number.isFinite(observed)) continue;
+      snapshots.push({
+        connection_id: id,
+        window_key: key,
+        remaining_percentage: quota.remainingPercentage,
+        next_reset_at: quota.resetAt,
+        created_at: new Date(observed).toISOString(),
+        raw_data: quota.fractionReported === false ? '{"fractionReported":false}' : null,
+      });
+    }
   }
 }

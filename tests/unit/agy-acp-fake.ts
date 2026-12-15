@@ -33,14 +33,31 @@ if (mode === "slow-start") {
 } else {
   let sessionId = "session-1";
   let sessionCount = 0;
-  const modelOptions = mode === "effort-variants"
+  const ordinaryModels = mode === "effort-variants"
     ? [{ value: "gemini-4-neon-low" }, { value: "gemini-4-neon-high" }]
-    : [{ value: "gemini-3.8-flash" }, { value: "gemini-4-argon" }];
+    : [{ value: "gemini-3.8-flash" }, { value: "gemini-4-argon" },
+       ...(mode === "turn-config" ? [{ value: "claude-opus-5-5" }] : [])];
   let promptCount = 0;
   let nextClientId = 1000;
   const thoughtDefault = mode === "turn-config" ? "low" : "medium";
   const thoughtOptions = mode === "turn-config" ? ["low", "high"] : ["low", "medium", "high"];
   let currentModel = "gemini-3.8-flash";
+  const nativeScenario = mode.startsWith("native-");
+  const nativeValue = mode === "native-enterprise" ? "gemini-pro-orchestrator" : "opaque/native-v2";
+  const offersNative = nativeScenario && mode !== "native-unavailable";
+  const nativeOption = { value: nativeValue, name: "Orchestrator (Pro) (High)" };
+  const modelOptions = [
+    ...ordinaryModels,
+    ...(offersNative ? [{ group: "custom", name: "Agent modes", options: [nativeOption] }] : []),
+  ];
+  const modelSelector = nativeScenario ? "account-model-option" : "model";
+  const currentModelOption = () => ({
+    id: modelSelector, type: "select", category: "model", currentValue: currentModel,
+    options: modelOptions,
+  });
+  const legacyModels = mode === "native-legacy" || mode === "native-denied"
+    ? [{ modelId: nativeValue, name: nativeOption.name }]
+    : [];
   let outputLimit = "512";
   const outputConfig = () => mode === "turn-config"
     ? [{ id: "max_output_tokens", type: "select", currentValue: outputLimit, options: [{ value: "16" }, { value: "512" }, { value: "1024" }] }]
@@ -147,12 +164,9 @@ if (mode === "slow-start") {
       answer({
         sessionId,
         ...(mode === "account-tier" ? { _meta: { antigravity: { tier: { name: "Paid Pro", id: "pro" } } } } : {}),
-        models: { currentModelId: "gemini-3.8-flash", availableModels: [] },
+        models: { currentModelId: currentModel, availableModels: legacyModels },
         configOptions: [
-          {
-            id: "model", type: "select", category: "model", currentValue: "gemini-3.8-flash",
-            options: modelOptions,
-          },
+          currentModelOption(),
           {
             id: "thought_level", type: "select", category: "thought_level", currentValue: thoughtDefault,
             options: thoughtOptions.map((value) => ({ value })),
@@ -174,21 +188,24 @@ if (mode === "slow-start") {
     }
 
     if (message.method === "session/set_config_option") {
-      if (mode === "no-config-method") { fail(message.id, -32601, "Method not found"); return; }
+      if (mode === "no-config-method" || mode === "native-legacy") {
+        fail(message.id, -32601, "Method not found");
+        return;
+      }
+      if (mode === "native-denied") {
+        fail(message.id, -32001, "Model selection refused");
+        return;
+      }
       record({ event: "config", id: message.params.configId, value: message.params.value });
       const chosen = message.params.value;
-      if (message.params.configId === "model" && currentModel !== chosen) {
+      if (message.params.configId === modelSelector && currentModel !== chosen) {
         currentModel = chosen;
         outputLimit = chosen === "gemini-4-argon" ? "1024" : "512";
       }
       if (message.params.configId === "max_output_tokens") outputLimit = chosen;
       reply(message.id, {
         configOptions: [
-          {
-            id: "model", type: "select", category: "model",
-            currentValue: currentModel,
-            options: modelOptions,
-          },
+          ...(mode === "native-no-ack" ? [] : [currentModelOption()]),
           {
             id: "thought_level", type: "select", category: "thought_level",
             currentValue: message.params.configId === "thought_level" ? chosen : thoughtDefault,
@@ -202,6 +219,7 @@ if (mode === "slow-start") {
 
     if (message.method === "session/set_model") {
       record({ event: "set-model", modelId: message.params.modelId });
+      currentModel = message.params.modelId;
       reply(message.id, {});
       return;
     }
@@ -223,11 +241,19 @@ if (mode === "slow-start") {
         if (mode === "permission-tool") {
           const outcome = await ask({ title: "mcp(ide-tools/read_file)" });
           record({ event: "permission", outcome });
-          // agy only runs a client tool after the permission: it dials the
-          // same loopback control port its MCP shim uses and issues a call.
-          const result = await controlCall("mcp_ide-tools_read_file", { path: "a.txt" });
+          if (outcome?.outcome?.optionId === "allow") {
+            const result = await controlCall("mcp_ide-tools_read_file", { path: "a.txt" });
+            record({ event: "tool-result", result });
+            chunk("read_file ran");
+          } else chunk("refused");
+        } else if (mode === "empty-tool" && promptCount === 1) {
+          const result = await controlCall("mcp_ide-tools_list", { reason: "inspect" });
           record({ event: "tool-result", result });
-          chunk("read_file ran");
+          chunk("received " + result.result?.content?.[0]?.text);
+        } else if (mode === "paired-tools" && promptCount === 1) {
+          const results = await Promise.all([controlCall("read", {}), controlCall("list", {})]);
+          record({ event: "paired-results", results });
+          chunk("both results arrived");
         } else if (mode === "handoff" && promptCount === 1) {
           // A Codex CodeMode request: the client declared a tool and runs it
           // itself. The bridge has no handler, so the call has to come back as
@@ -235,11 +261,10 @@ if (mode === "slow-start") {
           chunk("calling the tool");
           const outcome = await ask({ title: "mcp(ide-tools/read_file)" });
           record({ event: "permission", outcome });
+          if (outcome?.outcome?.optionId !== "allow") return fail(message.id, -32602, "denied");
           const result = await controlCall("mcp_ide-tools_read_file", { path: "a.txt" });
           record({ event: "tool-result", result });
-          // agy stops here; the reply below is what a cancelled turn looks like.
-          setTimeout(() => reply(message.id, { stopReason: "cancelled" }), 60);
-          return;
+          chunk(result.result?.content?.[0]?.text + " received");
         } else if (mode === "permission-other") {
           const outcome = await ask({ title: "run_command" });
           record({ event: "permission", outcome });
@@ -252,6 +277,13 @@ if (mode === "slow-start") {
           chunk("a\\n⚠ Model produced invalid output.\\nb");
         } else if (mode === "echo") {
           chunk("echo:" + text);
+        } else if (mode === "native-completed-tool") {
+          write({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "native-tool", title: "Native check", kind: "read", status: "completed" } },
+          });
+          chunk("Finished");
         } else if (mode === "thinking" || mode === "thinking-only") {
           write({
             jsonrpc: "2.0", method: "session/update",

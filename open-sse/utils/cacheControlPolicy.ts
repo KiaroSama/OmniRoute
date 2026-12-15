@@ -84,6 +84,7 @@ const DETERMINISTIC_STRATEGIES: Set<RoutingStrategyValue> = new Set(["priority",
  * Providers that support prompt caching
  */
 const CACHING_PROVIDERS = new Set([
+  "agy-acp",
   "claude",
   "anthropic",
   "zai",
@@ -152,7 +153,13 @@ const OPENAI_FORMAT_CACHE_CONTROL_PROVIDERS = new Set([
 /** Providers whose cache is populated from the longest matching prefix without
  * an explicit `cache_control` breakpoint. This is deliberately narrower than
  * CACHING_PROVIDERS, which also includes explicit-breakpoint providers. */
-const AUTOMATIC_PREFIX_CACHING_PROVIDERS = new Set(["openai", "codex", "azure", "mistral"]);
+const AUTOMATIC_PREFIX_CACHING_PROVIDERS = new Set([
+  "openai",
+  "codex",
+  "azure",
+  "mistral",
+  "deepseek",
+]);
 
 // #18787: these provider lanes contain both caching and non-caching upstream models.
 // Enable the implicit-cache guard only for a verified model, or a per-connection
@@ -312,7 +319,10 @@ export function isAntigravityGeminiCacheTarget(
   model?: string | null
 ): boolean {
   const providerId = provider?.toLowerCase();
-  return (providerId === "antigravity" || providerId === "agy") && hasGeminiModelSegment(model);
+  return (
+    (providerId === "antigravity" || providerId === "agy" || providerId === "agy-acp") &&
+    hasGeminiModelSegment(model)
+  );
 }
 
 /** Identify the Gemini lanes covered by the implicit cache setting. */
@@ -322,6 +332,10 @@ export function isImplicitGeminiCacheTarget(
   targetFormat?: string | null
 ): boolean {
   const providerId = provider?.toLowerCase();
+  if (providerId === "google-ai-ultra-hermes" || providerId === "gau") {
+    // The Interactions executor uses the OpenAI intermediate format, not generateContent.
+    return hasGeminiModelSegment(model);
+  }
   if (providerId === "gemini") {
     return hasGeminiModelSegment(model) || (!model && targetFormat?.toLowerCase() === "gemini");
   }
@@ -375,7 +389,7 @@ export function providerSupportsCaching(
   return isClaudeTargetFormat(targetFormat);
 }
 
-function allowsAutomaticPrefixCaching(override?: ConnectionCacheOverride | null): boolean {
+export function allowsAutomaticPrefixCaching(override?: ConnectionCacheOverride | null): boolean {
   const passthrough = override?.cacheControlPassthrough;
   return (
     override?.supportsPromptCaching !== false &&
@@ -409,6 +423,8 @@ export function providerUsesAutomaticPrefixCaching(
   }
   if (!provider) return false;
   const providerId = provider.toLowerCase();
+  // ACP sessions reuse a stateful CLI transcript; rewriting earlier history invalidates hasPrefix.
+  if (providerId === "agy-acp") return true;
   if (isOpenCodeLane(providerId)) {
     // OpenCode uses implicit prefixes unless a marker passthrough format was selected.
     return (
@@ -441,6 +457,52 @@ function blocksCarryCacheControl(blocks: unknown): boolean {
     Array.isArray(blocks) &&
     blocks.some((block) => !!block && typeof block === "object" && "cache_control" in block)
   );
+}
+
+// KEA-10332: Claude Code sends cache_control on every turn, so the "markers were stripped"
+// warning fires once per provider/model per window, not once per request (bounded, process-local).
+const CACHE_CONTROL_DROP_WARN_WINDOW_MS = 10 * 60 * 1000;
+const CACHE_CONTROL_DROP_WARN_MAX_KEYS = 500;
+const cacheControlDropWarnedAt = new Map<string, number>();
+
+/** True when the caller should log the drop warning for this provider/model key now. */
+export function claimCacheControlDropWarning(key: string, now = Date.now()): boolean {
+  const last = cacheControlDropWarnedAt.get(key);
+  if (last !== undefined && now - last < CACHE_CONTROL_DROP_WARN_WINDOW_MS) return false;
+  cacheControlDropWarnedAt.delete(key);
+  if (cacheControlDropWarnedAt.size >= CACHE_CONTROL_DROP_WARN_MAX_KEYS) {
+    const oldest = cacheControlDropWarnedAt.keys().next().value;
+    if (oldest !== undefined) cacheControlDropWarnedAt.delete(oldest);
+  }
+  cacheControlDropWarnedAt.set(key, now);
+  return true;
+}
+
+/** Test hook: forget which provider/model keys already warned. */
+export function resetCacheControlDropWarnings(): void {
+  cacheControlDropWarnedAt.clear();
+}
+
+/** Count markers on request blocks, skipping payloads such as tool schemas and arguments. */
+export function countCacheControlMarkers(body: unknown): number {
+  if (!body || typeof body !== "object") return 0;
+
+  const { system, tools, messages, input } = body as Record<string, unknown>;
+  return [system, tools, messages, input].reduce<number>(
+    (sum, section) => sum + countMarkersInBlocks(section),
+    0
+  );
+}
+
+function countMarkersInBlocks(blocks: unknown): number {
+  if (!Array.isArray(blocks)) return 0;
+  return blocks.reduce<number>((sum, block) => sum + countMarkersInBlock(block), 0);
+}
+
+function countMarkersInBlock(block: unknown): number {
+  if (!block || typeof block !== "object") return 0;
+  const own = Object.hasOwn(block, "cache_control") ? 1 : 0;
+  return own + countMarkersInBlocks((block as { content?: unknown }).content);
 }
 
 /** True when this provider honors client markers and the request body carries at least one. */

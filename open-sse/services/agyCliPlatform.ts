@@ -111,6 +111,22 @@ export function tokenFile(home: string): string {
   return path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
 }
 
+function fileIdentity(file: string): string {
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  return stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}` : "";
+}
+
+/** Cache and pool scope for the executable and the account that supplies its sign-in. */
+export function agyRuntimeIdentity(binary: string, home: string | null, authContext = ""): string {
+  try {
+    const signIn = tokenFile(home ?? os.homedir());
+    return JSON.stringify([binary, fileIdentity(binary), home, fileIdentity(signIn), authContext]);
+  } catch {
+    // Managed or inaccessible homes still have a distinct account and executable path.
+    return JSON.stringify([binary, home, authContext]);
+  }
+}
+
 /** What an agy for the account at `home` is started with. */
 export function accountEnv(
   home: string,
@@ -252,9 +268,8 @@ export function agyCandidates(
 /**
  * The agy binary, installing the official CLI once when the host has none.
  *
- * Callers treat `null` as "unavailable"; a failed install is never fatal, the
- * provider then reports the same error it did before. Concurrent callers share
- * one install.
+ * Concurrent callers share one install. Only an explicit opt-out returns null.
+ * Profile HOME overrides belong to agy children, never to the host installer.
  */
 export async function ensureAgyBinary(
   env: NodeJS.ProcessEnv = process.env,
@@ -264,35 +279,39 @@ export async function ensureAgyBinary(
   if (found) return found;
   if (env.OMNIROUTE_AGY_AUTOINSTALL === "0") return null;
   if (!installing) {
-    installing = (async () => {
-      try {
-        if (process.platform === "win32") {
-          await run(
-            "powershell",
-            [
-              "-NoProfile",
-              "-ExecutionPolicy",
-              "Bypass",
-              "-Command",
-              `irm ${INSTALL_URL}.ps1 | iex`,
-            ],
-            { env, timeout: 240_000, windowsHide: true }
-          );
-        } else {
-          await run("bash", ["-lc", `curl -fsSL ${INSTALL_URL}.sh | bash`], {
-            env,
-            timeout: 240_000,
-          });
-        }
-      } catch {
-        /* the re-check below decides */
-      }
-    })().finally(() => {
+    installing = installHostAgy(env).finally(() => {
       installing = null;
     });
   }
   await installing;
-  return findAgyBinary(env, home);
+  const binary = findAgyBinary(env, home);
+  if (!binary) throw new Error("agy: the installer completed but no host binary was found.");
+  return binary;
+}
+
+async function installHostAgy(env: NodeJS.ProcessEnv): Promise<void> {
+  const options = { env, timeout: 240_000, windowsHide: true };
+  try {
+    if (process.platform === "win32") {
+      await run(
+        "powershell",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `$ErrorActionPreference = 'Stop'; irm ${INSTALL_URL}.ps1 | iex`,
+        ],
+        options
+      );
+    } else {
+      await run("bash", ["-o", "pipefail", "-c", `curl -fsSL ${INSTALL_URL}.sh | bash`], options);
+    }
+  } catch (error) {
+    const stderr =
+      error instanceof Error && "stderr" in error ? String(error.stderr ?? "").trim() : "";
+    const detail = stderr || (error instanceof Error ? error.message : String(error));
+    throw new Error(`agy installation failed: ${detail}`, { cause: error });
+  }
 }
 
 /** Where the bridge installs agy when the machine has none of its own. */

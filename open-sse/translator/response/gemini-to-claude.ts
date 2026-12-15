@@ -196,6 +196,7 @@ export function geminiToClaudeResponse(chunk, state) {
 
       // Thinking content → thinking block (always open+close per chunk)
       if (isThought && part.text) {
+        if (state.requestedThinking === false) continue;
         // Close any open text block first
         flushMarkdownBuffer(state, results);
         if (state.openTextBlockIdx !== null) {

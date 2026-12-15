@@ -24,7 +24,7 @@ after(() => {
 
 function seed(provider: string, remaining: number, fractionReported = true) {
   const resetAt = new Date(Date.now() + 86_400_000).toISOString();
-  cache.setQuotaCache("threshold-account", provider, {
+  cache.setQuotaCache(fractionReported ? "threshold-account" : "unreported-account", provider, {
     "gemini-3.8-flash-high": { remainingPercentage: remaining, resetAt, fractionReported },
     gemini_weekly: { remainingPercentage: remaining, resetAt, fractionReported },
     "claude-opus-4-6-thinking": { remainingPercentage: 0, resetAt },
@@ -58,7 +58,7 @@ for (const provider of ["agy", "antigravity"]) {
   test(`${provider}: unreported zero remains unknown`, () => {
     seed(provider, 0, false);
     assert.equal(
-      cache.isQuotaExhaustedForRequest("threshold-account", provider, "gemini-3.8-flash-high"),
+      cache.isQuotaExhaustedForRequest("unreported-account", provider, "gemini-3.8-flash-high"),
       false
     );
   });

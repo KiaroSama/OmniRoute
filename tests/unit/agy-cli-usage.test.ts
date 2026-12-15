@@ -188,6 +188,30 @@ test("a failed reading is backed off, and a success clears it", async () => {
   assert.equal(third.message, undefined);
 });
 
+test("manual retry bypasses the failed account's backoff without clearing another home", async () => {
+  clearAgyUsageBackoff();
+  const account = (agyHome: string) => ({
+    provider: "agy-acp",
+    providerSpecificData: { agyHome, agyStorage: "file" },
+  });
+  let reads = 0;
+  const opts = {
+    binary: "/fake/retry",
+    now: () => 1_000,
+    run: async ({ args }: { args: string[] }) => {
+      if (args[0] === "--version") return "1.5.30";
+      if (++reads <= 2) throw new Error("unavailable");
+      return REAL_USAGE;
+    },
+  };
+  await getAgyCliUsage(account("aaaabbbb"), opts);
+  await getAgyCliUsage(account("ccccdddd"), opts);
+  const fresh = await getAgyCliUsage(account("aaaabbbb"), { ...opts, forceRefresh: true });
+  assert.ok(fresh.quotas.gemini_weekly);
+  assert.match((await getAgyCliUsage(account("ccccdddd"), opts)).message ?? "", /backoff/);
+  assert.equal(reads, 3);
+});
+
 test("a current CLI plan beats a cached tier from an earlier sign-in", () => {
   const report = JSON.parse(REAL_USAGE);
   report._meta = { plan: "Google AI Pro" };
@@ -254,4 +278,72 @@ test("a missing ACP home cannot supply a cached tier", async () => {
 test("a missing plan stays unknown", () => {
   const usage = buildAgyCliUsage(REAL_USAGE);
   assert.equal(usage.plan, "Unknown");
+});
+
+test("a supplied route overrides the outer attempt without another pool lookup", async (t) => {
+  const { connectionProxyEnv } = await import("../../open-sse/services/agyCliProxy.ts");
+  const { connectionProxyTestOverride } =
+    await import("../../open-sse/services/connectionProxyFetch.ts");
+  const { runWithDirectFetchContext, runWithProxyContext } =
+    await import("../../open-sse/utils/proxyFetch.ts");
+  const outer = "http://outer.invalid:8080";
+  const selected = "http://selected.invalid:8080";
+  let lookups = 0;
+  t.after(() => {
+    connectionProxyTestOverride.resolveProxyForConnection = null;
+  });
+  connectionProxyTestOverride.resolveProxyForConnection = async () => {
+    lookups++;
+    return null;
+  };
+  await runWithProxyContext(
+    outer,
+    async () => {
+      assert.equal((await connectionProxyEnv("pinned")).HTTPS_PROXY, outer);
+      assert.equal((await connectionProxyEnv("other", { proxy: selected })).HTTPS_PROXY, selected);
+      const direct = await connectionProxyEnv("off", {
+        proxy: null,
+        directBy: "connection-disabled",
+      });
+      assert.equal(direct.https_proxy, "");
+      assert.deepEqual(await connectionProxyEnv(undefined, { proxy: null }), {});
+      await assert.rejects(connectionProxyEnv("failed", null), /assigned proxy is unavailable/i);
+    },
+    { noFastFail: true }
+  );
+  await runWithDirectFetchContext(async () => {
+    const env = await connectionProxyEnv("other", { proxy: selected });
+    assert.equal(env.HTTPS_PROXY, selected);
+    assert.equal(env.NO_PROXY, "");
+    assert.equal(env.no_proxy, "");
+  });
+  assert.equal(lookups, 0);
+  await assert.rejects(connectionProxyEnv("failed"), /assigned proxy is unavailable/i);
+  assert.equal(lookups, 1);
+});
+
+test("a proxy failure skips the health verdict, but a signed-out CLI still needs login", async () => {
+  const proxy = "http://fixture:example@selected.invalid:8080";
+  const probe = (failure: string) =>
+    getAgyCliUsage(
+      { provider: "agy-acp", providerSpecificData: { agyHome: "abcd1234", agyStorage: "file" } },
+      {
+        binary: "/fake/agy-proxy-probe",
+        proxyDecision: { proxy },
+        env: { ...process.env, NO_PROXY: "*", no_proxy: "*" },
+        forceRefresh: true,
+        run: async ({ args, env }) => {
+          if (args[0] === "--version") return "1.5.30";
+          if (env?.HTTPS_PROXY !== proxy || env.NO_PROXY || env.no_proxy) return REAL_USAGE;
+          throw new Error(`agy exited 1: ${failure} (${proxy})`);
+        },
+      }
+    );
+  const blocked = await probe("proxyconnect tcp: connection refused");
+  assert.equal(blocked.proxyUnavailable, true);
+  assert.match(blocked.message ?? "", /assigned proxy is unavailable/i);
+  const signedOut = await probe("not signed in");
+  assert.equal(signedOut.proxyUnavailable, undefined);
+  assert.match(signedOut.message ?? "", /not signed in/i);
+  assert.doesNotMatch(JSON.stringify([blocked, signedOut]), /selected\.invalid|fixture:example/);
 });

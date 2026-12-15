@@ -90,6 +90,11 @@ import { isM365TierCapableProvider, normalizeM365TierValue, type M365TierValue }
 import ProviderTierField from "./ProviderTierField";
 import AgentrouterConsoleFields from "./AgentrouterConsoleFields";
 import CommandCodeZdrToggle from "./CommandCodeZdrToggle";
+import CacheControlPassthroughField from "./CacheControlPassthroughField";
+import {
+  hasOpenAIFormatCacheControl,
+  withConnectionCacheControlPassthrough,
+} from "./connectionCacheControlPassthrough";
 import { buildProviderValidateRequestBody } from "./providerValidateRequestBody";
 import { getVertexCredentialCopy } from "./vertexCredentialCopy";
 import QuotaScrapingFields, {
@@ -144,7 +149,7 @@ export default function EditConnectionModal({
   const t = useTranslations("providers");
   const notify = useNotificationStore();
   const provider = connection?.provider || providerId;
-  const connectionAuthType = connection?.authType;
+  const connectionAuthType = provider === "agy-acp" ? "oauth" : connection?.authType;
   const connectionProviderSpecificData = connection?.providerSpecificData;
   const keepMidConversationSystem =
     resolveConfiguredClaudeMidConversationSystemMode(connectionProviderSpecificData) === "keep";
@@ -213,6 +218,7 @@ export default function EditConnectionModal({
     keepMidConversationSystem,
     strictChatHistory: connectionProviderSpecificData?.strictChatHistory === true,
     importFreeModelsOnly: connectionProviderSpecificData?.importFreeModelsOnly === true,
+    cacheControlPassthroughEnabled: hasOpenAIFormatCacheControl(connectionProviderSpecificData),
     commandCodeZdrEnabled: connectionProviderSpecificData?.zdrEnabled === true,
     tunnelId: stringField(connectionProviderSpecificData?.tunnelId),
     runtimeKey: "",
@@ -273,8 +279,8 @@ export default function EditConnectionModal({
         formData.targetFormat === "openai-responses"));
   const isCustomResponsesConnection = isResponsesConnection && !isCodex && provider !== "openai";
   const isClaude = provider === "claude";
-  const isAntigravityFamily =
-    provider === "antigravity" || provider === "agy" || provider === "agy-acp";
+  // CLI-owned profiles have no editable Cloud Code project or HTTP fingerprint.
+  const isAntigravityFamily = provider === "antigravity" || provider === "agy";
   const localProviderMetadata = getLocalProviderMetadata(provider);
   const isLocalSelfHostedProvider = !!localProviderMetadata;
   const isGooglePse = provider === "google-pse-search";
@@ -325,12 +331,9 @@ export default function EditConnectionModal({
         : apiKeyOptional
           ? t("apiKeyOptionalHint")
           : t("leaveBlankKeepCurrentApiKey")));
-  // Modal-open form initialization from the loaded connection — applied as a
-  // render-phase adjustment guarded by the previously initialized connection
-  // (react.dev "adjusting state when a prop changes") instead of the former
-  // synchronous-setState effect. Remounting the 30+ field form per connection
-  // id stays out of scope (#11251 follow-up, #9985); closing clears the marker
-  // so the next open re-initializes again.
+  const initialPriority = connection?.priority || 1;
+  // Reset the draft during render when the connection or provider changes. Closing
+  // clears the marker so reopening resets the form without remounting (#11251, #9985).
   const [initializedFor, setInitializedFor] = useState<{
     connection: EditConnectionModalConnection;
     providerId: string;
@@ -370,7 +373,7 @@ export default function EditConnectionModal({
           : "";
       setFormData({
         name: connection.name || "",
-        priority: connection.priority || 1,
+        priority: initialPriority,
         maxConcurrent:
           connection.maxConcurrent !== null && connection.maxConcurrent !== undefined
             ? String(connection.maxConcurrent)
@@ -471,6 +474,9 @@ export default function EditConnectionModal({
         keepMidConversationSystem,
         strictChatHistory: connection?.providerSpecificData?.strictChatHistory === true,
         importFreeModelsOnly: connection?.providerSpecificData?.importFreeModelsOnly === true,
+        cacheControlPassthroughEnabled: hasOpenAIFormatCacheControl(
+          connection.providerSpecificData
+        ),
         commandCodeZdrEnabled: connection.providerSpecificData?.zdrEnabled === true,
         tunnelId: stringField(connection.providerSpecificData?.tunnelId),
         runtimeKey: "",
@@ -631,7 +637,10 @@ export default function EditConnectionModal({
       }
       const updates: any = {
         name: formData.name,
-        priority: formData.priority,
+        // A new API key can still show its insertion priority after the server renumbered it.
+        ...(connectionAuthType !== "apikey" || formData.priority !== initialPriority
+          ? { priority: formData.priority }
+          : {}),
         maxConcurrent: parsedMaxConcurrent,
         // Empty field = "follow the global default" → send undefined so the
         // stored per-connection override is cleared; 0 = explicit opt-out.
@@ -855,6 +864,12 @@ export default function EditConnectionModal({
       }
       testModel.applyTo(updates.providerSpecificData);
       if (!credits.applyTo(updates.providerSpecificData)) return setSaveError(credits.error);
+      updates.providerSpecificData = withConnectionCacheControlPassthrough(
+        provider,
+        updates.providerSpecificData,
+        formData.cacheControlPassthroughEnabled,
+        connectionProviderSpecificData?.cache
+      );
       const error = (await onSave(updates)) as void | unknown;
       if (error) {
         setSaveError(typeof error === "string" ? error : t("failedSaveConnection"));
@@ -870,7 +885,7 @@ export default function EditConnectionModal({
     }
   };
   if (!connection) return null;
-  const isOAuth = connection.authType === "oauth";
+  const isOAuth = connectionAuthType === "oauth";
   const testErrorMeta =
     !testResult?.valid && testResult?.diagnosis?.type
       ? ERROR_TYPE_LABELS[testResult.diagnosis.type] || null
@@ -1018,6 +1033,13 @@ export default function EditConnectionModal({
           {requireUserLastMessageToggle}
           {keepMidConversationSystemToggle}
           {strictChatHistoryToggle}
+          <CacheControlPassthroughField
+            provider={provider}
+            enabled={formData.cacheControlPassthroughEnabled}
+            onChange={(enabled) =>
+              setFormData({ ...formData, cacheControlPassthroughEnabled: enabled })
+            }
+          />
           <CommandCodeZdrToggle
             provider={provider}
             checked={formData.commandCodeZdrEnabled}

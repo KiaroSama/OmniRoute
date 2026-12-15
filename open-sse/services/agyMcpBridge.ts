@@ -111,7 +111,7 @@ export class BridgeToolCatalog {
     private readonly listWaitMs = 5_000
   ) {
     this.tools = tools;
-    this.signature = JSON.stringify(tools);
+    this.signature = stableJSON(tools);
   }
 
   /** The current catalog, unfitted. */
@@ -165,7 +165,7 @@ export class BridgeToolCatalog {
   }
 
   async syncTools(tools: BridgeTool[]): Promise<void> {
-    const signature = JSON.stringify(tools);
+    const signature = stableJSON(tools);
     if (signature === this.signature) return;
     this.tools = tools;
     this.signature = signature;
@@ -179,7 +179,7 @@ export class BridgeToolCatalog {
     if (!this.watchers.size) return;
     for (const socket of this.watchers) {
       try {
-        socket.write(`${JSON.stringify({ event: "tools_changed" })}\n`);
+        socket.write(`${stableJSON({ event: "tools_changed" })}\n`);
       } catch {
         /* the watcher went away between the check and the write */
       }
@@ -341,7 +341,7 @@ function refusedReason(message: unknown): { code: number; message: string } | nu
 
 function endWith(socket: net.Socket, payload: unknown): void {
   try {
-    socket.end(`${JSON.stringify(payload)}\n`);
+    socket.end(`${stableJSON(payload)}\n`);
   } catch {
     socket.destroy();
   }

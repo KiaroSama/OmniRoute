@@ -42,15 +42,6 @@ import {
 import { projectComboForEndpoint } from "./combo/endpointCapabilities.ts";
 import { orderCapabilityTargets } from "./combo/capabilityTargetOrder.ts";
 
-/**
- * Caller-facing shape of handleImageGeneration(). The handler is untyped and
- * returns a wide inferred union across providers, so we narrow it to the two
- * discriminated arms this strategy actually consumes.
- */
-type ImageGenerationResult =
-  | { success: true; data?: unknown; status?: number; error?: string }
-  | { success: false; data?: unknown; status?: number; error?: string };
-
 /** Minimum shape a combo target must expose to be iterated. */
 export interface ImageComboTarget {
   modelStr: string;
@@ -64,13 +55,13 @@ export interface ImageComboDispatchResult {
   data?: unknown;
   status?: number;
   error?: unknown;
+  retryable?: boolean;
 }
 
 /**
  * Outcome of iterating a combo's targets.
  * - `success`: a target produced an image; `data` is the handler payload.
- * - `terminal`: a target failed with a terminal status (400/401/403); the caller
- *   should surface it as a hard error and stop.
+ * - `terminal`: cancellation or a failure that rules out further attempts.
  * - `exhausted`: every target was skipped or failed non-terminally.
  */
 export type RunImageComboTargetsResult =
@@ -83,19 +74,22 @@ export type RunImageComboTargetsResult =
     };
 
 export interface RunImageComboTargetsOptions<T extends ImageComboTarget> {
+  signal?: AbortSignal | null;
   /** Map a target to its `{ provider, model }`. An empty provider skips the target. */
   resolveProvider: (target: T) => { provider: string | null; model: string | null };
   /** Resolve credentials for a target. Throwing is treated as a transient skip. */
   resolveCredentials: (provider: string, target: T) => Promise<unknown>;
   /** Rate-limit predicate; defaults to isAllRateLimitedCredentials. */
   isRateLimited?: (credentials: unknown) => boolean;
-  /** Perform the actual per-target work (generation or edit) with resolved credentials. */
+  /** Account rotation returns the actual last account for recovery and fallback decisions. */
   dispatch: (ctx: {
     target: T;
     provider: string;
     model: string;
     credentials: unknown;
-  }) => Promise<ImageComboDispatchResult>;
+  }) => Promise<
+    ImageComboDispatchResult | { credentials: unknown; result: ImageComboDispatchResult }
+  >;
   /** Invoked once on the winning target's credentials (e.g. clear recovered state). */
   onSuccess?: (credentials: unknown) => Promise<void>;
   /** Default error text when a dispatch failure carries no string error. */
@@ -106,12 +100,11 @@ export interface RunImageComboTargetsOptions<T extends ImageComboTarget> {
  * Iterate combo targets in priority order, applying the shared skip / terminal
  * classification that both /v1/images/generations and /v1/images/edits rely on:
  *
- *  - missing credentials, DB errors, and rate-limited accounts are skipped
- *    (fall through to the next target) rather than terminating the request;
- *  - a 400/401/403 from an actual dispatch attempt advances only when a later
- *    target uses a distinct provider/account; otherwise it is terminal;
- *  - any other dispatch failure (429/5xx) is non-terminal (try the next target);
- *  - the first success wins.
+ *  - the first success wins;
+ *  - cancellation, status 499 and explicit `retryable: false` stop fallback;
+ *  - otherwise, 400/401/403 require a distinct provider or account later in the combo;
+ *  - missing or rate-limited credentials, lookup errors and other returned failures
+ *    allow the next target.
  *
  * The only generation-vs-edit differences are injected via `resolveProvider`,
  * `resolveCredentials`, and `dispatch`, so both routes share one loop (#12547).
@@ -124,10 +117,18 @@ export async function runImageComboTargets<T extends ImageComboTarget>(
   const failureLabel = opts.failureLabel ?? "Image generation failed";
   let lastError: { status: number; error: string } | null = null;
   let fallbackCount = 0;
+  const cancelled = (provider: string): RunImageComboTargetsResult => ({
+    outcome: "terminal",
+    provider,
+    status: 499,
+    error: "Image request cancelled",
+    fallbackCount,
+  });
 
   for (let targetIndex = 0; targetIndex < targets.length; targetIndex += 1) {
     const target = targets[targetIndex];
     const { provider, model } = opts.resolveProvider(target);
+    if (opts.signal?.aborted) return cancelled(provider ?? "images");
     if (!provider) {
       lastError = { status: 400, error: `Invalid image model: ${target.modelStr}` };
       fallbackCount += 1;
@@ -139,12 +140,13 @@ export async function runImageComboTargets<T extends ImageComboTarget>(
     try {
       credentials = await opts.resolveCredentials(provider, target);
     } catch {
-      // DB unavailable — skip this target
+      if (opts.signal?.aborted) return cancelled(provider);
       lastError = { status: 502, error: `Failed to resolve credentials for ${provider}` };
       fallbackCount += 1;
       continue;
     }
 
+    if (opts.signal?.aborted) return cancelled(provider);
     if (!credentials) {
       lastError = { status: 400, error: `No credentials for image provider: ${provider}` };
       fallbackCount += 1;
@@ -168,8 +170,21 @@ export async function runImageComboTargets<T extends ImageComboTarget>(
       continue;
     }
 
-    const result = await opts.dispatch({ target, provider, model: model ?? "", credentials });
+    let result: ImageComboDispatchResult;
+    try {
+      const attempt = await opts.dispatch({ target, provider, model: model ?? "", credentials });
+      if ("success" in attempt) {
+        result = attempt;
+      } else {
+        credentials = attempt.credentials;
+        result = attempt.result;
+      }
+    } catch {
+      // The provider may already have accepted the request.
+      result = { success: false, status: 500, retryable: false };
+    }
 
+    if (opts.signal?.aborted) return cancelled(provider);
     if (result.success) {
       if (opts.onSuccess) await opts.onSuccess(credentials);
       return {
@@ -181,14 +196,13 @@ export async function runImageComboTargets<T extends ImageComboTarget>(
       };
     }
 
-    // Classify the failure
     const status = result.status || 500;
     const error = typeof result.error === "string" ? result.error : failureLabel;
 
-    // Bad-model/auth failures are local to the provider account that handled
-    // the attempt. A genuinely different provider/account may still succeed;
-    // retrying the same unpinned account would only duplicate the failure.
+    // Check terminal results before resolving any remaining targets.
     if (
+      status === 499 ||
+      result.retryable === false ||
       isTerminalMediaFailure({
         status,
         provider,
@@ -310,6 +324,7 @@ export async function executeImageCombo(
   //    loop; generation only injects its own dispatch (handleImageGeneration) so
   //    /v1/images/edits can reuse the exact same iteration semantics (#12547).
   const run = await runImageComboTargets(imageTargets, {
+    signal: auth.request?.signal,
     resolveProvider: (target) => parseImageModel(target.modelStr),
     resolveCredentials: (provider, target) =>
       resolveImageTargetCredentials(provider, target, allowedConnections),
@@ -332,14 +347,13 @@ export async function executeImageCombo(
             log,
             signal: auth.request?.signal || null,
           })
-      )) as ImageGenerationResult,
+      )) as ImageComboDispatchResult,
     onSuccess: async (credentials) => {
       await clearRecoveredProviderState(credentials as never);
     },
     failureLabel: "Image generation failed",
   });
 
-  // Terminal failure (400 bad model, 401/403 banned, etc.) — surface as a hard error.
   if (run.outcome === "terminal") {
     return errorResponse(run.status, `[${run.provider}] ${run.error}`);
   }

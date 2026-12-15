@@ -1,8 +1,6 @@
 import { extractXmlInvokeBlocks } from "../helpers/xmlToolCalls.ts";
 import { register } from "../registry.ts";
-import { mergeCacheCreationFields, readCacheWriteUsage } from "../../utils/cacheWriteUsage.ts";
-import { isTopLevelCacheWriteOnly } from "../../utils/pickCacheCreationTokens.ts";
-import { readChatCacheReadCounter } from "../helpers/chatCacheRead.ts";
+import { projectChatToClaudeUsage } from "../helpers/chatToClaudeUsage.ts";
 import { FORMATS } from "../formats.ts";
 import { CLAUDE_OAUTH_TOOL_PREFIX } from "../request/openai-to-claude.ts";
 import {
@@ -11,6 +9,8 @@ import {
   findToolCallSchema,
 } from "../helpers/toolCallShim.ts";
 import { appendToolCallArgumentDelta } from "../../utils/toolCallArguments.ts";
+import { chargeRetained } from "../../utils/streamRetainedBudget.ts";
+import { isTerminalReasoningRecoveryEnabled } from "./terminalReasoningRecovery.ts";
 import { openAIFinishReasonToClaudeStopReason } from "../../utils/finishReason.ts";
 import {
   isInternalReasoningPlaceholder,
@@ -142,6 +142,31 @@ function stopThinkingBlock(state, results) {
     index: state.thinkingBlockIndex,
   });
   state.thinkingBlockStarted = false;
+}
+
+function emitThinkingDelta(state, results, text: string) {
+  if (!state.thinkingBlockStarted) {
+    state.thinkingBlockIndex = state.nextBlockIndex++;
+    state.thinkingBlockStarted = true;
+    results.push({
+      type: "content_block_start",
+      index: state.thinkingBlockIndex,
+      content_block: { type: "thinking", thinking: "", signature: "" },
+    });
+  }
+  results.push({
+    type: "content_block_delta",
+    index: state.thinkingBlockIndex,
+    delta: { type: "thinking_delta", thinking: text },
+  });
+}
+
+function flushDeferredThinking(state, results) {
+  const text = state.deferredClaudeThinking;
+  if (!text) return;
+  state.deferredClaudeThinking = undefined;
+  emitThinkingDelta(state, results, text);
+  stopThinkingBlock(state, results);
 }
 
 // Helper: flush any buffered Markdown boundary text before closing a text block
@@ -278,16 +303,21 @@ const EARLY_EOF_MESSAGE = "Upstream stream ended without a terminal marker";
 // open blocks and end with an Anthropic `error` event instead of fabricating an
 // `end_turn`. state.upstreamError makes stream.ts record the failure (same
 // contract as the openai→responses flush, #15309).
-function flushTruncatedClaudeStream(state) {
-  if (!state.messageStartSent || state.claudeFinishEmitted || state.upstreamError) return null;
-  state.claudeFinishEmitted = true;
-  const results = [];
+function closeClaudeBlocksForError(state, results) {
   stopThinkingBlock(state, results);
   stopTextBlock(state, results);
   for (const [, toolInfo] of state.toolCalls) {
     if (!toolInfo.startEmitted || typeof toolInfo.blockIndex !== "number") continue;
     results.push({ type: "content_block_stop", index: toolInfo.blockIndex });
   }
+  flushDeferredThinking(state, results);
+}
+
+function flushTruncatedClaudeStream(state) {
+  if (!state.messageStartSent || state.claudeFinishEmitted || state.upstreamError) return null;
+  state.claudeFinishEmitted = true;
+  const results = [];
+  closeClaudeBlocksForError(state, results);
   state.upstreamError = {
     status: 502,
     type: "server_error",
@@ -296,93 +326,6 @@ function flushTruncatedClaudeStream(state) {
   };
   results.push({ type: "error", error: { type: "api_error", message: EARLY_EOF_MESSAGE } });
   return results;
-}
-
-// First numeric value among `candidates`, else 0. Used to read usage fields
-// that upstreams report under either Chat Completions or Responses naming.
-function firstNumber(...candidates: unknown[]): number {
-  for (const value of candidates) {
-    if (typeof value === "number") return value;
-  }
-  return 0;
-}
-
-// Normalize an upstream usage block to prompt/output/cache counters, accepting
-// both OpenAI chat-completions naming (prompt_tokens / completion_tokens /
-// prompt_tokens_details) and Responses naming (input_tokens / output_tokens /
-// input_tokens_details): several OpenAI-compatible upstreams report the latter,
-// and the rest of the pipeline (stream.ts usage aggregation, usageTracking.ts,
-// openai-responses.ts) already reads both.
-function readUsageCounters(usage) {
-  const promptDetails = usage.prompt_tokens_details;
-  const inputDetails = usage.input_tokens_details;
-  return {
-    promptTokens: firstNumber(usage.prompt_tokens, usage.input_tokens),
-    outputTokens: firstNumber(usage.completion_tokens, usage.output_tokens),
-    reportedCacheReadTokens: readChatCacheReadCounter(usage),
-    reportedCacheCreation: isTopLevelCacheWriteOnly(usage)
-      ? null
-      : readCacheWriteUsage(usage).total,
-    writeInPrompt:
-      (promptDetails?.cache_creation_in_prompt ?? inputDetails?.cache_creation_in_prompt) !== false,
-    reasoningTokens: firstNumber(
-      usage.completion_tokens_details?.reasoning_tokens ??
-        usage.output_tokens_details?.reasoning_tokens ??
-        usage.reasoning_tokens
-    ),
-  };
-}
-
-// Harvest the upstream usage block from any chunk, including trailing
-// usage-only chunks that carry `choices: []` (#11817).
-function trackUsageFromChunk(chunk, state) {
-  if (!chunk.usage || typeof chunk.usage !== "object") return;
-  const {
-    promptTokens,
-    outputTokens,
-    reportedCacheReadTokens,
-    reportedCacheCreation,
-    writeInPrompt,
-    reasoningTokens,
-  } = readUsageCounters(chunk.usage);
-
-  const cacheReadTokens = Math.max(0, Math.min(promptTokens, reportedCacheReadTokens ?? 0));
-  const remainingPrompt = Math.max(0, promptTokens - cacheReadTokens);
-  const creationFields = mergeCacheCreationFields(state.usage, chunk.usage);
-  // #2215 reports cache creation outside prompt_tokens. Only clip inclusive writes.
-  const cacheCreationTokens =
-    writeInPrompt && reportedCacheCreation !== null
-      ? Math.min(remainingPrompt, reportedCacheCreation)
-      : reportedCacheCreation;
-  const clippedCreation = cacheCreationTokens !== reportedCacheCreation;
-  if (clippedCreation) {
-    // The provider's tier split does not describe the clipped total.
-    delete creationFields.cache_creation;
-    delete creationFields.cache_creation_input_tokens;
-  }
-
-  state.usage = {
-    ...creationFields,
-    input_tokens: remainingPrompt - (writeInPrompt ? (cacheCreationTokens ?? 0) : 0),
-    output_tokens: outputTokens,
-  };
-
-  // A reported zero is evidence of no cached input, not an unknown count.
-  if (reportedCacheReadTokens === 0 || cacheReadTokens > 0) {
-    state.usage.cache_read_input_tokens = cacheReadTokens;
-  }
-
-  // Add cache_creation_input_tokens if present
-  if (cacheCreationTokens !== null && (!clippedCreation || cacheCreationTokens > 0)) {
-    state.usage.cache_creation_input_tokens = cacheCreationTokens;
-  }
-
-  // Reasoning is already included in output_tokens — never add it on top. Keep the
-  // count on the shared state so streaming usage accounting (tokens_reasoning) does
-  // not lose it on this pivot; message_delta strips it from the client payload.
-  if (reasoningTokens > 0) {
-    state.usage.reasoning_tokens = reasoningTokens;
-  }
 }
 
 // Client-facing Claude usage: the accounting-only reasoning_tokens is not part of
@@ -446,7 +389,7 @@ export function openaiToClaudeResponse(chunk, state) {
   // (pendingClaudeFinishChoice) holds the terminal emission open until either
   // real usage has arrived or a genuine flush forces it, so the message_delta
   // actually sent to the client carries the correct numbers (#11817 follow-up).
-  if (chunk) trackUsageFromChunk(chunk, state);
+  if (hasChunkUsage) state.usage = projectChatToClaudeUsage(chunkUsage, state.usage);
 
   const chunkChoice = chunk?.choices?.[0];
   const flushingPendingFinish = !chunkChoice && Boolean(state.pendingClaudeFinishChoice);
@@ -515,47 +458,32 @@ export function openaiToClaudeResponse(chunk, state) {
     reasoningContent =
       (typeof reasoningContent === "string" ? reasoningContent : "") + inlineThink.reasoning;
   }
-  const hasReasoning =
+  if (
     typeof reasoningContent === "string" &&
     reasoningContent !== "" &&
-    !isInternalReasoningPlaceholder(reasoningContent);
-  if (hasReasoning) {
+    !isInternalReasoningPlaceholder(reasoningContent)
+  ) {
     // Gate the thinking block EMISSION on requestedThinking, with the same
     // tri-state the non-streaming path documents (responseTranslator.ts):
     // `false` = client opted out, suppress; `true` = client opted in, relay;
     // `undefined` = legacy caller that never passed it, keep the original
-    // "always a thinking block" relay. Only an explicit opt-out suppresses —
-    // `=== true` here silently dropped reasoning for every legacy caller while
-    // the JSON path kept relaying it (#12905 follow-up). The _reasoningAccum
-    // accumulation below stays OUTSIDE the gate and always runs, so fix B still
-    // synthesizes a text block for reasoning-only opt-out responses (no 502).
-    if (state.requestedThinking !== false) {
-      stopTextBlock(state, results);
-
-      if (!state.thinkingBlockStarted) {
-        state.thinkingBlockIndex = state.nextBlockIndex++;
-        state.thinkingBlockStarted = true;
-        results.push({
-          type: "content_block_start",
-          index: state.thinkingBlockIndex,
-          content_block: { type: "thinking", thinking: "", signature: "" },
-        });
+    // "always a thinking block" relay (#12905). Opt-out turns retain reasoning
+    // for the reasoning-only text fallback below.
+    if (state.requestedThinking === false) {
+      if (chargeRetained(state, reasoningContent.length, { optional: true })) {
+        state._reasoningAccum = (state._reasoningAccum || "") + reasoningContent;
       }
-
-      results.push({
-        type: "content_block_delta",
-        index: state.thinkingBlockIndex,
-        delta: { type: "thinking_delta", thinking: reasoningContent },
-      });
+    } else if (state.toolCalls?.size && isTerminalReasoningRecoveryEnabled()) {
+      // A terminal summary may arrive before the open tool blocks finish.
+      // Claude SDKs dispatch a block when it stops, so defer thinking until
+      // after the tool's final input delta and stop.
+      if (chargeRetained(state, reasoningContent.length, { optional: true })) {
+        state.deferredClaudeThinking = (state.deferredClaudeThinking || "") + reasoningContent;
+      }
+    } else {
+      stopTextBlock(state, results);
+      emitThinkingDelta(state, results, reasoningContent);
     }
-
-    // FIX B: accumulate the reasoning text so the finish handler can synthesize
-    // a text content block when the response ends reasoning-only (no ordinary
-    // content block). Claude Code's autocompact parser extracts the summary from
-    // a TEXT content block — a thinking block alone is judged "empty response"
-    // and the compact is rejected, looping the session. When real content DOES
-    // arrive, it starts its own text block and this buffer is simply ignored.
-    state._reasoningAccum = (state._reasoningAccum || "") + reasoningContent;
   }
 
   // Refusal text is literal output, never input for XML/DSML tool-call shims.
@@ -809,6 +737,14 @@ export function openaiToClaudeResponse(chunk, state) {
   // for Responses→Claude streams (#5828 regression).
   if (choice.finish_reason && !state.claudeFinishEmitted) {
     if (!hasChunkUsage && !flushingPendingFinish) {
+      if (state.upstreamError && state.deferredClaudeThinking) {
+        // An upstream translator already failed the stream (Responses EOF without a
+        // terminal), so no usage follows and stream.ts aborts after this pass. Release the
+        // held thinking now and leave the terminal to that error.
+        state.claudeFinishEmitted = true;
+        closeClaudeBlocksForError(state, results);
+        return results;
+      }
       state.pendingClaudeFinishChoice = choice;
       return results.length > 0 ? results : null;
     }
@@ -917,6 +853,8 @@ export function openaiToClaudeResponse(chunk, state) {
         index: toolInfo.blockIndex,
       });
     }
+
+    flushDeferredThinking(state, results);
 
     // Emit any XML-extracted tool calls (from models like Dracarys that
     // emit <invoke> blocks in content instead of JSON tool_calls in delta)

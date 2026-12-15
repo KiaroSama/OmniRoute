@@ -33,8 +33,13 @@ test("the connection proxy becomes CLI proxy variables", async () => {
 });
 
 test("a connection with no proxy gets no proxy variables", async () => {
-  connectionProxyTestOverride.resolveProxyForConnection = async () => null;
+  connectionProxyTestOverride.resolveProxyForConnection = async () => ({ proxy: null });
   assert.deepEqual(await connectionProxyEnv("conn-2"), {});
+});
+
+test("a failed resolver is not an unassigned route", async () => {
+  connectionProxyTestOverride.resolveProxyForConnection = async () => null;
+  await assert.rejects(connectionProxyEnv("failed"), /assigned proxy is unavailable/i);
 });
 
 test("no connection id means no lookup", async () => {

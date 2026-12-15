@@ -941,6 +941,7 @@ test("cache metrics and trend preserve unknown cache aggregates", async () => {
       estimated: false,
       cachedTokens: null,
       cacheCreationTokens: null,
+      reuseRatioValid: false,
       cachedTokensComplete: false,
       cacheCreationTokensComplete: false,
     });
@@ -950,6 +951,7 @@ test("cache metrics and trend preserve unknown cache aggregates", async () => {
       estimated: false,
       cachedTokens: null,
       cacheCreationTokens: null,
+      reuseRatioValid: false,
       cachedTokensComplete: false,
       cacheCreationTokensComplete: false,
     });
@@ -962,6 +964,7 @@ test("cache metrics and trend preserve unknown cache aggregates", async () => {
         estimated: false,
         cachedTokens: null,
         cacheCreationTokens: null,
+        reuseRatioValid: false,
         cachedTokensComplete: false,
         cacheCreationTokensComplete: false,
       },

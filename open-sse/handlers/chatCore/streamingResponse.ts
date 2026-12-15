@@ -1,8 +1,8 @@
 import { SharedOrchestrationLimitError } from "../../services/orchestrationTaskBudget.ts";
 import { OrchestrationLimitError } from "../../services/orchestrationLimitError.ts";
 import { dispatchOrchestrationProvider } from "./orchestrationDispatch.ts";
-import { orchestrationPricing } from "@/lib/usage/costCalculator";
-import { getApiKeyCodexServiceTier } from "@/lib/providers/codexApiKeyServiceMode";
+import { processingRequest } from "./providerRequestRegistration.ts";
+import type { ExecuteProviderRequestDeps } from "./executeProviderRequest.ts";
 import type {
   HttpAttemptSelection,
   HttpAttemptRejectionSlot,
@@ -22,6 +22,7 @@ import {
   isClaudeCodeSemanticPassthroughRequest,
 } from "./passthroughHelpers.ts";
 import { recoverAnthropicThinkingSignature } from "../chatCore/thinkingSignatureRecovery.ts";
+import { isAgyNativeOrchestratorUnavailable } from "../../services/agyNativeOrchestrator.ts";
 import { runProviderExecutionPipeline } from "../chatCore/providerExecutionPipeline.ts";
 import { admitQuotaShareRotation } from "../chatCore/quotaSharePreHook.ts";
 import { markCodexScopeRateLimited } from "../chatCore/codexFailover.ts";
@@ -160,7 +161,9 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- deps bag mirrors the barrel closure
 type Loose = any;
 
-export type StreamingDeps = Record<string, Loose> & { cachePrincipalId?: string | null };
+export type StreamingDeps = Record<string, Loose> &
+  Pick<ExecuteProviderRequestDeps, "cachePrincipalId"> &
+  Required<Pick<ExecuteProviderRequestDeps, "orchestrationPricing" | "getApiKeyCodexServiceTier">>;
 
 export async function runStreamingResponse(deps: StreamingDeps) {
   const result = await runStreamingResponseInner(deps);
@@ -172,6 +175,8 @@ export async function runStreamingResponse(deps: StreamingDeps) {
 
 async function runStreamingResponseInner(deps: StreamingDeps) {
   const {
+    orchestrationPricing,
+    getApiKeyCodexServiceTier,
     apiKeyInfo,
     persistAttemptLogs: persistAttemptLogsFor,
     buildUpstreamHeadersForExecute,
@@ -1124,17 +1129,15 @@ async function runStreamingResponseInner(deps: StreamingDeps) {
     // Answer such probes with a valid truncated response rather than relaying the
     // upstream failure — which would also mark the connection unavailable and
     // poison fallback/cooldown bookkeeping for a request that is only a probe.
+    const probeBody = processingRequest(provider, finalBody, translatedBody);
     if (
       !stream &&
-      isTinyBudgetReasoningProbe({ model: currentModel, body: finalBody || translatedBody }) &&
+      isTinyBudgetReasoningProbe({ model: currentModel, body: probeBody }) &&
       isEmptyContentUpstreamFailure(statusCode, message)
     ) {
       providerResponse = buildReasoningProbeTruncatedResponse({
         model: currentModel,
-        maxTokens: toPositiveInteger(
-          (finalBody || translatedBody)?.max_tokens ??
-            (finalBody || translatedBody)?.max_completion_tokens
-        ),
+        maxTokens: toPositiveInteger(probeBody?.max_tokens ?? probeBody?.max_completion_tokens),
         requestId: skillRequestId,
       });
       upstreamDiagnostic = undefined;
@@ -1223,6 +1226,10 @@ async function runStreamingResponseInner(deps: StreamingDeps) {
         },
       };
     };
+
+    if (isAgyNativeOrchestratorUnavailable(provider, upstreamErrorCode)) {
+      return finishHttpFailure(upstreamErrorCode);
+    }
 
     // ── T5: Intra-family model fallback ──────────────────────────────────────
     // Before returning a model-unavailable error upstream, try sibling models

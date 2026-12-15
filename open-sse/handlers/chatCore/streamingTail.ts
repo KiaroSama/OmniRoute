@@ -44,6 +44,7 @@ import { resolveStreamReadinessTimeout } from "../../utils/streamReadinessPolicy
 import { maybeFallbackAfterReadiness } from "./streamReadinessFallback.ts";
 import { captureStreamReasoningForReplay } from "./streamReasoningCapture.ts";
 import { resolveStreamStateBody } from "./streamStateBody.ts";
+import { processingRequest } from "./providerRequestRegistration.ts";
 import { isUnpricedMeteredCost, meteredBudgetCost } from "@/lib/usage/meteredBudgetPolicy";
 import { resolveSuppressThinkClose } from "../../utils/thinkCloseMarker.ts";
 import { hasActiveClaudeThinking } from "../../utils/thinkingBudget.ts";
@@ -86,7 +87,7 @@ import { extractFacts } from "@/lib/memory/extraction";
 import { calculateCost, calculateCostDetailed } from "@/lib/usage/costCalculator";
 import { appendRequestLog, trackPendingRequest } from "@/lib/usageDb";
 import { isRegisteredFeatureFlagEnabled } from "../../utils/registeredFeatureFlag.ts";
-import { isEmptyStreamSiblingRecoveryEnabled } from "../../services/streamRecovery.ts";
+import { shouldArmEmptyStreamContentProbe } from "../../services/streamRecovery.ts";
 import { getProviderCredentials } from "@/sse/services/auth";
 import { resolveCredentialGate } from "@/lib/streamingCredentialTransform";
 import {
@@ -216,7 +217,7 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
     baseTimeoutMs: STREAM_READINESS_TIMEOUT_MS,
     provider,
     model,
-    body: (finalBody || translatedBody) as Record<string, unknown> | null | undefined,
+    body: processingRequest(provider, finalBody, translatedBody),
     sourceBody: body as Record<string, unknown> | null | undefined,
     maxTimeoutMs: agentGoalPolicy.detected
       ? Math.max(STREAM_READINESS_MAX_TIMEOUT_MS, agentGoalPolicy.readinessMaxTimeoutMs)
@@ -245,12 +246,10 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
       model,
       log,
       signal: streamController.signal,
-      // #16438 opt-in: briefly probe Claude/Codex streams for usable output after the first
+      // The #16438 opt-in probes Claude/Codex/OpenRouter for usable output after the first
       // lifecycle event so an empty turn can be retried on a sibling connection.
-      contentProbeMs:
-        (provider === "claude" || provider === "codex") && isEmptyStreamSiblingRecoveryEnabled()
-          ? 1000
-          : undefined,
+      // Exclude TokenRouter until its endpoint is trusted for clean empty stops (#16072, #20092).
+      contentProbeMs: shouldArmEmptyStreamContentProbe(provider) ? 1000 : undefined,
     }));
   // A stall is an upstream issue, not an account fault — the executor loop
   // already ended at headers, so this bounded retry is the only recovery left.
@@ -394,7 +393,9 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
         model,
         targetFormat,
         clientResponseFormat,
-        isAborted: () => clientRawRequest?.signal?.aborted === true,
+        isAborted: () =>
+          streamController.signal.aborted || clientRawRequest?.signal?.aborted === true,
+        signal: streamController.signal,
         timeoutMs: streamReadinessPolicy.timeoutMs,
         maxTimeoutMs: streamReadinessPolicy.maxTimeoutMs,
         maxRetries: STREAM_RECOVERY.EMPTY_TURN_RETRY_MAX,
@@ -406,7 +407,15 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
         traceId,
         log,
         getProviderCredentials,
-        routing: { leased: Boolean(managedLease), forcedConnectionId, apiKey: apiKeyInfo },
+        routing: {
+          leased: Boolean(managedLease) || comboStrategy === "context-relay",
+          forcedConnectionId,
+          apiKey: apiKeyInfo,
+          allowedConnections: deps.allowedConnections,
+          excludedConnectionIds: deps.excludedConnectionIds,
+          comboName: deps.comboName,
+          sessionKey: deps.sessionAffinityKey,
+        },
         executeProviderRequest,
         logTargetRequest: (url, headers, body) => reqLogger.logTargetRequest(url, headers, body),
         captureBody: (body) => providerRequestCapture.body(body),
@@ -432,6 +441,7 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
     await runWithCodexResponseFence(failureResponseOwner, () => onRequestSuccess(), true);
   }
 
+  const contextRequest = processingRequest(provider, finalBody, translatedBody ?? body);
   const responseModel = modelAfterFamilyFallback(model, currentModel, effectiveModel, finalBody);
   const billingModel = resolveFamilyFallbackBillingModel(model, responseModel);
   const billServedModel = billingModel !== model;
@@ -540,7 +550,7 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
           streamResponseBody,
           clientResponseFormat,
           responseToolNameMap,
-          providerRequestBody: finalBody || translatedBody || body,
+          providerRequestBody: contextRequest,
           translatedBody,
           reasoningReplayHistory,
           provider,
@@ -672,6 +682,7 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
       buyerCostMicro,
       responseBody: callLogResponseBody ?? streamResponseBody,
       providerRequest: finalBody || translatedBody,
+      contextRequest,
       providerResponse: providerPayload,
       clientResponse: clientPayload ?? streamResponseBody ?? undefined,
       claudeCacheMeta: claudePromptCacheLogMeta,
@@ -811,7 +822,7 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
     !isResponsesEndpoint &&
     !isDroidCLI;
   // Response arguments belong to the client's schema, before provider cloaking.
-  const streamStateBody = resolveStreamStateBody(clientResponseFormat, body, finalBody);
+  const streamStateBody = resolveStreamStateBody(clientResponseFormat, body, contextRequest);
 
   // Client's explicit thinking intent (Anthropic Messages shape). Claude Code
   // sends `{type:"enabled"}` or `{type:"adaptive"}` to opt into relaying

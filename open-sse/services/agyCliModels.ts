@@ -12,15 +12,19 @@
  * users on HTTP would start seeing a catalog that was read under someone
  * else's sign-in.
  */
-import os from "node:os";
-
+import { sanitizeErrorMessage } from "../utils/error.ts";
 import {
   AGY_SIGN_IN_REQUIRED,
   agyHomeOf,
-  findAgyBinary,
+  agyRuntimeIdentity,
+  ensureAgyBinary,
   inAccount,
   requiresAgySignIn,
 } from "./agyCliPlatform.ts";
+import { inspectAgyAcpModels } from "./agyCliAcp.ts";
+import type { AgyOfferedModel } from "./agyCliProtocol.ts";
+import { agyNativeOrchestrator } from "./agyNativeOrchestrator.ts";
+import { agyProxyFingerprint, connectionProxyEnv } from "./agyCliProxy.ts";
 import { hasUsableAgyAccountHome } from "./agyTransport.ts";
 import { spawnAgyUsage } from "./usage/agyCli.ts";
 
@@ -31,10 +35,41 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_OUTPUT_BYTES = 500_000;
 
-export type AgyModelEntry = { id: string; name: string };
-type AgyModelCatalog = { models: AgyModelEntry[]; failure?: string };
+export type AgyModelEntry = {
+  id: string;
+  name: string;
+  nativeOrchestrator?: "enterprise-fixed" | "provider-defaults";
+};
+type AgyModelCatalog = { models: AgyModelEntry[]; failure?: string; nativeUnavailable?: true };
+type CachedCatalog = AgyModelCatalog & {
+  identity: string;
+  readAt: number;
+  knownNativeIds: Set<string>;
+};
 
-const cache = new Map<string, { models: AgyModelEntry[]; readAt: number; home: string | null }>();
+const cache = new Map<string, CachedCatalog>();
+const refreshing = new Map<string, { identity: string; pending: Promise<AgyModelCatalog> }>();
+
+export function agyAccountContext(provider?: string | null, authType?: string): string {
+  return JSON.stringify([provider ?? "", authType ?? (provider === "agy-acp" ? "none" : "oauth")]);
+}
+
+export function isCachedAgyNativeModel(
+  connectionId: string,
+  model: string,
+  binary: string | null,
+  home: string | null,
+  authContext: string,
+  extraEnv?: Record<string, string>
+): boolean {
+  const saved = cache.get(connectionId);
+  return Boolean(
+    binary &&
+    saved?.identity ===
+      agyRuntimeIdentity(binary, home, authContext + agyProxyFingerprint(extraEnv)) &&
+    saved.knownNativeIds.has(model)
+  );
+}
 
 /**
  * Parse `agy models` stdout.
@@ -51,7 +86,7 @@ export function parseAgyModelsOutput(stdout: string): AgyModelEntry[] {
     if (!line || line.includes("Fetching")) continue;
     const [rawId, ...rest] = line.split("\t");
     const id = rawId.trim();
-    if (!id || /\s/.test(id) || seen.has(id)) continue;
+    if (!rest.length || !id || /\s/.test(id) || seen.has(id)) continue;
     seen.add(id);
     models.push({ id, name: rest.join("\t").trim() || id });
   }
@@ -61,6 +96,7 @@ export function parseAgyModelsOutput(stdout: string): AgyModelEntry[] {
 export type ReadAgyModelsOptions = {
   connectionId: string;
   provider?: string;
+  authType?: string;
   providerSpecificData?: unknown;
   timeoutMs?: number;
   /** Skip the per-connection cache (an explicit refresh). */
@@ -70,6 +106,8 @@ export type ReadAgyModelsOptions = {
   binary?: string;
   /** Test seam. */
   run?: typeof spawnAgyUsage;
+  /** Test seam for the live ACP model selector. */
+  inspect?: typeof inspectAgyAcpModels;
 };
 
 /**
@@ -86,50 +124,146 @@ export async function readAgyCliModels(options: ReadAgyModelsOptions): Promise<A
     return { models: [], failure: AGY_SIGN_IN_REQUIRED };
   }
   const home = agyHomeOf(options);
+  let binary: string | null;
+  let extraEnv: Record<string, string>;
+  try {
+    extraEnv = await connectionProxyEnv(options.connectionId, undefined, "account");
+    binary = options.binary ?? (await ensureAgyBinary());
+  } catch (error) {
+    return { models: [], failure: sanitizeErrorMessage(error) };
+  }
+  if (!binary) return { models: [], failure: "agy: the CLI was not found on the host." };
+
+  const identity = agyRuntimeIdentity(
+    binary,
+    home,
+    agyAccountContext(options.provider, options.authType) + agyProxyFingerprint(extraEnv)
+  );
   const now = options.now?.() ?? Date.now();
   const cached = cache.get(options.connectionId);
-  if (!options.forceRefresh && cached?.home === home && now - cached.readAt < CACHE_TTL_MS) {
-    return { models: cached.models };
+  const fresh = freshCatalog(options, cached, identity, now);
+  if (fresh) return fresh;
+  const inFlight = refreshing.get(options.connectionId);
+  if (inFlight?.identity === identity) return inFlight.pending;
+
+  const pending = inAccount(home, () => refreshAgyCliModels(options, binary, extraEnv));
+  const owner = { identity, pending };
+  refreshing.set(options.connectionId, owner);
+  try {
+    const next = await pending;
+    if (refreshing.get(options.connectionId) === owner) {
+      cache.set(options.connectionId, {
+        ...next,
+        identity,
+        readAt: now,
+        knownNativeIds: knownNativeIds(cached, identity, next),
+      });
+    }
+    return next;
+  } finally {
+    if (refreshing.get(options.connectionId) === owner) refreshing.delete(options.connectionId);
   }
-  return refreshAgyCliModels(options, home, now);
+}
+
+function freshCatalog(
+  options: ReadAgyModelsOptions,
+  cached: CachedCatalog | undefined,
+  identity: string,
+  now: number
+): AgyModelCatalog | undefined {
+  if (
+    !options.forceRefresh &&
+    cached?.identity === identity &&
+    cached.models.length &&
+    now - cached.readAt < CACHE_TTL_MS
+  ) {
+    return { models: cached.models, nativeUnavailable: cached.nativeUnavailable };
+  }
+  return undefined;
+}
+
+function knownNativeIds(
+  cached: CachedCatalog | undefined,
+  identity: string,
+  next: AgyModelCatalog
+): Set<string> {
+  return new Set([
+    ...(cached?.identity === identity ? cached.knownNativeIds : []),
+    ...next.models.filter((model) => model.nativeOrchestrator).map((model) => model.id),
+  ]);
+}
+
+async function readCliList(
+  options: ReadAgyModelsOptions,
+  binary: string,
+  extraEnv: Record<string, string>
+): Promise<AgyModelEntry[]> {
+  const runner = options.run ?? spawnAgyUsage;
+  const stdout = await runner({
+    binary,
+    args: ["models"],
+    env: { ...process.env, ...extraEnv },
+    timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+  });
+  if (stdout.length > MAX_OUTPUT_BYTES) throw new Error("agy models output was too large");
+  const models = parseAgyModelsOutput(stdout);
+  if (!models.length) throw new Error("agy models printed no models");
+  return models.filter((model) => !agyNativeOrchestrator(model.id, model.name));
+}
+
+function catalogEntry(option: AgyOfferedModel): AgyModelEntry {
+  const capability = agyNativeOrchestrator(option.value, option.name);
+  return {
+    id: option.value,
+    name: option.name || option.value,
+    ...(capability && { nativeOrchestrator: capability }),
+  };
 }
 
 async function refreshAgyCliModels(
   options: ReadAgyModelsOptions,
-  home: string | null,
-  now: number
+  binary: string,
+  extraEnv: Record<string, string>
 ): Promise<AgyModelCatalog> {
-  const binary = options.binary ?? findAgyBinary(process.env, home ?? os.homedir());
-  if (!binary) {
-    return {
-      models: [],
-      failure: `agy: the CLI was not found${home ? ` for the account at ${home}` : ""}`,
-    };
-  }
-
-  try {
-    const runner = options.run ?? spawnAgyUsage;
-    const stdout = await inAccount(home, () =>
-      runner({
-        binary,
-        args: ["models"],
-        timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      })
+  const inspect = options.inspect ?? (options.run ? undefined : inspectAgyAcpModels);
+  const session = inspect
+    ? await inspect(options.connectionId, binary, process.cwd(), extraEnv).catch(() => [])
+    : [];
+  if (session.length) {
+    // The session selector is authoritative, including its labels and opaque ids.
+    const distinct = new Map(
+      session.map((option) => [option.value, catalogEntry(option)] as const)
     );
-    if (stdout.length > MAX_OUTPUT_BYTES) throw new Error("agy models output was too large");
-    const models = parseAgyModelsOutput(stdout);
-    if (models.length === 0) throw new Error("agy models printed no models");
-    cache.set(options.connectionId, { models, readAt: now, home });
-    return { models };
-  } catch (error) {
-    return { models: [], failure: error instanceof Error ? error.message : String(error) };
+    return { models: [...distinct.values()] };
   }
+  try {
+    const models = await readCliList(options, binary, extraEnv);
+    if (models.length) return { models, nativeUnavailable: true };
+  } catch (error) {
+    if (error instanceof Error && /\bnot signed in\b/i.test(error.message)) {
+      return {
+        models: [],
+        failure: "agy: this account is not signed in.",
+        nativeUnavailable: true,
+      };
+    }
+  }
+  return {
+    models: [],
+    failure: "agy: model discovery returned no available models.",
+    nativeUnavailable: true,
+  };
 }
 
 /** Forget one connection's catalog. */
 export function clearAgyModelCache(connectionId?: string): void {
-  if (connectionId) cache.delete(connectionId);
-  else cache.clear();
+  if (connectionId) {
+    cache.delete(connectionId);
+    refreshing.delete(connectionId);
+  } else {
+    cache.clear();
+    refreshing.clear();
+  }
 }
 
 /** The registry supplements discovery, but never changes the account's cached CLI list. */
@@ -138,7 +272,23 @@ export function toDiscoveryModels(
   catalog: ReadonlyArray<{ id: string; name?: string }> = []
 ): JsonRecord[] {
   const entries = new Map<string, JsonRecord>();
-  for (const { id, name } of models) entries.set(id, { id, name, offeredByAccount: true });
+  for (const model of models) {
+    entries.set(model.id, {
+      id: model.id,
+      name: model.name,
+      offeredByAccount: true,
+      ...(model.nativeOrchestrator && {
+        nativeOrchestrator: {
+          composition: model.nativeOrchestrator,
+          roleCustomization: false,
+          ...(model.nativeOrchestrator === "enterprise-fixed" && {
+            planner: "Gemini 4 Carbon (High)",
+            executor: "Gemini 4 Hydrogen (High)",
+          }),
+        },
+      }),
+    });
+  }
   for (const { id, name } of catalog) {
     if (!entries.has(id)) entries.set(id, { id, name: name || id });
   }

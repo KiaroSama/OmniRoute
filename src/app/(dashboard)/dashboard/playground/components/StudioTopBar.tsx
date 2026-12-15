@@ -6,12 +6,18 @@ import SegmentedControl from "@/shared/components/SegmentedControl";
 
 // src/app/(dashboard)/dashboard/playground/components/StudioTopBar.tsx
 
-import { useState } from "react";
+import { useState, useRef, useEffect } from "react";
+import { observeStrip } from "@/lib/playground/chatReader";
+import { tabIndexFor } from "@/lib/playground/composer";
+import Select from "@/shared/components/Select";
 import { useTranslations } from "next-intl";
+import dynamic from "next/dynamic";
 import TokenCostCounter from "./TokenCostCounter";
 import ExportCodeModal from "./ExportCodeModal";
 import type { StreamMetrics } from "@/shared/schemas/playground";
 import type { PlaygroundState } from "@/lib/playground/codeExport";
+
+const LocalPreview = dynamic(() => import("./LocalPreview"), { ssr: false });
 
 export type StudioTab = "chat" | "compare" | "api" | "build";
 
@@ -42,26 +48,39 @@ const TABS: TabConfig[] = [
 export default function StudioTopBar({ metrics, exportState }: StudioTopBarProps) {
   const t = useTranslations("playground");
   const [exportOpen, setExportOpen] = useState(false);
-
+  const [shortcuts, setShortcuts] = useState("");
+  const [configure, setConfigure] = useState(false);
+  const strip = useTabStrip(shortcuts, exportOpen);
   return (
     <>
-      <div className="flex items-center justify-between gap-3 px-4 py-2 border-b border-border bg-bg-alt shrink-0">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-b border-border bg-bg-alt shrink-0">
         {/* Tabs (kit capsule tabs via the SegmentedControl adapter) */}
-        <SegmentedControl
-          semantics="tabs"
-          options={TABS.map((tab) => ({ value: tab.id, label: t(tab.labelKey), icon: tab.icon }))}
-          aria-label={t("playgroundTabs")}
-          size="sm"
-        />
-
+        <div className="min-w-0 max-w-full" ref={strip}>
+          <SegmentedControl
+            semantics="tabs"
+            options={TABS.map((tab) => ({ value: tab.id, label: t(tab.labelKey), icon: tab.icon }))}
+            aria-label={t("playgroundTabs")}
+            size="sm"
+          />
+        </div>
         {/* Right side: token counter + export button */}
         <div className="flex items-center gap-3">
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            icon="tune"
+            aria-expanded={configure}
+            aria-label={t("composer.shortcuts")}
+            title={t("composer.shortcuts")}
+            onClick={() => setConfigure(!configure)}
+          />
           <TokenCostCounter
             tokensIn={metrics.tokensIn}
             tokensOut={metrics.tokensOut}
             costUsd={metrics.costUsd}
           />
 
+          <LocalPreview />
           <Button
             variant="outline"
             size="sm"
@@ -79,6 +98,7 @@ export default function StudioTopBar({ metrics, exportState }: StudioTopBarProps
         </div>
       </div>
 
+      {configure && <TabShortcuts shortcuts={shortcuts} onChange={setShortcuts} />}
       {/* Export code modal — uses ExportCodeModal (F7) */}
       {exportOpen && exportState != null && (
         <ExportCodeModal state={exportState} onClose={() => setExportOpen(false)} />
@@ -91,5 +111,57 @@ export default function StudioTopBar({ metrics, exportState }: StudioTopBarProps
         <p className="text-sm text-text-muted">{t("noStateToExport")}</p>
       </Modal>
     </>
+  );
+}
+
+function useTabStrip(shortcuts: string, exportOpen: boolean) {
+  const strip = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const element = strip.current?.querySelector<HTMLElement>('[role="tablist"]');
+    if (element) return observeStrip(element);
+  }, []);
+  useEffect(() => {
+    if (!shortcuts || exportOpen) return;
+    function onKey(e: KeyboardEvent) {
+      const index = tabIndexFor(e, shortcuts);
+      if (index === undefined || !window.getSelection()?.isCollapsed) return;
+      const item = strip.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[index];
+      if (item && !item.disabled) {
+        e.preventDefault();
+        item.focus();
+        item.click();
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [shortcuts, exportOpen]);
+
+  return strip;
+}
+
+function TabShortcuts({
+  shortcuts,
+  onChange,
+}: {
+  shortcuts: string;
+  onChange: (value: string) => void;
+}) {
+  const t = useTranslations("playground");
+  return (
+    <div className="px-4 py-1">
+      <Select
+        native
+        compact
+        nativeSize="sm"
+        label={t("composer.shortcuts")}
+        value={shortcuts}
+        onChange={(e) => onChange(e.target.value)}
+        options={[
+          { value: "", label: t("composer.off") },
+          { value: "alt", label: "Alt + 1–4" },
+          { value: "shift", label: "Alt + Shift + 1–4" },
+        ]}
+      />
+    </div>
   );
 }

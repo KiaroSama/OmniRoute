@@ -108,6 +108,87 @@ for (const stream of [false, true]) {
   });
 }
 
+test("strict Responses admits matching mixed tool history on ACP and Hermes", async (t) => {
+  const { handleChatCore } = await import("../../open-sse/handlers/chatCore.ts");
+  const { GoogleAiUltraExecutor } = await import("../../open-sse/executors/googleAiUltra.ts");
+  const hermes = t.mock.method(GoogleAiUltraExecutor.prototype, "execute", async ({ body }) => {
+    assert.ok(
+      body && typeof body === "object" && "messages" in body && Array.isArray(body.messages)
+    );
+    assert.deepEqual(body.messages.at(-1), {
+      role: "tool",
+      tool_call_id: "agy_call_0",
+      content: "denied",
+      is_error: true,
+    });
+    return {
+      response: Response.json({
+        choices: [{ message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 100, completion_tokens: 2, total_tokens: 102 },
+      }),
+      transformedBody: body,
+    };
+  });
+  const { AntigravityExecutor } = await import("../../open-sse/executors/antigravity.ts");
+  const { antigravityBodyToMessages } = await import("../../open-sse/services/agyPromptRender.ts");
+  t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("Unexpected network request");
+  });
+  const execute = t.mock.method(AntigravityExecutor.prototype, "execute", async ({ body }) => {
+    assert.deepEqual(antigravityBodyToMessages(body).messages.at(-1)?.toolResults, [
+      { id: "agy_call_0", response: { result: "denied", isError: true } },
+    ]);
+    return {
+      response: Response.json({
+        response: {
+          candidates: [
+            { content: { role: "model", parts: [{ text: "OK" }] }, finishReason: "STOP" },
+          ],
+        },
+      }),
+      url: "https://example.invalid/fixture",
+      headers: {},
+      transformedBody: body,
+    };
+  });
+  const send = async (provider: string, id: string) => {
+    const model = "gemini-4-neon";
+    const body = {
+      model,
+      stream: false,
+      input: [
+        { role: "user", content: "inspect" },
+        { type: "function_call", call_id: "agy_call_0", name: "list", arguments: "{}" },
+        { role: "tool", tool_call_id: id, content: "denied", is_error: true },
+      ],
+    };
+    const result = await handleChatCore({
+      body,
+      modelInfo: { provider, model },
+      credentials: { accessToken: "fixture", projectId: "fixture" },
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+      clientRawRequest: {
+        endpoint: "/v1/responses",
+        body: structuredClone(body),
+        headers: new Headers({ accept: "application/json" }),
+      },
+    } as Parameters<typeof handleChatCore>[0]);
+    const response = result instanceof Response ? result : result.response;
+    assert.ok(response);
+    await response.text();
+    return response.status;
+  };
+  assert.equal(await send("agy-acp", "wrong"), 400);
+  assert.equal(await send("antigravity", "agy_call_0"), 400);
+  assert.equal(execute.mock.callCount(), 0);
+  assert.equal(await send("agy-acp", "agy_call_0"), 200);
+  assert.equal(execute.mock.callCount(), 1);
+  assert.equal(await send("google-ai-ultra-hermes", "wrong"), 400);
+  assert.equal(hermes.mock.callCount(), 0);
+  assert.equal(await send("google-ai-ultra-hermes", "agy_call_0"), 200);
+  assert.equal(hermes.mock.callCount(), 1);
+});
+
 test("missing local output fails closed before transport", async () => {
   const result = await post(
     [{ type: "function_call", call_id: privateCallId, name: "lookup", arguments: "{}" }],

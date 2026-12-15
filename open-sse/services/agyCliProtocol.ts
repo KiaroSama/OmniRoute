@@ -19,6 +19,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import os from "node:os";
 import path from "node:path";
 
+import { agyNativeOrchestrator, isUniversalOrchestrationActive } from "./agyNativeOrchestrator.ts";
 import { CREDITS_CORE } from "./agyAgentText.ts";
 import { IDE_TOOL_PREFIX, type BridgeTool } from "./agyMcpBridge.ts";
 import { findAgyBinary, windowsMcpShim } from "./agyCliPlatform.ts";
@@ -50,6 +51,52 @@ export const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"]
 
 export const isRecord = (value: unknown): value is JsonRecord =>
   value !== null && typeof value === "object" && !Array.isArray(value);
+
+export type AgyTurnUsage = {
+  inputTokens?: number;
+  outputTokens?: number;
+  thoughtTokens?: number;
+  cachedReadTokens?: number;
+  cachedWriteTokens?: number;
+  totalTokens?: number;
+};
+
+/** The plan agy reports for the signed-in account. */
+export type AgyAccountTier = {
+  name: string;
+  id?: string;
+  upgradeUri?: string;
+};
+
+/** The usage counts a terminal reply actually reported; absent fields stay absent. */
+export function readUsage(result: JsonRecord | null): AgyTurnUsage | undefined {
+  if (!isRecord(result?.usage)) return undefined;
+  const usage: AgyTurnUsage = {};
+  for (const key of [
+    "inputTokens",
+    "outputTokens",
+    "thoughtTokens",
+    "cachedReadTokens",
+    "cachedWriteTokens",
+    "totalTokens",
+  ] as const) {
+    const value = result.usage[key];
+    if (typeof value === "number" && Number.isFinite(value)) usage[key] = value;
+  }
+  return usage;
+}
+
+export function readAgyAccountTier(value: unknown): AgyAccountTier | null {
+  const tier = isRecord(value) ? value : null;
+  if (!tier || typeof tier.name !== "string" || !tier.name.trim()) return null;
+  return {
+    name: tier.name.trim(),
+    ...(typeof tier.id === "string" && tier.id ? { id: tier.id } : {}),
+    ...(typeof tier.upgradeUri === "string" && tier.upgradeUri
+      ? { upgradeUri: tier.upgradeUri }
+      : {}),
+  };
+}
 
 /**
  * The tokens the text of `parts` occupies, by the router's own heuristic.
@@ -121,6 +168,7 @@ export type PromptPart =
   | { type: "text"; text: string }
   | { type: "image"; mimeType: string; data: string }
   | { type: "audio"; mimeType: string; data: string }
+  | { type: "resource"; resource: { uri: string; mimeType: string; blob: string } }
   | { type: "resource_link"; uri: string; name: string; mimeType?: string }
   | { type: "unsupported"; mimeType: string };
 
@@ -209,9 +257,20 @@ export function selectValues(options: unknown): Array<{ value: string; name?: st
     if (!isRecord(option)) return [];
     if (Array.isArray(option.options)) return selectValues(option.options);
     return typeof option.value === "string"
-      ? [{ value: option.value, name: option.name as string }]
+      ? [{ value: option.value, name: typeof option.name === "string" ? option.name : undefined }]
       : [];
   });
+}
+
+export type AgyOfferedModel = { value: string; name?: string };
+
+export function legacyModelChoices(models: unknown): AgyOfferedModel[] {
+  if (!isRecord(models) || !Array.isArray(models.availableModels)) return [];
+  return models.availableModels.flatMap((model) =>
+    isRecord(model) && typeof model.modelId === "string"
+      ? [{ value: model.modelId, name: typeof model.name === "string" ? model.name : undefined }]
+      : []
+  );
 }
 
 /** The `select` config entry for a category (`model`, `thought_level`, …). */
@@ -221,10 +280,15 @@ export function configSelect(options: unknown, category: string): JsonRecord | n
     (option) => isRecord(option) && option.type === "select" && option.category === category
   );
   if (match) return match as JsonRecord;
-  const byId = options.find(
-    (option) => isRecord(option) && option.type === "select" && option.id === category
+  return configSelectById(options, category);
+}
+
+export function configSelectById(options: unknown, id: unknown): JsonRecord | null {
+  if (!Array.isArray(options) || typeof id !== "string") return null;
+  const match = options.find(
+    (option) => isRecord(option) && option.type === "select" && option.id === id
   );
-  return (byId as JsonRecord) || null;
+  return isRecord(match) ? match : null;
 }
 
 /**
@@ -235,11 +299,47 @@ export function configSelect(options: unknown, category: string): JsonRecord | n
  * plain value takes the effort from the suffix, so a caller's `-high` is not
  * silently served at the account's default.
  */
+export type AgyConfigModelSelection = {
+  config: JsonRecord;
+  value: string;
+  effort: string;
+  nativeOrchestrator?: true;
+};
+
+export type ModelSelectionOptions = {
+  effort?: string | null;
+  explicitEffort?: boolean;
+  nativeOrchestrator?: boolean;
+};
+
+export function assertNativeSelection(
+  model: string,
+  target: AgyConfigModelSelection | null,
+  selection?: ModelSelectionOptions | null
+): void {
+  if (isUniversalOrchestrationActive()) {
+    throw new AgyNativeOrchestratorError(
+      "Native Orchestrator cannot run inside a universal orchestration role."
+    );
+  }
+  const explicitEffort =
+    selection?.explicitEffort === true || (selection?.effort && selection.explicitEffort !== false);
+  if ((target && target.value !== model) || explicitEffort) {
+    throw new AgyNativeOrchestratorError(
+      "Native Orchestrator does not accept ordinary reasoning effort. Select its offered model without an effort override."
+    );
+  }
+}
+
+function modelEffortSuffix(model: string, base: string): string {
+  return model.startsWith(`${base}-`) ? model.slice(base.length + 1) : "";
+}
+
 export function configModelSelection(
   options: unknown,
   model: string,
   selection?: { model?: string; effort?: string } | null
-): { config: JsonRecord; value: string; effort: string } | null {
+): AgyConfigModelSelection | null {
   const config = configSelect(options, "model");
   if (!config) return null;
   const values = selectValues(config.options);
@@ -265,13 +365,14 @@ export function configModelSelection(
     .sort((a, b) => b.value.length - a.value.length)[0];
   const target = exact || variant || prefixed;
   if (!target) return null;
-  const suffix = model.startsWith(`${target.value}-`) ? model.slice(target.value.length + 1) : "";
+  const suffix = modelEffortSuffix(model, target.value);
   return {
     config,
     value: target.value,
     // An explicit value keeps the level the caller asked for; a grouped request
     // takes the level off the suffix.
     effort: requested === target.value ? selection?.effort || suffix : suffix,
+    ...(agyNativeOrchestrator(target.value, target.name) ? { nativeOrchestrator: true } : {}),
   };
 }
 
@@ -287,6 +388,15 @@ export function unadvertisedModel(options: unknown, model: string): string[] | n
       EFFORT_ORDER.some((level) => model === `${value}-${level}` || value === `${model}-${level}`)
   );
   return known ? null : values.map((option) => option.value);
+}
+
+/** Only selected, recognised values are evidence of effort. Older CLIs may report neither. */
+export function selectedAgyEffort(options: unknown, model: string | null): string | undefined {
+  const level = configSelect(options, "thought_level")?.currentValue;
+  if (typeof level === "string" && (level === "none" || EFFORT_ORDER.includes(level))) return level;
+  const variant = configSelect(options, "model")?.currentValue;
+  if (!model || typeof variant !== "string") return undefined;
+  return EFFORT_ORDER.find((effort) => variant === `${model}-${effort}`);
 }
 
 /** The advertised effort nearest to the one asked for. */
@@ -323,6 +433,13 @@ export class AgyTurnError extends Error {
   ) {
     super(message);
     this.name = "AgyTurnError";
+  }
+}
+
+export class AgyNativeOrchestratorError extends AgyTurnError {
+  constructor(message: string, status = 400) {
+    super(message, status, true);
+    this.name = "AgyNativeOrchestratorError";
   }
 }
 

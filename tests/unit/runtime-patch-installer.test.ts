@@ -110,3 +110,28 @@ test("unsupported and ambiguous launcher anchors leave the installation untouche
     assert.equal(readFileSync(browserFile, "utf8"), browserSource);
   }
 });
+
+test("native launchers keep their own diagnostics and worker on repeated installs", (t) => {
+  const native = launcherSource
+    .replace(
+      "...buildNodeHeapArgs(env, memoryLimit), serverPath",
+      "...buildNodeHeapArgs(env, memoryLimit), ...nativeArgs, serverPath"
+    )
+    .replace(
+      "export function buildNodeRuntimeArgs",
+      'const nativeArgs = ["--import", "cacheDiagnosticsPreload.mjs"];\nexport function buildNodeRuntimeArgs'
+    );
+  assert.match(native, /\.\.\.nativeArgs/);
+  const { install, envFile, runtimeDir } = createInstallation(t, native);
+  for (const name of ["cacheDiagnostics.mjs", "tokenBreakdown.mjs"]) {
+    writeFileSync(join(runtimeDir, name), "native", "utf8");
+  }
+  for (let pass = 0; pass < 2; pass++) {
+    const result = runInstaller([install], "0");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(envFile, "utf8"), native);
+    for (const name of ["cacheDiagnostics.mjs", "tokenBreakdown.mjs"]) {
+      assert.equal(readFileSync(join(runtimeDir, name), "utf8"), "native");
+    }
+  }
+});

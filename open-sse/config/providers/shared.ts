@@ -147,6 +147,8 @@ export type ReasoningTransport = "plaintext" | "opaque" | "none";
 export interface RegistryEntry {
   id: string;
   alias?: string;
+  /** Coalesce an inactive alternate transport only when its sibling also offers the bare ID. */
+  inactiveCatalogSibling?: string;
   format: string;
   executor: string;
   baseUrl?: string;
@@ -212,6 +214,8 @@ export interface RegistryEntry {
    *  executor's LegacyProvider config. */
   fetchStartTimeoutCapMs?: number;
   passthroughModels?: boolean;
+  /** Requires an explicit provider or combo target instead of automatic routing. */
+  manualRoutingOnly?: boolean;
   /**
    * Whether a non-empty synchronized live model list is exhaustive enough
    * to reject static registry IDs that it omits.
@@ -495,11 +499,8 @@ export const CHAT_OPENAI_COMPAT_MODELS: Record<string, RegistryModel[]> = {
     "meta-llama/Llama-4-Scout-17B-16E-Instruct",
     "meta-llama/Llama-3.3-70B-Instruct",
   ]),
-  ovhcloud: buildModels([
-    "Meta-Llama-3_3-70B-Instruct",
-    "Qwen2.5-Coder-32B-Instruct",
-    "Mistral-Small-3.2-24B-Instruct-2506",
-  ]),
+  // https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models (2026-12-10) omits Qwen2.5-Coder-32B-Instruct.
+  ovhcloud: buildModels(["Meta-Llama-3_3-70B-Instruct", "Mistral-Small-3.2-24B-Instruct-2506"]),
   // Offline seed from Baseten's supported-models table; live discovery is authoritative.
   baseten: [
     { id: "zai-org/GLM-5.3", name: "GLM 5.3", contextLength: 1048576 },

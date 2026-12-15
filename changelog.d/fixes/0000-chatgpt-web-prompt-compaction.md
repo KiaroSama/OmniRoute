@@ -1,0 +1,1 @@
+- **fix(chatgpt-web):** JSON and streaming chat responses now report when the local adapter trims prompt text or omits older messages.

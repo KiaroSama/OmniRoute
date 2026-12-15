@@ -401,12 +401,30 @@ test("childEnv skips undefined values instead of passing them through", () => {
   assert.equal("DROPPED" in env, false);
 });
 
-test("ensureAgyBinary returns an installed binary without installing", async () => {
+test("ensureAgyBinary returns the host binary inside a separate account scope", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-ensure-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const binary = path.join(dir, process.platform === "win32" ? "agy.exe" : "agy");
   fs.writeFileSync(binary, "");
-  const found = await ensureAgyBinary({ PATH: dir }, os.homedir());
+  const found = await inAccount(path.join(dir, "isolated"), () =>
+    ensureAgyBinary({ PATH: dir, OMNIROUTE_AGY_AUTOINSTALL: "0" }, os.homedir())
+  );
   assert.equal(found, binary);
+});
+
+test("every ACP entry point uses host installation rather than the account home", () => {
+  for (const file of [
+    "open-sse/executors/agyCliExecutor.ts",
+    "open-sse/services/agyCliLogin.ts",
+    "open-sse/services/agyCliModels.ts",
+    "open-sse/services/usage/agyCli.ts",
+    "open-sse/handlers/imageGeneration/providers/agyCliImage.ts",
+    "src/app/api/oauth/[provider]/[action]/route.ts",
+  ]) {
+    const source = fs.readFileSync(path.resolve(import.meta.dirname, "../..", file), "utf8");
+    assert.match(source, /\bensureAgyBinary\([^,)]*\)/, file);
+    assert.doesNotMatch(source, /\bfindAgyBinary\(/, file);
+  }
 });
 
 test("ensureAgyBinary honours the auto-install off switch", async () => {

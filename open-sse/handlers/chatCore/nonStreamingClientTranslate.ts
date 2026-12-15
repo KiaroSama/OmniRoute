@@ -16,6 +16,10 @@ import type {
 } from "@/lib/skills/toolLoopTypes.ts";
 import { needsTranslation } from "../../translator/index.ts";
 import { FORMATS } from "../../translator/formats.ts";
+import { hasConflictingHermesRead } from "../../translator/helpers/chatCacheRead.ts";
+import { projectChatToClaudeUsage } from "../../translator/helpers/chatToClaudeUsage.ts";
+import { isHermesTransport } from "../../translator/helpers/responsesToolHistory.ts";
+import { carryChatToClaudeEvidence } from "../../utils/usageEvidence.ts";
 import { translateNonStreamingResponse } from "../responseTranslator.ts";
 import { extractToolSchemaMap } from "../../translator/response/openai-responses/toolSchemas.ts";
 import { unfenceJsonOutput } from "../../utils/jsonFence.ts";
@@ -200,9 +204,17 @@ export function translateNonStreamingClientResponse(
   }
 
   // ── Translate response to client's expected format ─────────────────────────
+  const clientBody =
+    clientResponseFormat === FORMATS.CLAUDE &&
+    hasConflictingHermesRead(provider, responseBody.usage)
+      ? {
+          ...responseBody,
+          usage: { ...(responseBody.usage as Record<string, unknown>), cache_evidence: "invalid" },
+        }
+      : responseBody;
   let translatedResponse = needsTranslation(responsePayloadFormat, clientResponseFormat)
     ? translateNonStreamingResponse(
-        responseBody,
+        clientBody,
         responsePayloadFormat,
         clientResponseFormat,
         responseToolNameMap,
@@ -377,6 +389,21 @@ export function translateNonStreamingClientResponse(
     phase === "final" &&
     !(clientResponseFormat === FORMATS.CLAUDE && readAgyPromptUsage(responseBody))
   ) {
+    // Only the final buffer emits evidence. Keep the native Claude translator's shape strict.
+    if (
+      clientResponseFormat === FORMATS.CLAUDE &&
+      responsePayloadFormat === FORMATS.OPENAI &&
+      isHermesTransport(provider) &&
+      translatedResponse.usage !== clientBody.usage
+    ) {
+      const usage = clientBody.usage;
+      translatedResponse.usage = carryChatToClaudeEvidence(
+        responseBody.usage,
+        usage && typeof usage === "object" && !Array.isArray(usage)
+          ? projectChatToClaudeUsage(usage as Record<string, unknown>)
+          : translatedResponse.usage
+      );
+    }
     applyClientUsageBuffer(translatedResponse, finalBody || responseBody, clientResponseFormat, {
       preserveContextBudgetInVisibleUsage: isClaudeCodeCompatible,
     });

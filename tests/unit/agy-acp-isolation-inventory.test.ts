@@ -107,10 +107,20 @@ test("model discovery reads the CLI catalog on ACP instead of the HTTP catalog",
   );
 });
 
+test("background refresh lets the ACP and Hermes readers resolve their own route once", () => {
+  const source = read("src/domain/quotaCache.ts");
+  const refresh = blockAfter(source, "async function readBackgroundQuota(", 2000);
+  assert.match(refresh, /isAgyAcpConnection\(connection\)/);
+  assert.match(refresh, /connection.provider === "google-ai-ultra-hermes"/);
+  assert.match(refresh, /ownsRoute \? null : await resolveProxyForConnection/);
+  assert.match(refresh, /matchesAgyHome\(entry.connectionId, home\)/);
+});
+
 test("every surface that asks imports the one resolver", () => {
   const files = [
     "open-sse/services/usage.ts",
     "src/lib/usage/providerLimits.ts",
+    "src/domain/quotaCache.ts",
     "open-sse/services/tokenRefresh.ts",
     "src/app/api/providers/[id]/models/route.ts",
     "open-sse/executors/agyCliExecutor.ts",

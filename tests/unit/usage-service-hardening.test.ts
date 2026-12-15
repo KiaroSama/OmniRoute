@@ -213,7 +213,8 @@ test("usage service covers Antigravity quota parsing, exclusions and forbidden a
   // surfaced. tab_flash_lite_preview (not chat-callable), gemini-unlimited (no quota), and
   // internal-model (internal) are still filtered out by the hardening logic.
   assert.deepEqual(Object.keys(usage.quotas).sort(), ["claude-sonnet-4-6", "gemini-pro-agent"]);
-  assert.equal(usage.quotas["gemini-pro-agent"].total, 0);
+  assert.ok(usage.quotas["gemini-pro-agent"].total > 0);
+  assert.equal(usage.quotas["gemini-pro-agent"].unlimited, false);
   assert.equal(usage.quotas["gemini-pro-agent"].remainingPercentage, 100);
   assert.equal(usage.quotas["claude-sonnet-4-6"].remainingPercentage, 40);
   const loadCodeAssistCall = calls.find((call) => call.url.includes("loadCodeAssist"));
@@ -458,10 +459,14 @@ test("usage service manual Antigravity refresh bypasses usage TTL caches", async
 
   await usageService.getUsageForProvider(connection, { forceRefresh: true });
   await usageService.getUsageForProvider(connection, { forceRefresh: true });
+  const { invalidateGenericQuotaCache, fetchGenericQuota } =
+    await import("../../open-sse/services/genericQuotaFetcher.ts");
+  invalidateGenericQuotaCache(connection.provider, connection.id);
+  await fetchGenericQuota(connection.id, connection);
 
-  assert.equal(probeCalls, 2);
-  assert.equal(modelCalls, 2);
-  assert.equal(loadCodeAssistCalls, 2);
+  assert.equal(probeCalls, 2, "a routing refresh must not spend credits to check the balance");
+  assert.equal(modelCalls, 3);
+  assert.equal(loadCodeAssistCalls, 3);
 });
 
 test("usage service handles missing Antigravity access tokens without probing upstream", async () => {

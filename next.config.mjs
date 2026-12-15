@@ -212,6 +212,9 @@ const nextConfig = {
     // macOS development only: avoid the EBADF spawn failures of Next's TypeScript
     // CLI and static-path worker (see scripts/build/macosDevWorkaround.mjs).
     ...macosDevExperimentalOverrides(),
+    // Load each route module on its first request instead of compiling all
+    // ~1,000 route entries on the main thread at server start (BOOT-CPU).
+    preloadEntriesOnStart: false,
     serverActions: {
       bodySizeLimit: process.env.OMNIROUTE_SERVER_ACTIONS_BODY_LIMIT || "50mb",
     },
@@ -273,6 +276,8 @@ const nextConfig = {
       // tiktoken is server-externalized below so Node selects its CommonJS entry.
       // That entry reads the tokenizer WASM beside itself at runtime.
       "./node_modules/tiktoken/tiktoken_bg.wasm",
+      // The offline IP registration table is loaded beside the Node entry.
+      "./node_modules/@roniemartinez/iptocc/pkg-nodejs/iptocc_wasm_bg.wasm",
     ],
   },
   outputFileTracingExcludes: {
@@ -325,6 +330,7 @@ const nextConfig = {
     // require at runtime, where node_modules/tiktoken/tiktoken_bg.wasm
     // resolves normally.
     "tiktoken",
+    "@roniemartinez/iptocc",
     // sqlite-vec ships a native vec0.so loaded at runtime via createRequire().
     // Turbopack otherwise tries to bundle the .so and fails with "Unknown module
     // type"; externalizing it keeps the require at runtime (like better-sqlite3).

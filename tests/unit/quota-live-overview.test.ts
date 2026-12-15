@@ -87,6 +87,76 @@ test("public cached limits prefer the latest snapshot per window without rewriti
   assert.ok(!JSON.stringify(entry).includes("synthetic-only"));
 });
 
+test("snapshot overlays respect numeric observation times and update the matching group only", async () => {
+  const { projectQuotaDisplay } = await import("../../src/lib/usage/quotaDisplay.ts");
+  const now = Date.parse(oldTime);
+  const weekly = { remainingPercentage: 12.5, observedAt: now - 1000, retainedUntil: now + 1000 };
+  const session = { remainingPercentage: 70 };
+  const cached = {
+    quotaProvider: "agy-acp",
+    quotas: { gemini_weekly: weekly, gemini_session: session },
+    quotaGroups: [{ id: "gemini", windows: { session, weekly } }],
+    fetchedAt: oldTime,
+    plan: "Pro",
+    message: null,
+  };
+  const read = (age: number, raw: string | null = null) =>
+    projectQuotaDisplay(
+      { a: cached },
+      [
+        {
+          connection_id: "a",
+          window_key: "gemini_weekly",
+          remaining_percentage: 0,
+          next_reset_at: resetAt,
+          created_at: new Date(now - age).toISOString(),
+          raw_data: raw,
+        },
+      ],
+      now
+    ).a;
+  assert.equal(read(2000), cached);
+  const updated = read(500);
+  const next = quotas(updated).gemini_weekly;
+  assert.equal(next.remainingPercentage, 0);
+  assert.equal(next.retainedUntil, undefined);
+  assert.deepEqual(updated.quotaGroups?.[0].windows, { session, weekly: next });
+  const retired = read(500, snapshots.RETIRED_QUOTA_WINDOW_RAW_DATA);
+  assert.equal(quotas(retired).gemini_weekly, undefined);
+  assert.deepEqual(retired.quotaGroups?.[0].windows, { session });
+  assert.deepEqual(cached.quotaGroups[0].windows, { session, weekly });
+});
+
+test("a fresh monthly snapshot supersedes stale Hermes unlimited metadata", async () => {
+  const { projectQuotaDisplay } = await import("../../src/lib/usage/quotaDisplay.ts");
+  const cached = {
+    quotaProvider: "google-ai-ultra-hermes",
+    quotas: { monthly: { unlimited: true, remainingFraction: 1 } },
+    fetchedAt: oldTime,
+    plan: "Ultra",
+    message: null,
+  };
+  const now = Date.parse(oldTime) + 1000;
+  const projected = projectQuotaDisplay(
+    { a: cached },
+    [
+      {
+        connection_id: "a",
+        window_key: "monthly",
+        remaining_percentage: 12.5,
+        next_reset_at: resetAt,
+        created_at: new Date(now).toISOString(),
+        raw_data: null,
+      },
+    ],
+    now
+  );
+  const monthly = quotas(projected.a).monthly;
+  assert.equal(monthly.remainingPercentage, 12.5);
+  assert.equal(monthly.unlimited, undefined);
+  assert.equal(monthly.remainingFraction, undefined);
+});
+
 test("newer scheduled windows win and another account cannot supply the percentage", async () => {
   const a = await account(),
     b = await account();
@@ -169,6 +239,29 @@ for (const [previous, latest] of [
     assert.deepEqual(state.cache.get(c.id), before);
   });
 }
+
+test("a recent account update cannot renew a stale ACP snapshot in a cold availability view", () => {
+  const now = Date.now();
+  const model = "gemini-4-neon";
+  const connection = { id: "cold-acp", provider: "agy-acp", isActive: true };
+  const policy = { enabled: false, defaultThresholdPercent: 2, providerWindowDefaults: {} };
+  for (const observedAt of [now - 301_000, new Date(now - 301_000).toISOString()]) {
+    const result = buildConnectionQuotaAvailability(
+      connection,
+      {
+        fetchedAt: new Date(now).toISOString(),
+        source: "quota-snapshot",
+        quotas: {
+          gemini_weekly: { remainingPercentage: 0, observedAt },
+          [model]: { remainingPercentage: 75 },
+        },
+      },
+      policy
+    );
+    assert.equal(result.scopes.find((s) => s.id === model)?.decision.usable, true);
+    assert.equal(getQuotaCacheState().cache.has(connection.id), false);
+  }
+});
 
 test("a sparse runtime session cannot age out an independently observed weekly constraint", async () => {
   const c = await account();

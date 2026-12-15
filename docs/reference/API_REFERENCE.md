@@ -85,6 +85,7 @@ This also applies to `/v1/messages` and `/v1/responses`.
 | `Idempotency-Key`        | Request   | Dedup key (5s window)                                                                                                                                                                                                                                                                                                                              |
 | `X-Request-Id`           | Request   | Alternative dedup key                                                                                                                                                                                                                                                                                                                              |
 | `x-omniroute-connection` | Request   | Pin a single-model request to one provider connection (account) by its id — see [Account pinning per request](#account-pinning-per-request)                                                                                                                                                                                                        |
+| `x-omniroute-priority`   | Request   | Set to `background` (case-insensitive) for work that can be deferred under local resource pressure. An omitted header or any other value uses interactive priority.                                                                                                                                                                                |
 | `X-OmniRoute-Cache`      | Response  | `HIT` or `MISS` (non-streaming)                                                                                                                                                                                                                                                                                                                    |
 | `X-OmniRoute-Idempotent` | Response  | `true` if deduplicated                                                                                                                                                                                                                                                                                                                             |
 | `X-OmniRoute-Progress`   | Response  | `enabled` if progress tracking on                                                                                                                                                                                                                                                                                                                  |
@@ -95,6 +96,12 @@ This also applies to `/v1/messages` and `/v1/responses`.
 | `X-OmniRoute-Decision`   | Response  | Routing trace: `strategy=<name>; provider=<alias>; latency_ms=<n>` (`<name>` is the combo strategy, or `single` for a non-combo request) — always present on completion responses                                                                                                                                                                  |
 
 > Nginx note: if you rely on underscore headers (for example `x_session_id`), enable `underscores_in_headers on;`.
+
+Under high resource pressure, the gateway sheds background requests and interactive
+requests follow the usual admission rules. Under critical pressure, background
+requests are rejected without waiting for capacity. Background pressure responses
+return HTTP `503` with `error.code` set to `resource_pressure`, `error.reason` set to
+`background_shed`, and a `Retry-After` header.
 
 #### Gemini Web Messages stream retries
 
@@ -1666,6 +1673,9 @@ curl -X PATCH "$OMNIROUTE_URL/api/keys/$KEY_ID" \
 | `/api/modality-bridge/video/runtime` | GET        | Strict trusted-loopback check before management auth/probe; sanitized FFmpeg/ffprobe availability and versions (no-store)                                                                                                                                                                                                                                                                    |
 | `/api/modality-bridge/video/extract` | POST       | Internal authenticated trusted-loopback byte broker; 50 MiB input, bounded queue/32 MiB output, `503` capacity, `499` disconnect, `504` deadline; not a public upload API                                                                                                                                                                                                                    |
 
+The management health response includes `resourcePressure` with the guard's severity and reason,
+the latest sampled memory ratios and PSI `avg10` values, sustained-sample counts, and effective thresholds.
+
 ### Video frame drill-down
 
 `GET /api/v1/video-bridge/drilldown` reads a tenant-bound opaque handle returned in
@@ -1741,15 +1751,24 @@ unusable; restoring a server backup by id (`POST /api/db-backups`) keeps them.
 
 ### CLI Tools
 
-| Endpoint                           | Method | Description         |
-| ---------------------------------- | ------ | ------------------- |
-| `/api/cli-tools/claude-settings`   | GET    | Claude CLI status   |
-| `/api/cli-tools/codex-settings`    | GET    | Codex CLI status    |
-| `/api/cli-tools/droid-settings`    | GET    | Droid CLI status    |
-| `/api/cli-tools/openclaw-settings` | GET    | OpenClaw CLI status |
-| `/api/cli-tools/runtime/[toolId]`  | GET    | Generic CLI runtime |
+| Endpoint                           | Method    | Description                                                      |
+| ---------------------------------- | --------- | ---------------------------------------------------------------- |
+| `/api/cli-tools/claude-settings`   | GET       | Claude CLI status                                                |
+| `/api/cli-tools/codex-settings`    | GET       | Codex CLI status                                                 |
+| `/api/cli-tools/droid-settings`    | GET       | Droid CLI status                                                 |
+| `/api/cli-tools/openclaw-settings` | GET       | OpenClaw CLI status                                              |
+| `/api/cli-tools/runtime/[toolId]`  | GET       | Generic CLI runtime                                              |
+| `/api/cli-tools/runtime/managed`   | GET, POST | Managed CLI inventory, stable update checks and verified updates |
 
 CLI responses include: `installed`, `runnable`, `command`, `commandPath`, `runtimeMode`, `reason`.
+
+The managed endpoint requires a loopback connection and management authentication for
+every request. `GET` returns `{items}` with installed/latest versions, source, update
+availability and per-tool errors. `POST {"action":"check"}` returns refreshed inventory;
+`POST {"action":"update","toolId":"codex"}` installs the server-selected stable version
+and returns `{item,effects}`. Versions, package names and paths cannot be selected by the
+caller. Supported runtimes and activation behavior are described in
+[Managed CLI updates](CLI-TOOLS.md#managed-cli-updates).
 
 ### ACP Agents
 

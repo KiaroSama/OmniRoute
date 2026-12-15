@@ -81,7 +81,13 @@ test("target account pins only narrow the caller key connection scope", () => {
   ]);
 });
 
-test("image combo advances a target-local auth failure to a distinct provider", async () => {
+async function runDistinctImageTargets(
+  failure: { status: number; error: string; retryable?: boolean },
+  cancelAt?: "credentials" | "dispatch"
+) {
+  const controller = new AbortController();
+  const resolved: string[] = [];
+  const lookedUp: string[] = [];
   const dispatched: string[] = [];
   const result = await runImageComboTargets(
     [
@@ -89,24 +95,139 @@ test("image combo advances a target-local auth failure to a distinct provider", 
       { modelStr: "fal-ai/model-b", connectionId: "fal-b" },
     ],
     {
-      resolveProvider: (target) => ({
-        provider: target.modelStr.split("/")[0],
-        model: target.modelStr.slice(target.modelStr.indexOf("/") + 1),
-      }),
-      resolveCredentials: async (_provider, target) => ({ connectionId: target.connectionId }),
+      signal: cancelAt ? controller.signal : undefined,
+      resolveProvider: (target) => {
+        const [provider, model] = target.modelStr.split("/");
+        resolved.push(provider);
+        return { provider, model };
+      },
+      resolveCredentials: async (provider, target) => {
+        lookedUp.push(provider);
+        if (cancelAt === "credentials") controller.abort();
+        return { connectionId: target.connectionId };
+      },
       isRateLimited: () => false,
       dispatch: async ({ provider }) => {
         dispatched.push(provider);
+        if (cancelAt === "dispatch") controller.abort();
         return provider === "openrouter"
-          ? { success: false, status: 401, error: "expired account" }
+          ? { success: false, ...failure }
           : { success: true, data: { data: [{ b64_json: "image" }] } };
       },
     }
   );
+  return { result, resolved, lookedUp, dispatched };
+}
 
+for (const failure of [
+  { status: 401, error: "expired account" },
+  { status: 502, error: "bad gateway" },
+]) {
+  test(`image combo falls back to a distinct provider on ordinary ${failure.status}`, async () => {
+    const { result, dispatched } = await runDistinctImageTargets(failure);
+    assert.equal(result.outcome, "success");
+    assert.equal(result.provider, "fal-ai");
+    assert.deepEqual(dispatched, ["openrouter", "fal-ai"]);
+    assert.equal(result.fallbackCount, 1);
+  });
+
+  test(`image combo stops at the first provider on non-retryable ${failure.status}`, async () => {
+    const { result, resolved, lookedUp, dispatched } = await runDistinctImageTargets({
+      ...failure,
+      retryable: false,
+    });
+    assert.deepEqual(result, {
+      outcome: "terminal",
+      provider: "openrouter",
+      status: failure.status,
+      error: failure.error,
+      fallbackCount: 0,
+    });
+    assert.deepEqual(resolved, ["openrouter"]);
+    assert.deepEqual(lookedUp, ["openrouter"]);
+    assert.deepEqual(dispatched, ["openrouter"]);
+  });
+}
+
+test("an upstream cancellation stops the combo without a local abort signal", async () => {
+  const { result, dispatched } = await runDistinctImageTargets({ status: 499, error: "cancelled" });
+  assert.equal(result.outcome, "terminal");
+  assert.equal(result.status, 499);
+  assert.deepEqual(dispatched, ["openrouter"]);
+});
+
+test("a thrown dispatch does not repeat an image request or expose the exception", async () => {
+  let attempts = 0;
+  const result = await runImageComboTargets([{ modelStr: "a" }, { modelStr: "b" }], {
+    resolveProvider: ({ modelStr }) => ({ provider: modelStr, model: "image" }),
+    resolveCredentials: async () => ({ connectionId: "fixture" }),
+    isRateLimited: () => false,
+    dispatch: async () => {
+      attempts++;
+      throw new Error("private provider diagnostics");
+    },
+    failureLabel: "Image edit failed",
+  });
+  assert.equal(attempts, 1);
+  assert.deepEqual(result, {
+    outcome: "terminal",
+    status: 500,
+    error: "Image edit failed",
+    provider: "a",
+    fallbackCount: 0,
+  });
+});
+
+for (const phase of ["credentials", "dispatch"] as const) {
+  test(`image combo returns 499 when cancelled during ${phase}`, async () => {
+    const { result, lookedUp, dispatched } = await runDistinctImageTargets(
+      { status: 502, error: "bad gateway" },
+      phase
+    );
+    assert.equal(result.outcome, "terminal");
+    assert.equal(result.status, 499);
+    assert.deepEqual(lookedUp, ["openrouter"]);
+    assert.deepEqual(dispatched, phase === "credentials" ? [] : ["openrouter"]);
+  });
+}
+
+test("cancellation wins over a late image success without recovery or fallback", async () => {
+  const controller = new AbortController();
+  const result = await runImageComboTargets([{ modelStr: "a" }, { modelStr: "b" }], {
+    signal: controller.signal,
+    resolveProvider: ({ modelStr }) => {
+      assert.equal(modelStr, "a");
+      return { provider: modelStr, model: "image" };
+    },
+    resolveCredentials: async () => ({ connectionId: "fixture" }),
+    dispatch: async () => {
+      controller.abort(new Error("private cancellation reason"));
+      return { success: true, data: { data: [{ b64_json: "late" }] } };
+    },
+    onSuccess: async () => assert.fail("A cancelled attempt must not clear account errors"),
+  });
+  assert.deepEqual(result, {
+    outcome: "terminal",
+    provider: "a",
+    status: 499,
+    error: "Image request cancelled",
+    fallbackCount: 0,
+  });
+});
+
+test("image combo recovers the account that actually completed the edit after rotation", async () => {
+  const recovered: unknown[] = [];
+  const winner = { connectionId: "second" };
+  const result = await runImageComboTargets([{ modelStr: "image" }], {
+    resolveProvider: () => ({ provider: "antigravity", model: "image" }),
+    resolveCredentials: async () => ({ connectionId: "first" }),
+    dispatch: async () => ({ credentials: winner, result: { success: true, data: "image" } }),
+    onSuccess: async (credentials) => {
+      recovered.push(credentials);
+    },
+  });
   assert.equal(result.outcome, "success");
-  assert.deepEqual(dispatched, ["openrouter", "fal-ai"]);
-  assert.equal(result.fallbackCount, 1);
+  assert.deepEqual(recovered, [winner]);
 });
 
 test("image combo keeps a target-local auth failure terminal without a distinct account", async () => {

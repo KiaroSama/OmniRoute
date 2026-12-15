@@ -14,6 +14,14 @@ import { sanitizeStreamingChunk } from "../handlers/responseSanitizer.ts";
 import { getAnyReasoningValue, getReadableReasoningValue } from "./reasoningFields.ts";
 import { SYSTEM_ECHO_THRESHOLD } from "./directivePreambleStripper.ts";
 
+export {
+  pickEmptyTurnRetryCredentials,
+  requestFollowsToolCalls,
+  swapCredentialsInPlace,
+  usesAccountRetryRoute,
+  type RetryRouting,
+} from "./emptyTurnRetryPolicy.ts";
+
 /** Max upstream bytes buffered for flush-empty-retry classification (flag-gated). */
 export const FLUSH_EMPTY_RETRY_MAX_BYTES = 256_000;
 
@@ -133,84 +141,6 @@ export function isMuteDirectTurn(summary: EmptyTurnSummary): boolean {
   if (LEGIT_EMPTY_TURN_FINISH.has(summary.finishReason)) return false;
   if (summary.toolCallsPresent) return false;
   return !hasUsableContentText(summary.contentText);
-}
-
-/**
- * True when the request's latest turn carries submitted tool results — i.e.
- * this turn is a post-tool continuation, the case where a degenerate empty
- * upstream turn silently breaks an agentic loop (#13600). Only tool results
- * AFTER the most recent assistant turn count: an earlier, already-answered tool
- * exchange in the history must not arm the retry (and its buffering) on every
- * later follow-up. Messages appended after the tool results (a user or system
- * note) keep the turn a continuation. The client body is the reliable signal:
- * it holds the results the client submitted even when a translation step
- * mangled them upstream. Format-agnostic markers: OpenAI `role:"tool"`/
- * `"function"` messages, Claude `tool_result` content blocks, Responses
- * `function_call_output` input items, Gemini `functionResponse` parts.
- */
-export function requestFollowsToolCalls(body: unknown): boolean {
-  if (!body || typeof body !== "object") return false;
-  const messages = (body as { messages?: unknown }).messages;
-  if (Array.isArray(messages)) {
-    return hasToolResultAfterLatestAssistant(messages, isChatAssistantTurn, isChatToolResult);
-  }
-  const input = (body as { input?: unknown }).input;
-  if (Array.isArray(input)) {
-    return hasToolResultAfterLatestAssistant(
-      input,
-      isResponsesAssistantItem,
-      (item) => readField(item, "type") === "function_call_output"
-    );
-  }
-  const contents = (body as { contents?: unknown }).contents;
-  if (Array.isArray(contents)) {
-    return hasToolResultAfterLatestAssistant(
-      contents,
-      (entry) => readField(entry, "role") === "model",
-      isGeminiFunctionResponse
-    );
-  }
-  return false;
-}
-
-function readField(value: unknown, key: string): unknown {
-  return value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
-}
-
-/** Walk back from the newest entry: a tool result before any assistant turn wins. */
-function hasToolResultAfterLatestAssistant(
-  entries: unknown[],
-  isAssistantTurn: (entry: unknown) => boolean,
-  isToolResult: (entry: unknown) => boolean
-): boolean {
-  for (let index = entries.length - 1; index >= 0; index--) {
-    const entry = entries[index];
-    if (isToolResult(entry)) return true;
-    if (isAssistantTurn(entry)) return false;
-  }
-  return false;
-}
-
-function isChatAssistantTurn(message: unknown): boolean {
-  return readField(message, "role") === "assistant";
-}
-
-function isChatToolResult(message: unknown): boolean {
-  const role = readField(message, "role");
-  if (role === "tool" || role === "function") return true;
-  const content = readField(message, "content");
-  return (
-    Array.isArray(content) && content.some((part) => readField(part, "type") === "tool_result")
-  );
-}
-
-function isResponsesAssistantItem(item: unknown): boolean {
-  return readField(item, "role") === "assistant" || readField(item, "type") === "function_call";
-}
-
-function isGeminiFunctionResponse(entry: unknown): boolean {
-  const parts = readField(entry, "parts");
-  return Array.isArray(parts) && parts.some((part) => readField(part, "functionResponse") != null);
 }
 
 /** A read that outlived the idle budget, kept distinct from a real chunk. */
@@ -498,6 +428,21 @@ export function formatBufferedVerdictLog(
   };
 }
 
+function isSteeredSegment(read: BoundedReadOutcome, targetFormat: string) {
+  // A steering handoff can legitimately contain no text. Replaying here would
+  // compete with the provider's automatic continuation and could duplicate work.
+  return (
+    (read.kind === "text" || read.kind === "idle") &&
+    (targetFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.OPENAI_RESPONSE) &&
+    read.text.includes("response.incomplete") &&
+    read.text.split("\n").some((line) => {
+      const event = parseSSELineQuiet(line);
+      const details = asRecord(event?.response)?.incomplete_details;
+      return event?.type === "response.incomplete" && asRecord(details)?.reason === "steered";
+    })
+  );
+}
+
 /**
  * Decide from a bounded read whether the buffered turn deserves a retry: an
  * empty turn, or a stream that dropped before anything reached the client
@@ -517,6 +462,8 @@ export function judgeBufferedTurn(
   if (read.kind === "early-pass") {
     return { kind: "pass", why: "turn already carries usable content" };
   }
+  if (isSteeredSegment(read, targetFormat))
+    return { kind: "pass", why: "steering continuation owns the next segment" };
   if (read.kind === "idle") {
     if (clientAborted) {
       return { kind: "pass", why: "stream stalled after the client went away" };
@@ -556,80 +503,6 @@ export async function readBoundedResponseText(
 ): Promise<string | null> {
   const outcome = await readBoundedResponseOutcome(response, maxBytes, idleMs);
   return outcome.kind === "text" ? outcome.text : null;
-}
-
-/** The `getProviderCredentials` positional signature, as far as the retry uses it. */
-type RetryCredentialSelector = (
-  provider: string,
-  excludeConnectionId: string | null,
-  allowedConnections: string[] | null,
-  requestedModel: string | null
-) => Promise<unknown>;
-
-/** The routing constraints of the original selection that the retry has to keep. */
-export type RetryRouting = {
-  leased: boolean;
-  forcedConnectionId: string | null;
-  apiKey: { allowedConnections?: unknown; allowedQuotas?: unknown } | null;
-};
-
-function nonEmptyIds(value: unknown): string[] | null {
-  if (!Array.isArray(value)) return null;
-  const ids = value.filter((id): id is string => typeof id === "string" && id.trim().length > 0);
-  return ids.length > 0 ? ids : null;
-}
-
-/**
- * Credentials for the next empty-turn retry, or null when no connection can take
- * it. A managed lease, a pinned connection (`x-omniroute-connection` or a combo
- * step pin) and a quota-scoped key (whose pool is not known here) replay the
- * connection that served the turn: the lease fence refuses any other connection,
- * and the others are routing constraints the retry must not escape. Otherwise
- * the connection that just returned the empty turn is excluded first, inside the
- * key's connection allowlist; when nothing else is eligible the normal selection
- * runs again, so a single slot still replays itself.
- */
-export async function pickEmptyTurnRetryCredentials(
-  select: RetryCredentialSelector,
-  input: RetryRouting & {
-    provider: string;
-    model: string | null;
-    current: Record<string, unknown>;
-  }
-): Promise<Record<string, unknown> | null> {
-  if (input.leased || input.forcedConnectionId || nonEmptyIds(input.apiKey?.allowedQuotas)) {
-    return input.current;
-  }
-  const allowed = nonEmptyIds(input.apiKey?.allowedConnections);
-  const pick = async (excludeConnectionId: string | null) => {
-    const creds = asRecord(
-      await select(input.provider, excludeConnectionId, allowed, input.model).catch(() => null)
-    );
-    return creds?.connectionId ? creds : null;
-  };
-  const currentId =
-    typeof input.current.connectionId === "string" ? input.current.connectionId : null;
-  return (await pick(currentId)) ?? (currentId ? pick(null) : null);
-}
-
-/**
- * Point `target` at `next` in place and return the undo. The retry has to run on
- * the new credentials, but every fallback keeps the original response, and
- * `target` must keep describing the connection that served it.
- */
-export function swapCredentialsInPlace(
-  target: Record<string, unknown>,
-  next: Record<string, unknown>
-): () => void {
-  if (next === target) return () => undefined;
-  const previous = { ...target };
-  Object.assign(target, next);
-  return () => {
-    for (const key of Object.keys(target)) {
-      if (!Object.hasOwn(previous, key)) delete target[key];
-    }
-    Object.assign(target, previous);
-  };
 }
 
 type ProbeAccum = {

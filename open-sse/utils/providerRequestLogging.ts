@@ -9,6 +9,10 @@ export {
 } from "./providerRequestCaptureContext.ts";
 export { observeProviderHttpSend } from "./providerHttpAttempts.ts";
 import { HttpAttemptCollector } from "./providerHttpAttempts.ts";
+import {
+  HERMES_INTERACTIONS_URL,
+  hermesRequestMetadata,
+} from "../config/providers/registry/google-ai-ultra-hermes/index.ts";
 
 import { updatePendingScope, type PendingRequestScope } from "@/lib/usage/pendingRequestScope";
 
@@ -77,6 +81,12 @@ async function capturePreparedRequest(
 ) {
   if (!requestCapture) return;
   try {
+    // Explicit transport captures and intercepted fetches reach this hook before the executor returns.
+    if (url === HERMES_INTERACTIONS_URL) {
+      headers = {};
+      body = hermesRequestMetadata(body);
+      bodyString = JSON.stringify(body);
+    }
     const headerEntries = Array.from(new Headers(headers).entries());
     const latest = requestCapture.latest?.();
     if (latest?.url === url && latest.bodyString === bodyString) {

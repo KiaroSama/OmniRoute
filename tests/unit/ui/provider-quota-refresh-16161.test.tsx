@@ -231,6 +231,43 @@ describe("#16161 observation validation", () => {
     await act(async () => current.refreshConnection("account/a"));
     expect(current.quotaByConnectionId["account/a"].quotas).toEqual(quotas);
   });
+
+  it.each(["agy-acp", "google-ai-ultra-hermes"])(
+    "A11 flags message-only empty quota payloads as error and allows 50s timeout for %s",
+    async (providerId) => {
+      vi.useFakeTimers();
+      const fetch = respond(
+        Response.json({ quotas: {}, message: "CLI quota read failed" }),
+        cached
+      );
+      await mount(providerId);
+      await act(async () => current.refreshConnection("account/a"));
+      expect(current.refreshStates["account/a"]).toEqual({ status: "error" });
+
+      let signal: AbortSignal | undefined;
+      fetch.mockImplementationOnce(
+        (_input, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            signal = init?.signal ?? undefined;
+            signal?.addEventListener("abort", () => reject(new DOMException("", "AbortError")));
+          })
+      );
+      let pending!: Promise<void>;
+      await act(async () => {
+        pending = current.refreshConnection("account/a");
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15000);
+      });
+      expect(signal?.aborted).toBe(false);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(35000);
+        await pending;
+      });
+      expect(signal?.aborted).toBe(true);
+      expect(current.refreshStates["account/a"].status).toBe("error");
+    }
+  );
 });
 
 function deferred<T>() {

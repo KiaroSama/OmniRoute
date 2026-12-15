@@ -62,6 +62,8 @@ tags:
     description: API key management
   - name: Teams
     description: Billing cost-center, temporal assignment, soft-budget, and usage management
+  - name: Budget Rules
+    description: Per-person USD budget rules, personal overrides and effective budget lookup
   - name: Session Leases
     description: Client-neutral exclusive managed session connection leases
   - name: Combos
@@ -430,6 +432,49 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+  /api/playground/queue-scope:
+    get:
+      x-internal: true
+      tags:
+        - Playground
+      summary: Check account bindings for Playground follow-ups
+      description: Returns opaque session and account bindings for active connections. Does not send a prompt or grant inference access.
+      security:
+        - ManagementSessionAuth: []
+      parameters:
+        - name: provider
+          in: query
+          required: true
+          schema:
+            type: string
+            pattern: "^[a-zA-Z0-9_.-]{1,120}$"
+      responses:
+        "200":
+          description: Private, uncached selection for the signed-in dashboard session
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ownerId, provider, accounts]
+                properties:
+                  ownerId: { type: string }
+                  provider: { type: string }
+                  accounts:
+                    type: array
+                    items:
+                      type: object
+                      required: [connectionId, accountId, name, available]
+                      properties:
+                        connectionId: { type: string }
+                        accountId: { type: string }
+                        name: { type: string }
+                        available: { type: boolean }
+        "400":
+          description: Missing or invalid provider
+        "401":
+          description: Sign in to the dashboard
+        "503":
+          description: Account metadata unavailable
   /api/playground/presets:
     get:
       tags:
@@ -2745,6 +2790,93 @@ paths:
         "404":
           description: No local agy login found
 
+  /api/providers/agy-acp/images:
+    post:
+      tags: [Providers]
+      summary: Generate images with the local Antigravity CLI
+      description: >-
+        Requires management access from the host running OmniRoute. Uses the
+        account already signed in to the host's agy CLI. Both model aliases
+        select the CLI's built-in image action. A local administrator can pin
+        an active ACP account with X-OmniRoute-Connection. An unavailable
+        selection fails without using the host account. The body cannot
+        provide credentials. Each image uses a separate CLI turn.
+      parameters:
+        - in: header
+          name: X-OmniRoute-Connection
+          required: false
+          schema: { type: string, minLength: 1 }
+      x-loopback-only: true
+      x-always-protected: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [prompt]
+              properties:
+                prompt:
+                  type: string
+                  minLength: 1
+                  maxLength: 8192
+                model:
+                  type: string
+                  enum: [gemini-3.1-flash-image, gemini-nano-banana-3]
+                  default: gemini-3.1-flash-image
+                size:
+                  type: string
+                  description: Optional dimensions or aspect ratio hint, such as 1024x1024 or 16:9
+                  pattern: "^[1-9][0-9]{0,4}[x:][1-9][0-9]{0,4}$"
+                n:
+                  type: integer
+                  default: 1
+                  minimum: 1
+                  maximum: 4
+                timeout_ms:
+                  type: integer
+                  description: Per-image time limit in milliseconds
+                  minimum: 1
+                  maximum: 300000
+      responses:
+        "200":
+          description: Images encoded as base64
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [created, data]
+                properties:
+                  created:
+                    type: integer
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [b64_json]
+                      properties:
+                        b64_json:
+                          type: string
+                        revised_prompt:
+                          type: string
+        "400":
+          description: Invalid image request
+        "401":
+          description: Management authentication required
+        "403":
+          description: Host access and management privileges required
+        "413":
+          description: Request body exceeds 64 KiB
+        "429":
+          description: The local image queue is full
+        "501":
+          description: The local CLI is unavailable
+        "502":
+          description: The local CLI could not generate the image
+        "504":
+          description: The image generation time limit expired
+
   /api/provider-nodes:
     get:
       tags: [Provider Nodes]
@@ -3691,6 +3823,35 @@ paths:
         "500":
           description: Sanitized error
 
+  /api/playground/codex-power:
+    get:
+      tags: [Playground]
+      summary: Preview Codex power settings for the signed-in dashboard
+      description: Reads local discovery for the selected account or the eligible rotation pool. Optional settings require current account evidence.
+      x-internal: true
+      parameters:
+        - name: model
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: X-OmniRoute-Connection
+          in: header
+          required: false
+          description: Use only the selected permitted connection
+          schema:
+            type: string
+            maxLength: 256
+      responses:
+        "200":
+          description: Common settings and an opaque revision for revalidation
+        "400":
+          description: Unsupported selection
+        "401":
+          description: Dashboard sign-in required
+        "503":
+          description: Local metadata unavailable
+
   /api/settings:
     get:
       tags: [Settings]
@@ -4149,9 +4310,24 @@ paths:
     post:
       tags: [Settings]
       summary: Test proxy connection
+      description: >-
+        Use the saved destination and credentials when proxyId identifies a registry entry.
+        A successful connection may have no usable address. Country is an estimate from
+        the echo response or a local IP registration lookup.
       responses:
         "200":
-          description: Test result
+          description: Connectivity and optional exit observation
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  latencyMs: { type: number }
+                  publicIp: { type: [string, "null"], description: Observed IPv4 or IPv6 address }
+                  country: { type: string, pattern: "^[A-Z]{2}$" }
+                  observedAt: { type: string, format: date-time }
+                  error: { type: string }
 
   /api/settings/require-login:
     post:
@@ -5496,6 +5672,67 @@ paths:
         "200":
           description: Backup created
 
+  /api/cli-tools/runtime/managed:
+    get:
+      tags: [CLI Tools]
+      x-loopback-only: true
+      summary: List installed managed CLI runtimes and their last update check
+      description: Requires a loopback connection and management authentication, even when dashboard login is disabled. Does not install packages or check the registry.
+      responses:
+        "200":
+          description: Runtime items with installedVersion, latestVersion, source, updateAvailable, canUpdate, checkedAt, reason and error
+        "401":
+          description: Management authentication required
+        "403":
+          description: A loopback connection is required
+        "500":
+          description: Runtime inventory unavailable
+    post:
+      tags: [CLI Tools]
+      summary: Check or apply stable managed CLI updates
+      x-loopback-only: true
+      description: Requires a loopback connection and management authentication. The server selects an official package and exact stable version. Update activation follows package and executable verification; a failed update preserves the previous runtime.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [action]
+                  properties:
+                    action:
+                      type: string
+                      enum: [check]
+                - type: object
+                  additionalProperties: false
+                  required: [action, toolId]
+                  properties:
+                    action:
+                      type: string
+                      enum: [update]
+                    toolId:
+                      type: string
+                      enum: [codex, claude, droid, openclaw, qoder]
+      responses:
+        "200":
+          description: Updated inventory for check, or verified item and cache-refresh effects for update
+        "400":
+          description: Invalid JSON or unsupported request fields
+        "401":
+          description: Management authentication required
+        "403":
+          description: A loopback connection is required
+        "404":
+          description: Unsupported CLI tool
+        "409":
+          description: Update is already running, tool is missing or not runnable, an explicit binary override is active, or this runtime requires a dedicated updater
+        "500":
+          description: Runtime update preparation or activation failed
+        "502":
+          description: Registry check, installation or executable verification failed
+
   /api/cli-tools/runtime/{toolId}:
     get:
       tags: [CLI Tools]
@@ -5789,6 +6026,88 @@ paths:
   # ─── Embedded Services ─────────────────────────────────────────
   # All routes LOCAL_ONLY (loopback only) — hard rule #17.
   # See docs/frameworks/EMBEDDED-SERVICES.md for full reference.
+
+  /api/services/managed-proxy:
+    get:
+      tags: [Embedded Services]
+      x-loopback-only: true
+      summary: List managed proxy cores and their registry entries
+      description: Requires a signed-in operator or the local CLI on loopback.
+      responses:
+        "200":
+          description: Core states, selections, versions and entry metadata
+        "400":
+          description: Core inventory unavailable
+        "403":
+          description: Local operator access required
+    post:
+      tags: [Embedded Services]
+      x-loopback-only: true
+      summary: Save a managed proxy and its optional assignment
+      description: Requires local operator access and SOCKS5 support. Supply an existing id to edit an entry.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [core, name, sourceLink]
+              properties:
+                core:
+                  type: string
+                  enum: [singbox, xray]
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 120
+                sourceLink:
+                  type: string
+                  minLength: 1
+                  maxLength: 65536
+                  writeOnly: true
+                id:
+                  type: string
+                  format: uuid
+                assignment:
+                  type: object
+                  description: A global, provider, account, combo or key assignment. Non-global assignments need a scopeId.
+                fragment:
+                  type: object
+                  description: Optional Xray settings as documented in the embedded services guide.
+      responses:
+        "201":
+          description: Managed proxy saved
+        "400":
+          description: Invalid input or operation failed
+        "403":
+          description: Local operator access required
+    patch:
+      tags: [Embedded Services]
+      x-loopback-only: true
+      summary: Manage a proxy core or preview a source
+      description: Requires local operator access. See the embedded services guide for the required fields for each action.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [core, action]
+              properties:
+                core:
+                  type: string
+                  enum: [singbox, xray]
+                action:
+                  type: string
+                  enum: [start, stop, releases, update, custom, test, subscription]
+      responses:
+        "200":
+          description: Action result, available releases or preview
+        "400":
+          description: Invalid action, invalid fields or operation failed
+        "403":
+          description: Local operator access required
 
   /api/services/9router/install:
     post:
@@ -8051,6 +8370,75 @@ paths:
           description: Sync initialized
 
   # ─── Background Jobs (local-only administration) ───────────────
+
+  /api/jobs/projects:
+    get:
+      tags: [System]
+      summary: Read local project schedules or approved result evidence
+      description: Requires a verified dashboard session on the local machine. Limits results to its owner.
+      x-internal: true
+      x-loopback-only: true
+      parameters:
+        - name: evidence
+          in: query
+          schema:
+            type: string
+            pattern: "^[a-f0-9]{32}$"
+      responses:
+        "200":
+          description: Project schedules and online runners, or one result summary
+        "403":
+          description: Local session required
+        "404":
+          description: Evidence unavailable
+        "503":
+          description: Project schedules unavailable
+    post:
+      tags: [System]
+      summary: Preview or manage an approved local project schedule
+      description: Runs only through an authorized local launcher. Saves and resumes require approval.
+      x-internal: true
+      x-loopback-only: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action:
+                  type: string
+                  enum: [preview, save, pause, resume, test, remove]
+                approved:
+                  type: boolean
+                revision:
+                  type: integer
+                id:
+                  type: string
+                reviewId:
+                  type: string
+                  pattern: "^[a-f0-9]{32}$"
+                  description: Required for resume or removal when the last run awaits review. Must match its result ID.
+                cron:
+                  type: string
+                timezone:
+                  type: string
+                plan:
+                  type: object
+      responses:
+        "200":
+          description: Next three run times or schedule ID
+        "400":
+          description: Invalid schedule or missing approval
+        "403":
+          description: Local session required
+        "409":
+          description: Schedule or runner state changed
+        "413":
+          description: Request too large
+        "415":
+          description: JSON required
 
   /api/jobs:
     get:
@@ -15050,10 +15438,16 @@ paths:
     post:
       tags:
         - Settings
-      summary: "POST settings › proxies › <id> › repair relay"
+      summary: Check the selected relay's local credential without changing storage
       responses:
         "200":
-          description: OK
+          description: Credential readable locally. Returns repaired false and mode noop.
+        "400":
+          description: Invalid ID or ordinary proxy
+        "404":
+          description: Proxy not found
+        "409":
+          description: Recovery required. See error.details.authState and error.details.mode.
   /api/settings/proxies/assignments:
     get:
       tags:
@@ -15073,7 +15467,11 @@ paths:
     post:
       tags:
         - Settings
-      summary: "POST settings › proxies › auto test"
+      summary: Test the selected proxies
+      description: >-
+        Each live result can include the observed publicIp, two-letter country and
+        observedAt timestamp from a separate echo through that proxy. Missing
+        location data does not change reachability or trigger removal.
       responses:
         "200":
           description: OK
@@ -15240,10 +15638,60 @@ paths:
     post:
       tags:
         - Settings
-      summary: "POST settings › proxy › cloudflare deploy"
+      summary: Deploy a new Cloudflare relay or recover the selected Worker in place
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [accountId, apiToken]
+              properties:
+                accountId:
+                  type: string
+                apiToken:
+                  type: string
+                  writeOnly: true
+                projectName:
+                  type: string
+                  description: Production Worker name
+                proxyId:
+                  type: string
+                  description: Existing Cloudflare registry entry selected for recovery
+                replaceAuth:
+                  type: boolean
+                  default: false
+                  description: Request a new credential. An existing pending operation always resumes.
       responses:
         "200":
-          description: OK
+          description: Worker verified. The response identifies the saved registry row.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, verified, poolProxyId, relayUrl]
+                properties:
+                  success:
+                    type: boolean
+                  verified:
+                    type: boolean
+                  poolProxyId:
+                    type: string
+                  relayUrl:
+                    type: string
+                    format: uri
+        "400":
+          description: Invalid deployment or metadata
+        "404":
+          description: Selected proxy not found
+        "409":
+          description: Verify the Worker identity, existing deployment or replacement confirmation.
+        "500":
+          description: Could not persist local state. Check error.details.pending before retrying.
+        "502":
+          description: Cloudflare operation or endpoint verification incomplete
+        "504":
+          description: Operation interrupted. Resume with the same account, Worker and selection.
   /api/settings/proxy/deno-deploy:
     post:
       tags:
@@ -16251,7 +16699,10 @@ paths:
       summary: "GET usage › provider limits"
       responses:
         "200":
-          description: OK
+          description: >-
+            Codex cache entries can include optional `bankedResetExpirations` as ISO 8601 strings,
+            earliest first, populated only during an on-demand per-connection refresh when
+            `bankedResetCredits` is greater than zero.
     post:
       tags:
         - Usage
@@ -16383,6 +16834,8 @@ paths:
       description: >
         Management-only, like `/api/v1/registered-keys`: a dashboard session, the local CLI
         token, or an API key with `manage`/`admin` scope. Inference-only API keys get 403.
+        The credential is required even with login disabled (`requireLogin=false`), because
+        the route files the issue with the operator's GitHub token.
       security:
         - BearerAuth: []
         - ManagementSessionAuth: []
@@ -16581,6 +17034,165 @@ paths:
       responses:
         "200":
           description: OK
+  /api/v1/native-media:
+    post:
+      tags:
+        - V1 Files
+      summary: Preflight, prepare, commit or release a scoped original media selection
+      description: >-
+        Requires an authenticated key with Files and Messages access. Check and prepare
+        require the exact model, prompt and session IDs, question and ordered file descriptors.
+        Prepare also requires the current check decision and SHA-256 for each file.
+        Commit and release take only a selection ID. Use the same connection pin
+        through check, prepare, upload, commit and Messages.
+      parameters:
+        - in: header
+          name: x-omniroute-connection
+          description: Required when more than one permitted account can serve this model.
+          schema: { type: string }
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [action, sessionId, promptId, model, question, files]
+                  additionalProperties: false
+                  properties:
+                    action: { type: string, enum: [check] }
+                    sessionId: { type: string, minLength: 1, maxLength: 256 }
+                    promptId: { type: string, minLength: 1, maxLength: 256 }
+                    model: { type: string, minLength: 1, maxLength: 256 }
+                    question: { type: string, minLength: 1, maxLength: 32768 }
+                    files:
+                      type: array
+                      minItems: 1
+                      maxItems: 2
+                      items:
+                        type: object
+                        required: [mime, size]
+                        additionalProperties: false
+                        properties:
+                          mime: { type: string, enum: [audio/mpeg, video/mp4] }
+                          size: { type: integer, minimum: 1 }
+                - type: object
+                  required: [action, sessionId, promptId, model, question, files, decision]
+                  additionalProperties: false
+                  properties:
+                    action: { type: string, enum: [prepare] }
+                    decision:
+                      type: object
+                      additionalProperties: false
+                      required: [version, token, validUntil]
+                      properties:
+                        version: { type: integer, enum: [1] }
+                        token: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
+                        validUntil: { type: integer, format: int64, minimum: 1 }
+                    sessionId: { type: string, minLength: 1, maxLength: 256 }
+                    promptId: { type: string, minLength: 1, maxLength: 256 }
+                    model: { type: string, minLength: 1, maxLength: 256 }
+                    question: { type: string, minLength: 1, maxLength: 32768 }
+                    files:
+                      type: array
+                      minItems: 1
+                      maxItems: 2
+                      items:
+                        type: object
+                        required: [mime, size, sha256]
+                        additionalProperties: false
+                        properties:
+                          mime: { type: string, enum: [audio/mpeg, video/mp4] }
+                          size: { type: integer, minimum: 1 }
+                          sha256: { type: string, pattern: "^[a-f0-9]{64}$" }
+                - type: object
+                  required: [action, selectionId]
+                  additionalProperties: false
+                  properties:
+                    action: { type: string, enum: [commit, release] }
+                    selectionId: { type: string, format: uuid }
+      responses:
+        "200":
+          description: >-
+            Check returns the required operations, limits and a signed decision
+            for this owner, turn and ordered selection. Prepare returns selectionId
+            and expiresAt in Unix milliseconds. Commit and release return selectionId.
+            Only verified operations permit user files. A legacy available result
+            cannot authorize a transfer.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  selectionId: { type: string, format: uuid }
+                  expiresAt: { type: integer, format: int64 }
+                  evidenceExpiresAt: { type: integer, format: int64 }
+                  decision:
+                    type: object
+                    additionalProperties: false
+                    required: [version, token, validUntil]
+                    properties:
+                      version: { type: integer, enum: [1] }
+                      token: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
+                      validUntil: { type: integer, format: int64, minimum: 1 }
+                  operations:
+                    type: object
+                    required: [inlineAudio, audioFile, videoUpload, hostedVideo, mixed]
+                    additionalProperties:
+                      type: string
+                      enum: [available, verified, unverified, unsupported]
+                  limits:
+                    type: object
+                    properties:
+                      maxFiles: { type: integer }
+                      maxBytes:
+                        type: integer
+                        description: The smaller of the HTTP upload limit and the per-file media limit.
+                      maxTotalBytes: { type: integer }
+                      maxEncodedBytes: { type: integer }
+                      maxDurationSeconds: { type: [number, "null"] }
+                      mimeTypes:
+                        type: array
+                        items: { type: string, enum: [audio/mpeg, video/mp4] }
+        "409":
+          description: Select a single permitted account or reselect after a destination change
+        "422":
+          description: The requested operation is unverified or unsupported
+        default:
+          description: Anthropic error with a native media reason
+    put:
+      tags:
+        - V1 Files
+      summary: Stream one original into an authenticated, prepared selection
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: header
+          name: x-omniroute-connection
+          description: The same connection pin supplied at preflight.
+          schema: { type: string }
+        - in: header
+          name: x-omni-selection-id
+          required: true
+          schema: { type: string, format: uuid }
+        - in: header
+          name: x-omni-file-index
+          required: true
+          schema: { type: integer, minimum: 0, maximum: 1 }
+      requestBody:
+        required: true
+        content:
+          audio/mpeg:
+            schema: { type: string, format: binary }
+          video/mp4:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: The server verified this ordinal and returns selectionId
+        default:
+          description: Anthropic error with a native media reason
   /api/v1/files:
     get:
       tags:
@@ -16756,8 +17368,11 @@ paths:
       summary: "GET me › status"
       description: >-
         Self-service usage status for the calling API key (also served at /v1/me/status).
-        Authenticate with `Authorization: Bearer <key>` or `x-api-key: <key>`. Requires scope
-        `self:usage`. `accountQuotas` / `accountQuota` are included only with scope
+        Authenticate with `Authorization: Bearer <key>` or `x-api-key: <key>`, or, when Entra ID
+        SSO is configured, with the Entra access token as `Authorization: Bearer <token>`: the
+        status is then that user's own key. Requires scope `self:usage`. `limits` lists every
+        enabled limit of the key, including its budget rule allowances and group pools (source
+        `budget_rule`). `accountQuotas` / `accountQuota` are included only with scope
         `self:account-quota` and are filtered by the key's `sharedQuotaProviders` setting.
         `listPriceUsd` / `unpricedRequests` in `usage.cost`, `usage.daily` and `usage.weekly`
         are cached per key for 60 s, so they may lag by up to 60 s.
@@ -16787,7 +17402,7 @@ paths:
         the key's position in the Quota Share pools of one provider, plus the schedule windows
         and per-model caps it is under. Off unless the `QUOTA_SELF_PANEL` feature flag is on
         (a request that reaches the route gets 404 otherwise). Authenticate with `Authorization: Bearer <key>` or `x-api-key: <key>`;
-        the key is never read from the query string or a cookie. Requires scope `self:usage`.
+        an Entra bearer token is also accepted for SSO users. The key is never read from the query string or a cookie. Requires scope `self:usage`.
         Account-level readings (`total`, `accounts[].dimensions[].account`, `modelWindows`) are
         included only with scope `self:account-quota` and only for providers in the key's
         `sharedQuotaProviders` setting. Member usage slices (`members`) also need the pool's
@@ -17116,8 +17731,9 @@ paths:
         provider. Rows are selected by the calling key's id. The key name is never matched and
         rows without a key id are never counted. Off unless the `QUOTA_SELF_PANEL` feature flag
         is on (a request that reaches the route gets 404 otherwise). Authenticate with
-        `Authorization: Bearer <key>` or `x-api-key: <key>`; the key is never read from the query
-        string or a cookie. Requires scope `self:usage`. The key is checked before `range`.
+        `Authorization: Bearer <key>` or `x-api-key: <key>`; an Entra bearer token is also accepted
+        for SSO users. The key is never read from the query string or a cookie. Requires scope
+        `self:usage`. The key is checked before `range`.
         Provider is returned as recorded. Model is the recorded name after its last `/`, and
         rows are grouped by it. A combo request whose every target was
         refused is recorded with the routing label as provider (the combo name, `auto` or
@@ -17524,6 +18140,23 @@ paths:
       responses:
         "200":
           description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [freeTier]
+                properties:
+                  freeTier:
+                    type: object
+                    required: [list, total]
+                    properties:
+                      list:
+                        type: string
+                        description: Formatted provider names and their recurring monthly search quotas.
+                      total:
+                        type: integer
+                        minimum: 0
+                        description: Combined recurring monthly search quota, excluding unmetered providers.
   /api/v1/segment:
     post:
       tags:
@@ -18330,6 +18963,243 @@ paths:
 
   # --- Team billing cost centers ---------------------------------------------
 
+  /api/budget-rules/rules:
+    get:
+      tags: [Budget Rules]
+      summary: List group budget rules and groups with member counts
+      security:
+        - ManagementSessionAuth: []
+      responses:
+        "200":
+          description: Group rules and groups
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  rules: { type: array, items: { $ref: "#/components/schemas/BudgetRule" } }
+                  groups: { type: array, items: { type: object } }
+        "401": { description: Unauthorized }
+    post:
+      tags: [Budget Rules]
+      summary: Create a group budget rule
+      security:
+        - ManagementSessionAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [groupId, kind, period, amountUsd]
+              properties:
+                groupId: { type: string }
+                kind: { type: string, enum: [per_member, pooled] }
+                period: { $ref: "#/components/schemas/BudgetPeriod" }
+                amountUsd: { type: number, exclusiveMinimum: 0 }
+      responses:
+        "201":
+          description: Rule created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  rule: { $ref: "#/components/schemas/BudgetRule" }
+        "400": { description: Invalid request }
+        "401": { description: Unauthorized }
+        "404": { description: Group not found }
+        "409": { description: A rule for this group, kind and period already exists }
+
+  /api/budget-rules/rules/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: string }
+    patch:
+      tags: [Budget Rules]
+      summary: Change the amount or period of a group budget rule
+      security:
+        - ManagementSessionAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                amountUsd: { type: number, exclusiveMinimum: 0 }
+                period: { $ref: "#/components/schemas/BudgetPeriod" }
+      responses:
+        "200":
+          description: Rule updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  rule: { $ref: "#/components/schemas/BudgetRule" }
+        "400": { description: Invalid request }
+        "401": { description: Unauthorized }
+        "404": { description: Rule not found }
+        "409": { description: A rule for this period already exists }
+    delete:
+      tags: [Budget Rules]
+      summary: Delete a group budget rule
+      security:
+        - ManagementSessionAuth: []
+      responses:
+        "200":
+          description: Rule deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted: { type: integer }
+        "401": { description: Unauthorized }
+        "404": { description: Rule not found }
+
+  /api/budget-rules/overrides:
+    post:
+      tags: [Budget Rules]
+      summary: Set, add to, or exempt personal budget overrides for many keys
+      description: >-
+        `set` replaces the key's allowance for the period, `add` raises the current allowance by
+        `amountUsd`, `exempt` removes the limit (pools still apply). A personal override replaces
+        every group allowance of the key. Unknown key ids are skipped, not failed.
+      security:
+        - ManagementSessionAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [keyIds, op, period]
+              properties:
+                keyIds: { type: array, minItems: 1, maxItems: 500, items: { type: string } }
+                op: { type: string, enum: [set, add, exempt] }
+                period: { $ref: "#/components/schemas/BudgetPeriod" }
+                amountUsd: { type: number, minimum: 0, description: Required for set and add }
+                endsAt:
+                  type: string
+                  format: date-time
+                  nullable: true
+                  description: Future date after which the key falls back to its group rule
+      responses:
+        "200":
+          description: Overrides applied
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  updated: { type: integer }
+                  skipped:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        keyId: { type: string }
+                        reason: { type: string }
+        "400": { description: Invalid request }
+        "401": { description: Unauthorized }
+    delete:
+      tags: [Budget Rules]
+      summary: Remove personal budget overrides by rule id
+      security:
+        - ManagementSessionAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ruleIds]
+              properties:
+                ruleIds: { type: array, minItems: 1, maxItems: 500, items: { type: string } }
+      responses:
+        "200":
+          description: Overrides removed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted: { type: integer }
+        "400": { description: Invalid request }
+        "401": { description: Unauthorized }
+
+  /api/budget-rules/people:
+    get:
+      tags: [Budget Rules]
+      summary: List people with their budget status
+      security:
+        - ManagementSessionAuth: []
+      parameters:
+        - in: query
+          name: search
+          schema: { type: string, maxLength: 200 }
+        - in: query
+          name: status
+          schema: { type: string, enum: [all, override, expiring, near, blocked], default: all }
+        - in: query
+          name: page
+          schema: { type: integer, minimum: 1, default: 1 }
+        - in: query
+          name: pageSize
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+      responses:
+        "200":
+          description: One page of people
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  rows: { type: array, items: { type: object } }
+                  total: { type: integer }
+        "400": { description: Invalid query }
+        "401": { description: Unauthorized }
+
+  /api/budget-rules/effective/{keyId}:
+    get:
+      tags: [Budget Rules]
+      summary: Effective budget of one key
+      description: >-
+        The allowances and pools that apply to the key now, with spend, remaining amount and
+        reset time, the group allowances replaced by a personal override, and other limits that
+        also apply (`team_budget`, `key_usage_limit`, `key_quota`, `dollar_budget`).
+      security:
+        - ManagementSessionAuth: []
+      parameters:
+        - in: path
+          name: keyId
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Effective budget
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  keyId: { type: string }
+                  allowances: { type: array, items: { type: object } }
+                  pools: { type: array, items: { type: object } }
+                  exempt: { type: boolean }
+                  replaced: { type: array, items: { type: object } }
+                  otherLimits:
+                    type: array
+                    items:
+                      type: string
+                      enum: [team_budget, key_usage_limit, key_quota, dollar_budget]
+        "401": { description: Unauthorized }
+        "404": { description: Key not found }
+
   /api/teams:
     get:
       tags: [Teams]
@@ -18806,6 +19676,22 @@ components:
             requestId: 0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d
 
   schemas:
+    BudgetPeriod:
+      type: string
+      enum: [daily, weekly, monthly, total]
+    BudgetRule:
+      type: object
+      properties:
+        id: { type: string }
+        scopeType: { type: string, enum: [group, key] }
+        scopeId: { type: string }
+        kind: { type: string, enum: [per_member, pooled] }
+        period: { $ref: "#/components/schemas/BudgetPeriod" }
+        amountUsd: { type: number, nullable: true }
+        endsAt: { type: string, nullable: true }
+        createdAt: { type: string }
+        updatedAt: { type: string }
+        createdBy: { type: string, nullable: true }
     RadarStarCheck:
       type: object
       required: [state]
@@ -20877,13 +21763,29 @@ components:
           example: usage_limit:daily
         source:
           type: string
-          enum: [usage_limit, budget, token_limit, key_quota]
+          enum: [usage_limit, budget, token_limit, key_quota, budget_rule]
+          description: >-
+            `budget_rule` entries come from the operator's budget rules: one per personal
+            allowance (`budget_rule:allowance:<period>`) and one per shared group pool
+            (`budget_rule:pool:<groupId>:<period>`). A pool entry reports the group's total spend
+            and remaining headroom only, never what each member spent. Requests are refused once
+            `used` reaches `limit` when budget rules are enforced (`BUDGET_RULES_MODE=enforce`; in
+            `shadow` mode they are only logged). Not reported while budget rules are turned off.
         metric:
           type: string
           enum: [usd, tokens, requests]
         window:
           type: string
-          enum: [minute, daily, weekly, monthly]
+          enum: [minute, daily, weekly, monthly, total]
+          description: >-
+            `total` never resets: `periodStartAt` and `resetAt` are null. For a `budget_rule`
+            entry `used` is the key's whole recorded spend, including spend from before the
+            limit was set.
+        label:
+          type: string
+          description: >-
+            Name of the limit, sent on `budget_rule` entries: `personal allowance` for a personal
+            override, otherwise the key group's name.
         scope:
           type: object
           properties:

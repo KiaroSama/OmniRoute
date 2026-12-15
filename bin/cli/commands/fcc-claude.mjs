@@ -372,7 +372,7 @@ export async function runFccClaude(opts = {}, claudeArgs = []) {
   });
 
   // Locate the claude binary.
-  const { command, shell } = await resolveClaudeSpawn(process.platform);
+  const { command, shell, argsPrefix = [] } = await resolveClaudeSpawn(process.platform);
 
   console.error(`[fcc-claude] launching ${command} → ${baseUrl}`);
 
@@ -390,7 +390,7 @@ export async function runFccClaude(opts = {}, claudeArgs = []) {
   const code = await executeLegacyLaunch({
     command,
     shell,
-    args: claudeArgs,
+    args: [...argsPrefix, ...claudeArgs],
     env,
     notFoundMessage: `"${command}" not found. Install with: npm install -g @anthropic-ai/claude-code`,
     signalTimeoutMs: opts.signalTimeoutMs,

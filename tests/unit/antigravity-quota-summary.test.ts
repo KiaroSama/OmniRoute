@@ -99,6 +99,32 @@ test("Antigravity quota summary skips disabled and unreported buckets", () => {
   assert.deepEqual(summary.quotas, {});
 });
 
+test("Gemini 4 Neon and Hydrogen stay separate from Carbon and Argon without a reset", () => {
+  const group = (displayName: string, remainingFraction: number) => ({
+    displayName,
+    buckets: [{ window: "5h", remainingFraction }],
+  });
+  for (const name of ["Gemini 4 Neon", "Gemini 4 Hydrogen"]) {
+    const normal = group(name, 0.997);
+    const summary = parseAntigravityQuotaSummary({
+      groups: [normal, group("gemini_4_carbon", 0.003)],
+    });
+    assert.equal(parseAntigravityQuotaSummary({ groups: [normal] }).hasArgon, false);
+    assert.equal(summary.quotas.gemini_session.remainingPercentage, 99.7);
+    assert.equal(summary.quotas.gemini_4_argon_session.remainingPercentage, 0.3);
+    assert.equal(summary.quotas.gemini_4_argon_session.resetAt, null);
+  }
+});
+
+test("a malformed quota summary does not revoke eligibility or invent a full window", () => {
+  const malformed = parseAntigravityQuotaSummary({ groups: [null, {}] });
+  assert.equal(malformed.hasArgon, undefined);
+  const { quotas } = parseAntigravityQuotaSummary({
+    groups: [{ groupId: "gemini", buckets: [{ window: "weekly", remainingFraction: 90 }] }],
+  });
+  assert.deepEqual(quotas, {});
+});
+
 test("normalizeAntigravityQuotaWindow supports explicit and legacy bucket shapes", () => {
   assert.equal(normalizeAntigravityQuotaWindow({ window: "5h" }), "session");
   assert.equal(normalizeAntigravityQuotaWindow({ window: "weekly" }), "weekly");

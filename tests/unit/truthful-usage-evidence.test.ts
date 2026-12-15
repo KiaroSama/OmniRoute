@@ -225,6 +225,63 @@ test("explicit cache zero survives repair, malformed caches with valid input are
     assert.equal(m.usage_evidence?.cacheRead.source, "unknown");
   }
 });
+test("nested writes cannot outlive a rejected input count, but measured zero survives", () => {
+  for (const key of ["prompt_tokens_details", "input_tokens_details"] as const) {
+    for (const count of [1911, 0]) {
+      const details = { cache_creation_input_tokens: count, cached_tokens: 0 };
+      const raw = { prompt_tokens: 400_000, [key]: details };
+      const repaired = sanitizeProviderUsageForRequest(raw, body, "openai")!;
+      assert.equal(repaired.usage_evidence?.input.source, "estimated");
+      assert.equal(repaired[key]?.cache_creation_input_tokens, count === 0 ? 0 : undefined);
+      assert.equal(
+        repaired.usage_evidence?.cacheCreation.source,
+        count === 0 ? "reported" : "unknown"
+      );
+      assert.equal(repaired[key]?.cached_tokens, 0);
+      assert.equal(details.cache_creation_input_tokens, count);
+    }
+  }
+});
+
+test("repair does not promote a placeholder zero or keep nested write tiers", () => {
+  const repaired = sanitizeProviderUsageForRequest(
+    {
+      prompt_tokens: 400_000,
+      prompt_tokens_details: {
+        cache_creation_input_tokens: 0,
+        cache_creation: { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 0 },
+      },
+      usage_evidence: {
+        input: { source: "reported" },
+        output: { source: "unknown" },
+        cacheRead: { source: "unknown" },
+        cacheCreation: { source: "unknown" },
+      },
+    },
+    body,
+    "openai"
+  )!;
+  assert.equal(repaired.prompt_tokens_details?.cache_creation, undefined);
+  assert.equal(repaired.usage_evidence?.cacheCreation.source, "unknown");
+  assert.equal(normalizeUsage(repaired)?.cache_creation_input_tokens, undefined);
+});
+
+test("a malformed nested write does not hide a separate valid write counter", () => {
+  for (const key of ["prompt_tokens_details", "input_tokens_details"] as const) {
+    const details = { cache_creation_input_tokens: -1, cache_write_tokens: 4 };
+    const cleaned = sanitizeProviderUsageForRequest(
+      { prompt_tokens: 10, [key]: details },
+      body,
+      "openai"
+    )!;
+    assert.equal(cleaned[key]?.cache_creation_input_tokens, undefined);
+    assert.equal(cleaned.cache_creation_tier_status, "invalid");
+    assert.equal(normalizeUsage(cleaned)?.cache_creation_input_tokens, 4);
+    assert.equal(cleaned.usage_evidence?.cacheCreation.source, "reported");
+    assert.equal(details.cache_creation_input_tokens, -1);
+  }
+});
+
 test("numeric cache placeholders never become known through nullable helpers", async () => {
   const { readCacheWriteUsage } = await import("../../open-sse/utils/cacheWriteUsage.ts");
   const { getPromptCacheReadTokensOrNull, getPromptCacheCreationTokensOrNull } =

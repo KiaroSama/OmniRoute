@@ -1,4 +1,5 @@
 export type ProviderCredentials = {
+  authType?: string;
   accessToken?: string;
   refreshToken?: string;
   apiKey?: string;
@@ -16,6 +17,15 @@ export type ProviderCredentials = {
   rateLimitMaxConcurrent?: number | null;
   providerSpecificData?: Record<string, unknown>;
   requestEndpointPath?: string;
+  /** Request-local discovery evidence for the selected OAuth account. */
+  astraCatalog?: {
+    id: string;
+    status: string;
+    minimalClientVersion?: string;
+    efforts?: readonly string[];
+    fast: boolean;
+    revalidate?: (id?: string) => Promise<string>;
+  };
 };
 
 /** Trusted request-local observer, supplied only by strict model validation. */

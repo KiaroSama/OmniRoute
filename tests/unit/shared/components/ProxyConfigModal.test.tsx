@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("next-intl", () => ({
+  useLocale: () => "en",
   useTranslations: () => (key: string, values?: Record<string, unknown>) => {
     if (!values) return key;
     return Object.entries(values).reduce(
@@ -21,7 +22,7 @@ const { default: ProxyConfigModal } = await import("@/shared/components/ProxyCon
 type FetchCall = {
   url: string;
   method: string;
-  body: any;
+  body: { proxyId?: string; assignment?: { scope: string; scopeId: string | null } } | null;
 };
 
 type MockResponse = {
@@ -78,7 +79,9 @@ async function flushEffects() {
   });
 }
 
-async function renderProxyConfigModal(props?: Partial<React.ComponentProps<any>>) {
+async function renderProxyConfigModal(
+  props?: Partial<React.ComponentProps<typeof ProxyConfigModal>>
+) {
   const container = makeContainer();
   const root: Root = createRoot(container);
   cleanupCallbacks.push(() => root.unmount());
@@ -167,6 +170,71 @@ function defaultProxyConfigResponses(url: string): MockResponse | null {
 }
 
 describe("ProxyConfigModal custom registry saves", () => {
+  it("downloads and activates a tunnel only on Save with an explicit core", async () => {
+    installFetchMock((url, init) => {
+      if (url === "/api/services/managed-proxy" && init?.method === "POST") {
+        return { status: 201, body: { id: "managed-registry", host: "127.0.0.1", port: 24001 } };
+      }
+      return defaultProxyConfigResponses(url) || { status: 404, body: {} };
+    });
+    const { container } = await renderProxyConfigModal();
+    const link = "vless://11111111-1111-4111-8111-111111111111@example.invalid:443?security=tls";
+    await setInputValue(getInput(container, "hostPlaceholder"), link);
+    expect(fetchCalls.some((call) => call.url === "/api/services/managed-proxy")).toBe(false);
+    await clickButton(container, "save");
+    expect(fetchCalls.some((call) => call.url === "/api/services/managed-proxy")).toBe(false);
+    const select = container.querySelector<HTMLSelectElement>("#proxy-managed-core");
+    expect(select).toBeTruthy();
+    await act(async () => {
+      select!.value = "xray";
+      select!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await clickButton(container, "save");
+    const saved = fetchCalls.find(
+      (call) => call.method === "POST" && call.url === "/api/services/managed-proxy"
+    );
+    expect(saved?.body).toMatchObject({
+      core: "xray",
+      sourceLink: link,
+      assignment: { scope: "provider", scopeId: "claude" },
+    });
+    expect(
+      fetchCalls.some((call) => call.method === "POST" && call.url === "/api/settings/proxies")
+    ).toBe(false);
+  }, 5000);
+  it("tests an unsaved tunnel without saving or assigning it", async () => {
+    installFetchMock((url, init) => {
+      if (url === "/api/services/managed-proxy" && init?.method === "PATCH") {
+        return { body: { success: true, publicIp: "203.0.113.5", latencyMs: 10 } };
+      }
+      return defaultProxyConfigResponses(url) || { status: 404, body: {} };
+    });
+    const onSaved = vi.fn();
+    const onClose = vi.fn();
+    const { container } = await renderProxyConfigModal({ onSaved, onClose });
+    const link = "vless://11111111-1111-4111-8111-111111111111@example.invalid:443?security=tls";
+    await setInputValue(getInput(container, "hostPlaceholder"), link);
+    await clickButton(container, "testConnection");
+    expect(fetchCalls.some((call) => call.method === "PATCH")).toBe(false);
+    const testConnection = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("testConnection")
+    );
+    expect(testConnection?.disabled).toBe(true);
+    const select = container.querySelector<HTMLSelectElement>("#proxy-managed-core");
+    await act(async () => {
+      select!.value = "xray";
+      select!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(testConnection?.disabled).toBe(false);
+    expect(fetchCalls.some((call) => ["PATCH", "POST", "PUT"].includes(call.method))).toBe(false);
+    await clickButton(container, "testConnection");
+    const tested = fetchCalls.find((call) => call.method === "PATCH");
+    expect(tested?.body).toEqual({ action: "test", core: "xray", sourceLink: link });
+    expect(fetchCalls.some((call) => ["POST", "PUT"].includes(call.method))).toBe(false);
+    expect(getInput(container, "hostPlaceholder").value).toBe(link);
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
   beforeEach(() => {
     (
       globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -181,6 +249,36 @@ describe("ProxyConfigModal custom registry saves", () => {
     document.body.innerHTML = "";
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("cancels a managed probe and discards its late result when the core changes", async () => {
+    let signal: AbortSignal | null | undefined;
+    let finish!: (value: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (init?.method === "PATCH") {
+        signal = init.signal;
+        return pending;
+      }
+      return jsonResponse(defaultProxyConfigResponses(url)?.body ?? {});
+    });
+    const { container } = await renderProxyConfigModal();
+    await setInputValue(getInput(container, "hostPlaceholder"), "vless://synthetic");
+    const select = container.querySelector<HTMLSelectElement>("#proxy-managed-core")!;
+    const choose = (value: string) => {
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+    await act(async () => choose("xray"));
+    await clickButton(container, "testConnection");
+    expect(signal?.aborted).toBe(false);
+    await act(async () => choose("singbox"));
+    expect(signal?.aborted).toBe(true);
+    await act(async () => finish(jsonResponse({ success: true, publicIp: "203.0.113.42" })));
+    expect(container.textContent).not.toContain("203.0.113.42");
+    expect(container.textContent).not.toContain("connected");
   });
 
   it("creates a dashboard-custom registry proxy, assigns it, and clears matching legacy config", async () => {
@@ -270,6 +368,10 @@ describe("ProxyConfigModal custom registry saves", () => {
           },
         };
       }
+      if (url === "/api/settings/proxies?id=custom-proxy-1") {
+        expect(init?.cache).toBe("no-store");
+        return { body: { id: "custom-proxy-1", source: "dashboard-custom" } };
+      }
       if (url === "/api/settings/proxies?id=custom-proxy-1&whereUsed=1") {
         return {
           body: {
@@ -312,6 +414,7 @@ describe("ProxyConfigModal custom registry saves", () => {
         scopeId: "claude",
       },
     });
+    expect(updateCall?.body).not.toHaveProperty("status");
     expect(updateCall?.body).not.toHaveProperty("username");
     expect(updateCall?.body).not.toHaveProperty("password");
     expect(
@@ -325,6 +428,42 @@ describe("ProxyConfigModal custom registry saves", () => {
           call.method === "DELETE" && call.url === "/api/settings/proxy?level=provider&id=claude"
       )
     ).toBe(false);
+  });
+
+  it("does not replace a managed listener referenced by another account", async () => {
+    const row = {
+      id: "shared",
+      source: "dashboard-custom",
+      notes: JSON.stringify({ managedCore: "xray", managedProxyId: "listener" }),
+    };
+    const assignment = { scope: "provider", scopeId: "claude", proxyId: row.id };
+    installFetchMock((url, init) => {
+      if (url === "/api/settings/proxies") return { body: { items: [row] } };
+      if (url.includes("/assignments?")) return { body: { items: [assignment] } };
+      if (url.endsWith("?id=shared")) return { body: row };
+      if (url.endsWith("&whereUsed=1")) {
+        return { body: { assignments: [assignment], accountReferenceCount: 1, count: 2 } };
+      }
+      if (init?.method === "POST") return { status: 201, body: { id: "new" } };
+      return defaultProxyConfigResponses(url) ?? { status: 404 };
+    });
+    const { container } = await renderProxyConfigModal();
+    await clickButton(container, "custom");
+    await setInputValue(getInput(container, "hostPlaceholder"), "vless://synthetic");
+    const select = container.querySelector<HTMLSelectElement>("#proxy-managed-core")!;
+    await act(async () => {
+      select.value = "xray";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await clickButton(container, "save");
+    const writes = fetchCalls.filter((call) => call.method !== "GET");
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({
+      method: "POST",
+      url: "/api/services/managed-proxy",
+      body: { assignment: { scope: "provider", scopeId: "claude" } },
+    });
+    expect(writes[0].body).not.toHaveProperty("id");
   });
 
   it("creates a new dashboard-custom proxy when current assignment is a reusable manual proxy", async () => {
@@ -382,8 +521,8 @@ describe("ProxyConfigModal custom registry saves", () => {
         (call) =>
           call.method === "POST" &&
           call.url === "/api/settings/proxies" &&
-          call.body.assignment?.scope === "provider" &&
-          call.body.assignment?.scopeId === "claude"
+          call.body?.assignment?.scope === "provider" &&
+          call.body?.assignment?.scopeId === "claude"
       )
     ).toBe(true);
     expect(
@@ -409,6 +548,23 @@ describe("ProxyConfigModal test connection (saved proxy)", () => {
     document.body.innerHTML = "";
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("uses fresh reads and retires the entire load when the picker closes", async () => {
+    const reads: RequestInit[] = [];
+    installFetchMock((url, init) => {
+      if (init) reads.push(init);
+      return defaultProxyConfigResponses(url) || { body: {} };
+    });
+    const { root } = await renderProxyConfigModal();
+    expect(reads.length).toBeGreaterThanOrEqual(3);
+    expect(
+      reads.every((read) => read.cache === "no-store" && read.signal && !read.signal.aborted)
+    ).toBe(true);
+    await act(async () => {
+      root.render(null);
+    });
+    expect(reads.every((read) => read.signal?.aborted)).toBe(true);
   });
 
   it("includes proxyId when testing a saved SOCKS5 registry proxy so the server can load its stored credentials", async () => {
@@ -443,7 +599,7 @@ describe("ProxyConfigModal test connection (saved proxy)", () => {
         };
       }
       if (method === "POST" && url === "/api/settings/proxy/test") {
-        return { body: { success: true, publicIp: "1.2.3.4", latencyMs: 500 } };
+        return { body: { success: true, publicIp: "1.2.3.4", country: "NL", latencyMs: 500 } };
       }
       return defaultProxyConfigResponses(url) || { status: 404, body: {} };
     });
@@ -457,5 +613,11 @@ describe("ProxyConfigModal test connection (saved proxy)", () => {
     );
     expect(testCall).toBeTruthy();
     expect(testCall?.body?.proxyId).toBe("socks5-1");
+    expect(container.textContent).toContain("1.2.3.4");
+    expect(container.textContent).toContain("Netherlands");
+    const flag = container.querySelector<HTMLImageElement>('img[src*="/flags/3x2/"]');
+    expect(flag?.src).toBe(new URL("/flags/3x2/NL.svg", document.baseURI).href);
+    expect(flag?.getAttribute("alt")).toBe("");
+    expect(flag?.parentElement?.textContent).toBe("Netherlands");
   }, 20000);
 });

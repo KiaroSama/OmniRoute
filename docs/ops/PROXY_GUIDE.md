@@ -203,7 +203,24 @@ curl -X PATCH http://localhost:20128/api/v1/management/proxies \
   }'
 ```
 
-> **Note:** Credentials are preserved unless you explicitly send non-empty replacements. Sending empty strings for `username`/`password` will keep the stored values.
+For HTTP, HTTPS and SOCKS5, omit `username` and `password` to keep stored
+credentials. An explicit empty string clears that field.
+
+### Editing a relay
+
+For Cloudflare, Vercel and Deno, change the host only to a trusted endpoint
+for the same relay. OmniRoute sends that relay's credential to the configured
+host. Ordinary edits preserve it, including its encrypted representation.
+The dashboard edits operator notes separately. Empty or null notes clear only
+that text. The 1,000-character limit includes any private metadata. To switch
+backends, create a separate entry.
+
+For a Cloudflare Worker, use **Repair** or **Redeploy** on the existing row.
+OmniRoute verifies the account, Worker name and production endpoint, then
+checks the Worker before saving the result to that row. This preserves the
+custom hostname, assignments and pool position. See
+[Relay Troubleshooting](../reference/RELAY_TROUBLESHOOTING.md) for the backup,
+retry and verification procedure.
 
 ### Deleting a Proxy
 
@@ -214,6 +231,14 @@ curl -X DELETE "http://localhost:20128/api/v1/management/proxies?id=proxy-uuid"
 # Force delete (removes assignments too)
 curl -X DELETE "http://localhost:20128/api/v1/management/proxies?id=proxy-uuid&force=1"
 ```
+
+Managed sing-box/Xray entries use the same single-delete URLs and the existing
+`POST /api/settings/proxies/batch-delete` JSON contract. Removing a managed entry requires a
+loopback request from a signed-in dashboard session or the local CLI, even when dashboard login
+is disabled. Outside the Microsoft Store edition, the central pipeline rewrites local deletions
+to the guarded services handler; clients do not follow a redirect. Ordinary proxy CRUD
+remains remotely available under its existing authentication policy. Managed removal rebuilds the
+remaining configuration and rolls it back if the registry deletion fails; it never downloads a core.
 
 ### Listing Proxies
 

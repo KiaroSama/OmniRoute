@@ -430,6 +430,29 @@ export function planSessionAffinityConnection<T extends SessionAffinityConnectio
 
   const plan = {
     connection,
+    async commitAfterRetry(cached: SessionAffinityConnection[]): Promise<void> {
+      // A fresh touch would renew whichever account won while the retry was in flight.
+      const winner = await store.upsert(
+        sessionKey,
+        provider,
+        connection.id,
+        Date.now(),
+        ttlMs,
+        store.driver === "redis"
+          ? sessionAffinityAccountIdentity(connection, provider)
+          : existingConnection
+            ? observed?.accountIdentity
+            : undefined,
+        observed,
+        "retry"
+      );
+      if (winner !== undefined) return;
+      const count = existingConnection ? (connection.consecutiveUseCount || 0) + 1 : 1;
+      await touchConnectionLastUsed(connection.id, count);
+      connection.lastUsedAt = new Date().toISOString();
+      connection.consecutiveUseCount = count;
+      syncSessionAffinityRuntimeFields(cached, connection);
+    },
     // On rejected CAS, lease commits keep the claimed candidate for this request
     // only, leaving the shared winner untouched; ordinary selection may adopt it.
     commit: async (logSelection = false, adoptSharedWinner = false): Promise<void> => {

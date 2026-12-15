@@ -8,8 +8,8 @@
  *     -> { remainingPercentage, resetTime, modelUsages: [{ modelId, usedPercentage }] }
  *
  * (the inference transport — DPoP interactions — is not used). Mapping:
- * percentUsed = 100 - remainingPercentage, one "monthly" window, resetAt from
- * resetTime; per-model shares ride along for display only.
+ * used and display shares are percentage points; preflight and the monitor
+ * expect percentUsed as a fraction of the monthly allowance.
  *
  * Fail-open like every quota fetcher: null on any transport/shape failure, so
  * quota tracking never blocks routing. Cache: 120s (the plugin's own TTL).
@@ -23,11 +23,18 @@ import {
 } from "./quotaPreflight.ts";
 import { registerMonitorFetcher } from "./quotaMonitor.ts";
 import { throttleQuotaFetch } from "./quotaFetchThrottle.ts";
+import { parseResetTime } from "./usage/quota.ts";
+import { runWithAssignedConnectionProxy } from "../utils/assignedConnectionProxy.ts";
+import { getRegisteredConnectionStore } from "../utils/registeredConnectionStore.ts";
+import { parseTokenExpiryMs } from "../utils/tokenExpiry.ts";
 
-const ULTRA_USAGE_URL = "https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota";
+export const ULTRA_USAGE_URL =
+  "https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota";
 const CACHE_TTL_MS = 120_000;
 
 export interface GoogleAiUltraQuota extends QuotaInfo {
+  /** Start of the original read, shared by coalesced callers and TTL hits. */
+  observedAt?: number;
   /** Per-model used percentages, display only. */
   modelShares?: { model: string; percentUsed: number }[];
 }
@@ -55,17 +62,16 @@ function toRecord(value: unknown): Record<string, unknown> {
 }
 
 function percent(value: unknown): number | null {
-  if (typeof value !== "number" || !Number.isFinite(value)) return null;
-  return Math.round(Math.min(100, Math.max(0, value)) * 10) / 10;
+  return typeof value === "number" && value >= 0 && value <= 100 ? value : null;
 }
 
 export function parseGoogleAiUltraUsageResponse(data: unknown): GoogleAiUltraQuota | null {
   const obj = toRecord(data);
   const remaining = percent(obj.remainingPercentage);
   if (remaining === null) return null;
-  const used = Math.round((100 - remaining) * 10) / 10;
-  const resetAt = typeof obj.resetTime === "string" ? obj.resetTime : null;
-  const window = { percentUsed: used, resetAt };
+  const used = 100 - remaining;
+  const resetAt = parseResetTime(obj.resetTime);
+  const window = { percentUsed: used / 100, resetAt };
   const modelShares: { model: string; percentUsed: number }[] = [];
   if (used > 0 && Array.isArray(obj.modelUsages)) {
     for (const item of obj.modelUsages) {
@@ -80,25 +86,14 @@ export function parseGoogleAiUltraUsageResponse(data: unknown): GoogleAiUltraQuo
   return {
     used,
     total: 100,
-    percentUsed: used,
-    resetAt,
+    ...window,
     windows: { monthly: window },
     windowMonthly: window,
     ...(modelShares.length > 0 ? { modelShares } : {}),
   };
 }
 
-async function requestUsage(connectionId: string): Promise<GoogleAiUltraQuota | null> {
-  const { getProviderConnectionById } = await import("../../src/lib/db/providers.ts");
-  const { getAccessToken } = await import("./tokenRefresh.ts");
-  const { updateProviderCredentials } = await import("../../src/sse/services/tokenRefresh.ts");
-
-  const row = (await getProviderConnectionById(connectionId)) as Record<string, unknown> | null;
-  if (!row) return null;
-  const psd = toRecord(row.providerSpecificData);
-  const persist = async (result: unknown): Promise<void> => {
-    await updateProviderCredentials(connectionId, result as Record<string, unknown>);
-  };
+function quotaCredentials(row: Record<string, unknown>, psd: Record<string, unknown>) {
   // Tokens live in the row's own (decrypted) columns; providerSpecificData is the
   // fallback some imported connections use.
   const pick = (rowValue: unknown, psdValue: unknown) =>
@@ -107,71 +102,106 @@ async function requestUsage(connectionId: string): Promise<GoogleAiUltraQuota | 
       : typeof psdValue === "string" && psdValue
         ? psdValue
         : null;
-  const credentials = (force: boolean) => ({
-    connectionId,
-    accessToken: pick(row.accessToken, psd.accessToken),
-    refreshToken: pick(row.refreshToken, psd.refreshToken),
-    expiresAt: force
-      ? 0
-      : ((row.tokenExpiresAt ?? row.expiresAt ?? psd.tokenExpiresAt ?? psd.expiresAt) as
-          string | number | null),
-    providerSpecificData: psd,
-  });
+  const accessToken = pick(row.accessToken, psd.accessToken);
+  const refreshToken = pick(row.refreshToken, psd.refreshToken);
+  const expiry = parseTokenExpiryMs(
+    row.tokenExpiresAt ?? row.expiresAt ?? psd.tokenExpiresAt ?? psd.expiresAt
+  );
+  return { accessToken, refreshToken, expiry };
+}
 
-  let token = (await getAccessToken(
-    "google-ai-ultra-hermes",
-    credentials(false),
-    null,
-    null,
-    persist
-  )) as { accessToken?: string } | string | null;
-  let accessToken = typeof token === "string" ? token : token?.accessToken;
+function refreshedAccessToken(token: unknown) {
+  const fresh = typeof token === "string" ? token : toRecord(token).accessToken;
+  return typeof fresh === "string" && fresh ? fresh : null;
+}
 
-  for (const force of [false, true]) {
-    if (force || !accessToken) {
-      token = (await getAccessToken(
-        "google-ai-ultra-hermes",
-        credentials(true),
-        null,
-        null,
-        persist
-      )) as { accessToken?: string } | string | null;
-      accessToken = typeof token === "string" ? token : token?.accessToken;
-    }
-    if (!accessToken) return null;
+async function requestUsage(connectionId: string): Promise<GoogleAiUltraQuota | null> {
+  const store = getRegisteredConnectionStore();
+  if (!store) return null;
+  const { getProviderConnectionById } = store;
+  const row = toRecord(await getProviderConnectionById(connectionId));
+  if (row.provider !== "google-ai-ultra-hermes") return null;
+  const psd = toRecord(row.providerSpecificData);
+  const { accessToken, refreshToken, expiry } = quotaCredentials(row, psd);
+  const read = async (token: string) => {
     await throttleQuotaFetch();
-    const response = await fetch(ULTRA_USAGE_URL, {
+    return fetch(ULTRA_USAGE_URL, {
       method: "GET",
-      headers: { Authorization: `Bearer ${accessToken}`, "User-Agent": "Hermes-Agent" },
+      headers: { Authorization: `Bearer ${token}`, "User-Agent": "Hermes-Agent" },
       signal: AbortSignal.timeout(8_000),
     });
-    if (response.status !== 401) {
-      if (!response.ok) return null;
-      return parseGoogleAiUltraUsageResponse(await response.json());
-    }
+  };
+  let response = accessToken && (!expiry || expiry > Date.now()) ? await read(accessToken) : null;
+  if (!response || response.status === 401) {
+    await response?.body?.cancel();
+    if (!refreshToken) return null;
+    const { getAccessToken } = await import("./tokenRefresh.ts");
+    const { updateProviderCredentials } = await import("../../src/sse/services/tokenRefresh.ts");
+    const persist = async (result: unknown) => {
+      await updateProviderCredentials(connectionId, result);
+    };
+    const token = await getAccessToken(
+      "google-ai-ultra-hermes",
+      { connectionId, accessToken, refreshToken, expiresAt: 0, providerSpecificData: psd },
+      null,
+      null,
+      persist
+    );
+    const fresh = refreshedAccessToken(token);
+    if (!fresh) return null;
+    response = await read(fresh);
   }
-  return null;
+  if (!response.ok) {
+    await response.body?.cancel();
+    return null;
+  }
+  return parseGoogleAiUltraUsageResponse(await response.json());
 }
+
+const inFlight = new Map<string, Promise<GoogleAiUltraQuota | null>>();
 
 export async function fetchGoogleAiUltraQuota(
   connectionId: string,
-  connection?: Record<string, unknown>
-): Promise<QuotaInfo | null> {
+  optionsOrConnection?: { forceRefresh?: boolean } | Record<string, unknown>
+): Promise<GoogleAiUltraQuota | null> {
+  if (!connectionId) return null;
+  if (optionsOrConnection?.forceRefresh === true) quotaCache.delete(connectionId);
+  const active = inFlight.get(connectionId);
+  if (active) return active;
   const cached = quotaCache.get(connectionId);
-  if (cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) return cached.quota;
+  const now = Date.now();
+  if (
+    cached &&
+    now - cached.fetchedAt < CACHE_TTL_MS &&
+    (!cached.quota.resetAt || Date.parse(cached.quota.resetAt) > now)
+  ) {
+    return cached.quota;
+  }
+  const pending = runWithAssignedConnectionProxy(
+    connectionId,
+    async () => {
+      const quota = await requestUsage(connectionId);
+      if (!quota || (quota.resetAt && Date.parse(quota.resetAt) <= Date.now())) return null;
+      return { ...quota, observedAt: now };
+    },
+    () => null,
+    { pinAccountRoute: true }
+  ).catch(() => null);
+  inFlight.set(connectionId, pending);
   try {
-    const quota = (await requestUsage(connectionId)) ?? null;
-    if (!quota) return null;
-    quotaCache.set(connectionId, { quota, fetchedAt: Date.now() });
-    void connection;
+    const quota = await pending;
+    if (quota && inFlight.get(connectionId) === pending) {
+      quotaCache.set(connectionId, { quota, fetchedAt: Date.now() });
+    }
     return quota;
-  } catch {
-    return null;
+  } finally {
+    if (inFlight.get(connectionId) === pending) inFlight.delete(connectionId);
   }
 }
 
 export function invalidateGoogleAiUltraQuotaCache(connectionId: string): void {
   quotaCache.delete(connectionId);
+  inFlight.delete(connectionId);
 }
 
 export function registerGoogleAiUltraQuotaFetcher(): void {

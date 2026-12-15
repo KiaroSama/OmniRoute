@@ -16,7 +16,7 @@ import {
 } from "./codeAssistSubscription.ts";
 import { toDisplayLabel } from "./usage/scalars.ts";
 import { parseResetTime, createQuotaFromUsage } from "./usage/quota.ts";
-import { fetchGoogleAiUltraQuota } from "./googleAiUltraQuotaFetcher.ts";
+import { fetchGoogleAiUltraQuota, type GoogleAiUltraQuota } from "./googleAiUltraQuotaFetcher.ts";
 import {
   getMiniMaxUsage,
   getMiniMaxPlanLabel,
@@ -138,6 +138,25 @@ type UsageProviderConnection = JsonRecord & {
 export { USAGE_FETCHER_PROVIDERS } from "./usage/fetcherProviders.ts";
 export type { UsageFetcherProvider } from "./usage/fetcherProviders.ts";
 
+function formatGoogleAiUltraUsage(ultraQuota: GoogleAiUltraQuota | null) {
+  if (!ultraQuota) return { message: "Google AI Ultra: usage endpoint gave no reading." };
+  return {
+    plan: "Google AI Ultra (Hermes)",
+    observedAt: ultraQuota.observedAt,
+    quotas: {
+      monthly: createQuotaFromUsage(ultraQuota.used, ultraQuota.total, ultraQuota.resetAt),
+    },
+    ...(ultraQuota.modelShares?.length
+      ? {
+          modelUsage: ultraQuota.modelShares.map((item) => ({
+            model: item.model,
+            percentUsed: item.percentUsed,
+          })),
+        }
+      : {}),
+  };
+}
+
 /**
  * Get usage data for a provider connection
  * @param {Object} connection - Provider connection with accessToken
@@ -145,7 +164,7 @@ export type { UsageFetcherProvider } from "./usage/fetcherProviders.ts";
  */
 export async function getUsageForProvider(
   connection: UsageProviderConnection,
-  options: { forceRefresh?: boolean; includePlan?: boolean } = {}
+  options: { forceRefresh?: boolean; includePlan?: boolean; quotaOnly?: boolean } = {}
 ) {
   const { id, provider, accessToken, apiKey, providerSpecificData, projectId, email } = connection;
 
@@ -196,7 +215,10 @@ export async function getUsageForProvider(
       // `getAntigravityUsage` would spend a token this transport exists to
       // avoid (see services/agyTransport.ts).
       if (isAgyAcpConnection({ provider, providerSpecificData })) {
-        return await getAgyCliUsage({ id, provider, providerSpecificData });
+        return await getAgyCliUsage(
+          { id, provider, providerSpecificData },
+          { forceRefresh: options.forceRefresh === true }
+        );
       }
       return await getAntigravityUsage(
         provider,
@@ -209,14 +231,10 @@ export async function getUsageForProvider(
     case "google-ai-ultra-hermes": {
       // The Hermes plugin reports the monthly allowance as a remaining percentage
       // (getUsagePerUserQuota); the fetcher owns the token refresh and the 401 retry.
-      const ultraQuota = await fetchGoogleAiUltraQuota(id || "");
-      if (!ultraQuota) return { message: "Google AI Ultra: usage endpoint gave no reading." };
-      return {
-        plan: "Google AI Ultra (Hermes)",
-        quotas: {
-          monthly: createQuotaFromUsage(ultraQuota.used, ultraQuota.total, ultraQuota.resetAt),
-        },
-      };
+      const ultraQuota = await fetchGoogleAiUltraQuota(id || "", {
+        forceRefresh: options.forceRefresh === true,
+      });
+      return formatGoogleAiUltraUsage(ultraQuota);
     }
     case "claude":
       return await getClaudeUsage(accessToken, id || "", {

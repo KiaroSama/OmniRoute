@@ -20,18 +20,20 @@
  * binary's version is cached, and only against the file it was read from.
  */
 import fs from "node:fs";
-import os from "node:os";
 import { spawn, type ChildProcess } from "node:child_process";
+
+import { sanitizeErrorMessage } from "../../utils/error.ts";
 
 import {
   AGY_SIGN_IN_REQUIRED,
   agyHomeOf,
   agySpawnSpec,
   childEnv,
-  findAgyBinary,
+  ensureAgyBinary,
   inAccount,
   requiresAgySignIn,
 } from "../agyCliPlatform.ts";
+import { agyProxyFingerprint, connectionProxyEnv, type AgyProxyDecision } from "../agyCliProxy.ts";
 import { hasUsableAgyAccountHome } from "../agyTransport.ts";
 import {
   parseAntigravityQuotaSummary,
@@ -52,10 +54,14 @@ const VERSION_CACHE_MS = 6 * 60 * 60 * 1000;
 /** A quota reading as the provider-limits cache expects it. */
 export type AgyCliUsage = {
   plan: string;
+  /** Present only when the CLI itself reported a tier, never from a cached fallback. */
+  reportedPlan?: string;
   quotaGroups: AntigravityQuotaSummary["groups"];
   quotas: AntigravityQuotaSummary["quotas"];
   quotaSource: "agyUsage";
   message?: string;
+  proxyUnavailable?: true;
+  signInRequired?: true;
 };
 
 export type AgyUsageRun = {
@@ -68,6 +74,8 @@ export type AgyUsageRun = {
 export type AgyUsageRunner = (run: AgyUsageRun) => Promise<string>;
 
 export type ReadAgyUsageOptions = {
+  forceRefresh?: boolean;
+  proxyDecision?: AgyProxyDecision;
   home?: string | null;
   binary?: string | null;
   timeoutMs?: number;
@@ -257,8 +265,12 @@ export function extractAgyUsageGroups(raw: string): {
   const command = recordOf(root.command) ?? {};
   const data = recordOf(command.data) ?? {};
   const groups = Array.isArray(data.groups) ? data.groups : [];
-  const tier = recordOf(root._meta);
-  const plan = typeof tier?.plan === "string" ? tier.plan : undefined;
+  const meta = recordOf(root._meta);
+  const tier = recordOf(meta?.antigravity)?.tier ?? meta?.tier ?? data.tier;
+  const plan = [recordOf(tier)?.name, tier, meta?.plan, data.plan].find(
+    (value): value is string =>
+      typeof value === "string" && !!value.trim() && !/^unknown$/i.test(value.trim())
+  );
   return { groups, plan };
 }
 
@@ -274,6 +286,7 @@ export function adaptAgyUsageGroups(groups: unknown[]): unknown[] {
     const group = recordOf(rawGroup) ?? {};
     const buckets = Array.isArray(group.buckets) ? group.buckets : [];
     return {
+      models: group.models ?? group.model_ids ?? group.modelIds,
       displayName: typeof group.name === "string" ? group.name : undefined,
       groupId:
         typeof group.groupId === "string"
@@ -285,6 +298,8 @@ export function adaptAgyUsageGroups(groups: unknown[]): unknown[] {
         const bucket = recordOf(rawBucket) ?? {};
         return {
           bucketId: bucket.id,
+          models: bucket.models ?? bucket.model_ids ?? bucket.modelIds,
+          modelId: bucket.model_id ?? bucket.modelId,
           displayName: bucket.name,
           window: bucket.window,
           remainingFraction: bucket.remaining_fraction,
@@ -300,9 +315,8 @@ export function adaptAgyUsageGroups(groups: unknown[]): unknown[] {
  * Turn the CLI's groups into the provider-limits shape.
  *
  * `parseAntigravityQuotaSummary` already owns the bucket → window mapping
- * (`disabled` skipped, fraction clamped, reset parsed, `unlimited` only when a
- * full bucket has no reset), so the CLI only adapts its snake_case envelope and
- * relabels the provenance.
+ * (`disabled` skipped, fraction validated, reset optional), so the CLI only adapts
+ * its snake_case envelope and relabels the provenance.
  */
 export function buildAgyCliUsage(raw: string, plan?: string): AgyCliUsage {
   const { groups, plan: envelopePlan } = extractAgyUsageGroups(raw);
@@ -320,7 +334,6 @@ export function buildAgyCliUsage(raw: string, plan?: string): AgyCliUsage {
         window ? { ...window, quotaSource: "agyUsage" as const } : window,
       ])
     ) as typeof group.windows,
-    models: [],
   }));
   const quotas = Object.fromEntries(
     Object.entries(summary.quotas).map(([key, quota]) => [
@@ -331,6 +344,8 @@ export function buildAgyCliUsage(raw: string, plan?: string): AgyCliUsage {
 
   return {
     plan: currentPlan || "Unknown",
+    ...(envelopePlan && { reportedPlan: envelopePlan.trim() }),
+    ...(!mappedGroups.length && { message: "agy: the CLI reported no usable quota windows." }),
     quotaGroups: mappedGroups,
     quotas,
     quotaSource: "agyUsage",
@@ -390,10 +405,6 @@ function backoffDelay(entry: Backoff): number {
   return Math.min(max, base * 2 ** Math.max(0, entry.failures - 1));
 }
 
-function backoffKey(binary: string, home: string | null): string {
-  return `${binary}\0${home ?? ""}`;
-}
-
 function isBackedOff(key: string, now: number): boolean {
   const entry = backoffs.get(key);
   return Boolean(entry && now < entry.nextAttemptAt);
@@ -422,6 +433,7 @@ const inflight = new Map<string, Promise<AgyCliUsage>>();
 
 export type AgyCliConnection = {
   id?: string;
+  connectionId?: string;
   provider?: string;
   providerSpecificData?: unknown;
 };
@@ -437,23 +449,79 @@ function cliUsageUnavailable(plan: string | undefined, message: string): AgyCliU
   };
 }
 
-/** One `agy usage` read; a failure arms the backoff for this binary + home. */
+/** One `agy usage` read; a failure only delays retries on this account and route. */
 async function readUsageOnce(
   binary: string,
-  home: string | null,
+  key: string,
   plan: string | undefined,
   options: ReadAgyUsageOptions,
   now: number
 ): Promise<AgyCliUsage> {
-  const key = backoffKey(binary, home);
   try {
-    const usage = await readAgyUsage(binary, { ...options, home });
-    backoffs.delete(key);
+    const usage = await readAgyUsage(binary, options);
+    if (usage.message) noteFailure(key, usage.message, now);
+    else backoffs.delete(key);
     return { ...usage, plan: usage.plan === "Unknown" && plan ? plan : usage.plan };
   } catch (error) {
     noteFailure(key, error, now);
-    return cliUsageUnavailable(plan, error instanceof Error ? error.message : String(error));
+    // CLI stderr can include the full proxy URL, even alongside a real login error.
+    const raw = error instanceof Error ? error.message : String(error);
+    const message = raw.replace(/[a-z0-9+.-]{1,20}:\/\/\S+/gi, "");
+    const code = recordOf(error)?.code;
+    const detail = typeof code === "string" ? `${code} ${message}` : message;
+    const proxyFailure =
+      /\b(?:proxyconnect|proxy authentication|407|PROXY_UNREACHABLE|PROXY_FAMILY_UNAVAILABLE)\b/i.test(
+        detail
+      );
+    const signedOut =
+      /\b(?:not signed in|signed out|not logged in|login required|sign[- ]in required|please sign in|unauthenticated)\b/i.test(
+        message
+      );
+    if (!proxyFailure && signedOut) {
+      return {
+        ...cliUsageUnavailable(plan, "agy: this account is not signed in."),
+        signInRequired: true,
+      };
+    }
+    const proxied = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"].some(
+      (name) => options.env?.[name] || options.env?.[name.toLowerCase()]
+    );
+    const transportFailure =
+      /\b(?:dial|connect|connection|network|timed out|timeout|deadline exceeded|unreachable|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|EAI_AGAIN|TLS|EOF)\b/i.test(
+        detail
+      );
+    if (proxyFailure || /\bproxy\b/i.test(detail) || (proxied && transportFailure)) {
+      const { ASSIGNED_PROXY_UNAVAILABLE } = await import("../../utils/assignedConnectionProxy.ts");
+      return {
+        ...cliUsageUnavailable(plan, ASSIGNED_PROXY_UNAVAILABLE.error),
+        proxyUnavailable: true,
+      };
+    }
+    return cliUsageUnavailable(plan, safeUsageError(error));
   }
+}
+
+function safeUsageError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return raw.includes("://") ? "agy: the usage command failed." : sanitizeErrorMessage(error);
+}
+
+function usagePlan(settings: JsonRecord): string | undefined {
+  const explicitTier = [settings.agyTier, settings.agyPlanType, settings.plan]
+    .find(
+      (value): value is string =>
+        typeof value === "string" && !!value.trim() && !/^unknown$/i.test(value.trim())
+    )
+    ?.trim();
+  // OAuth-signed rows carry the raw tier (`g1-pro-tier`); the chip should read a
+  // plan name instead of Unknown even when the CLI envelope omits one.
+  const rawPlan =
+    explicitTier ||
+    (typeof settings.tier === "string" && settings.tier
+      ? settings.tier.replace(/-tier$/, "").replace(/-/g, " ")
+      : undefined);
+  // `g1-pro-tier` is the plan id; the badge reads better with the product name.
+  return rawPlan?.replace(/^g1 /, "Google AI ");
 }
 
 /**
@@ -473,35 +541,43 @@ export async function getAgyCliUsage(
     connection.provider?.toLowerCase() === "agy-acp" &&
     (!usableHome || requiresAgySignIn(connection))
   ) {
-    return cliUsageUnavailable(undefined, AGY_SIGN_IN_REQUIRED);
+    return { ...cliUsageUnavailable(undefined, AGY_SIGN_IN_REQUIRED), signInRequired: true };
   }
-  const explicitTier = typeof settings.agyTier === "string" ? settings.agyTier.trim() : undefined;
-  // OAuth-signed rows carry the raw tier (`g1-pro-tier`); the chip should read a
-  // plan name instead of Unknown even when the CLI envelope omits one.
-  const rawPlan =
-    explicitTier ||
-    (typeof settings.tier === "string" && settings.tier
-      ? settings.tier.replace(/-tier$/, "").replace(/-/g, " ")
-      : undefined);
-  // `g1-pro-tier` is the plan id; the badge reads better with the product name.
-  const plan = rawPlan?.replace(/^g1 /, "Google AI ");
+  const plan = usagePlan(settings);
   if (!usableHome) {
     return cliUsageUnavailable(plan, "agy: this connection has no valid account home.");
   }
-  const home = agyHomeOf(connection, options.env ?? process.env);
-  const binary = options.binary ?? findAgyBinary(options.env ?? process.env, home ?? os.homedir());
-  if (!binary) return cliUsageUnavailable(plan, missingAgyUsageMessage(home));
-  return readCoalescedAgyUsage(binary, home, plan, options);
+  const parent = options.env ?? process.env;
+  const home = agyHomeOf(connection, parent);
+  const id = connection.id || connection.connectionId;
+  let extraEnv: Record<string, string>;
+  try {
+    extraEnv = await connectionProxyEnv(id, options.proxyDecision, "account");
+  } catch (error) {
+    return { ...cliUsageUnavailable(plan, sanitizeErrorMessage(error)), proxyUnavailable: true };
+  }
+  try {
+    const binary = options.binary ?? (await ensureAgyBinary(parent));
+    if (!binary) return cliUsageUnavailable(plan, missingAgyUsageMessage(null));
+    const key = JSON.stringify([binary, home, id, agyProxyFingerprint(extraEnv, parent)]);
+    return await readCoalescedAgyUsage(binary, key, plan, {
+      ...options,
+      home,
+      env: { ...parent, ...extraEnv },
+    });
+  } catch (error) {
+    return cliUsageUnavailable(plan, sanitizeErrorMessage(error));
+  }
 }
 
 async function readCoalescedAgyUsage(
   binary: string,
-  home: string | null,
+  key: string,
   plan: string | undefined,
   options: ReadAgyUsageOptions
 ): Promise<AgyCliUsage> {
   const now = options.now?.() ?? Date.now();
-  const key = backoffKey(binary, home);
+  if (options.forceRefresh) backoffs.delete(key);
   if (isBackedOff(key, now)) {
     return cliUsageUnavailable(
       plan,
@@ -512,7 +588,7 @@ async function readCoalescedAgyUsage(
   const pending = options.run ? null : inflight.get(key);
   if (pending) return pending;
 
-  const reading = readUsageOnce(binary, home, plan, options, now);
+  const reading = readUsageOnce(binary, key, plan, options, now);
 
   if (!options.run) {
     inflight.set(key, reading);

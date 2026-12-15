@@ -1,6 +1,11 @@
 import { hasUnsafeModelIdSyntax } from "../utils/modelIdSafety.ts";
 import { PROVIDER_ID_TO_ALIAS, PROVIDER_MODELS } from "../config/providerModels.ts";
-import { GPT_6_2_MODEL_IDS, splitGpt62ReasoningSelector } from "../config/gpt62Models.ts";
+import { getRegistryEntry } from "../config/providerRegistry.ts";
+import {
+  GPT_6_2_MODEL_IDS,
+  GPT_6_3_ASTRA,
+  splitCodexGptReasoningSelector,
+} from "../config/gpt62Models.ts";
 import { ALIAS_TO_PROVIDER_ID, resolveProviderAlias } from "./providerAlias.ts";
 import { resolveWildcardAlias } from "./wildcardRouter.ts";
 import { getRegisteredProviderEffortBaseModelId } from "../utils/registeredEffortVariants.ts";
@@ -99,6 +104,7 @@ export function isKnownCatalogModelId(modelId: string | null | undefined): boole
 export const CODEX_NATIVE_UNPREFIXED_MODELS = new Set([
   "codex-auto-review",
   ...GPT_6_2_MODEL_IDS,
+  GPT_6_3_ASTRA,
   "gpt-6-astra",
   "gpt-6-astra-ultra",
   "gpt-6-astra-max",
@@ -284,7 +290,9 @@ function normalizeProviderScopedModelId(provider: string | null, modelId: string
 }
 
 function getInferredProvidersForModel(modelId: string, dynamicProviders: string[] = []) {
-  return Array.from(new Set([...(MODEL_TO_PROVIDERS.get(modelId) || []), ...dynamicProviders]));
+  return Array.from(
+    new Set([...(MODEL_TO_PROVIDERS.get(modelId) || []), ...dynamicProviders])
+  ).filter((provider) => !getRegistryEntry(provider)?.manualRoutingOnly);
 }
 
 /** Claude Code's hyphenated version (claude-opus-5-5) in the dotted form other catalogs use (claude-opus-5.5). */
@@ -293,10 +301,15 @@ function dottedClaudeVersionId(modelId: string): string | null {
   return match ? `${match[1]}.${match[2]}` : null;
 }
 
+/** The provider of the company that makes the Claude models. */
+const CLAUDE_MAKER_PROVIDER = "anthropic";
+
 /**
  * KEA-9951: a bare hyphenated Claude id with no active static candidate resolves to the one
- * active connection that serves the same model under its dotted id. Zero or several such
- * connections return null, so the caller keeps the "ambiguous" answer.
+ * active connection that serves the same model under its dotted id. When several active
+ * connections serve it, the model maker's own provider keeps it, so connecting another
+ * provider does not take a request away from the one that served it alone. Several servers
+ * without the maker, or none, return null, so the caller keeps the "ambiguous" answer.
  */
 async function resolveSingleActiveDottedClaudeModel(
   modelId: string,
@@ -313,7 +326,9 @@ async function resolveSingleActiveDottedClaudeModel(
       .map((p) => resolveProviderAlias(p))
       .filter((p): p is string => typeof p === "string" && activeProviders.has(p))
   );
-  return active.size === 1 ? { provider: [...active][0], model: dotted } : null;
+  if (active.size === 1) return { provider: [...active][0], model: dotted };
+  if (active.has(CLAUDE_MAKER_PROVIDER)) return { provider: CLAUDE_MAKER_PROVIDER, model: dotted };
+  return null;
 }
 
 function isProviderConnectionActive(connection: ProviderConnectionLike) {
@@ -663,7 +678,7 @@ function parseAliasTarget(target: string): ResolvedModelTarget | null {
 }
 
 async function resolveModelByProviderInference(modelId: string, extendedContext: boolean) {
-  const inferenceModelId = splitGpt62ReasoningSelector(modelId)?.baseModel ?? modelId;
+  const inferenceModelId = splitCodexGptReasoningSelector(modelId)?.baseModel ?? modelId;
   const [activeProviders, activeSyncedProviders, preferClaudeCodeForUnprefixedClaudeModels] =
     await Promise.all([
       getActiveProviderSet(),
@@ -682,10 +697,9 @@ async function resolveModelByProviderInference(modelId: string, extendedContext:
   // connection at all — there is no alternative to preempt, and "no codex credentials"
   // is the honest error. With codex active the preference still beats OpenAI, and an
   // explicit `openai/…` prefix remains the per-request override either way.
+  const candidateProviders = getInferredProvidersForModel(inferenceModelId, activeSyncedProviders);
   if (CODEX_NATIVE_UNPREFIXED_MODELS.has(inferenceModelId)) {
-    const codexNativeAlternatives = (MODEL_TO_PROVIDERS.get(inferenceModelId) || []).filter(
-      (p) => p !== "codex"
-    );
+    const codexNativeAlternatives = candidateProviders.filter((p) => p !== "codex");
     if (codexNativeAlternatives.length === 0 || activeProviders?.has("codex")) {
       return {
         provider: "codex",
@@ -708,7 +722,6 @@ async function resolveModelByProviderInference(modelId: string, extendedContext:
     }
   }
 
-  const candidateProviders = getInferredProvidersForModel(inferenceModelId, activeSyncedProviders);
   const { providers, excludedProviders } = await reconcileInferredProvidersWithActiveCatalog(
     candidateProviders,
     inferenceModelId
@@ -786,24 +799,22 @@ async function resolveModelByProviderInference(modelId: string, extendedContext:
     };
   }
 
-  // Canonicalize candidates (deduplicate alias providers pointing to the same provider ID).
-  // agy-acp is a distinct provider that serves the same family catalog, so it counts as
-  // antigravity for the ambiguity answer but stays its own id when it is the active one.
-  const canonicalCandidateId = (p: string) => {
-    const resolved = resolveProviderAlias(p);
-    return resolved === "agy-acp" ? "antigravity" : resolved;
-  };
-  const AGY_FAMILY_RANK: Record<string, number> = { antigravity: 0, agy: 1, "agy-acp": 2 };
-  const canonicalCandidates = Array.from(
-    new Set(candidatesToUse.map(canonicalCandidateId).filter((p): p is string => p !== null))
+  // Canonicalize candidates (deduplicate alias providers pointing to the same provider ID)
+  const eligible = new Set(
+    candidatesToUse.map((p) => resolveProviderAlias(p)).filter((p): p is string => p !== null)
   );
+
+  // An inactive alternate transport must not turn an otherwise unambiguous
+  // bare model into a tie. Keep active transports in registry order for failover.
+  const canonicalCandidates = [...eligible].filter((provider) => {
+    const sibling = getRegistryEntry(provider)?.inactiveCatalogSibling;
+    return !sibling || !eligible.has(sibling) || activeProviders?.has(provider);
+  });
 
   // Filter candidates by active connections configured in the database
   let activeCandidates: string[] = [];
   if (activeProviders && activeProviders.size > 0) {
-    activeCandidates = Array.from(new Set(candidatesToUse.map((p) => resolveProviderAlias(p) ?? p)))
-      .filter((p) => activeProviders.has(p))
-      .sort((a, b) => (AGY_FAMILY_RANK[a] ?? 9) - (AGY_FAMILY_RANK[b] ?? 9));
+    activeCandidates = canonicalCandidates.filter((p) => activeProviders.has(p));
   }
 
   // An authoritative active live catalog excluded at least one static

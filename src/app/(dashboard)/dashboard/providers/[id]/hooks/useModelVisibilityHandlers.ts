@@ -35,6 +35,7 @@ import {
 } from "../providerPageHelpers";
 import type { NotificationStore } from "@/store/notificationStore";
 import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
+import { notifyVisionChange } from "./useModelVisionOverrides";
 
 type NotifyStore = NotificationStore;
 
@@ -313,6 +314,7 @@ export function useModelVisibilityHandlers({
         )
       );
       if (responses.every((res) => res.ok)) {
+        for (const target of targetProviders) notifyVisionChange(target, null);
         // Also delete all aliases that belong to this provider
         await Promise.all(
           providerAliasEntries.map(([alias]) =>

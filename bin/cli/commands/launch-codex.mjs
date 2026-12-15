@@ -2,7 +2,7 @@ import { t } from "../i18n.mjs";
 import { contextCredentialFor, resolveActiveContext } from "../contexts.mjs";
 import { quoteShellArgs } from "../utils/winShellArgs.mjs";
 import { buildSafeCliLaunchEnv } from "../launch-env.mjs";
-import { executeLegacyLaunch, legacyDeprecationNote, legacyProbeWindowsBinary } from "./launch.mjs";
+import { executeLegacyLaunch, legacyDeprecationNote, resolveLegacySpawn } from "./launch.mjs";
 
 /** OpenAI/Codex env keys stripped from the child so a stale OpenAI key/base-url
  *  in the shell can't shadow the omniroute provider (defense-in-depth). Mirrors
@@ -33,16 +33,10 @@ const NO_AUTH_SENTINEL = "omniroute-no-auth";
 /**
  * @param {NodeJS.Platform|string} platform
  * @param {{ probe?: (command: string) => Promise<string|null> }} [opts]  injectable probe for tests
- * @returns {Promise<{ command: string, shell: true|undefined }>}
+ * @returns {Promise<{ command: string, shell: true|undefined, argsPrefix?: string[] }>}
  */
 export async function resolveCodexSpawn(platform, opts = {}) {
-  if (platform !== "win32") return { command: "codex", shell: undefined };
-  const probe = opts.probe ?? legacyProbeWindowsBinary;
-  const located = await probe("codex");
-  if (located && /\.exe$/i.test(located)) {
-    return { command: located, shell: undefined };
-  }
-  return { command: "codex.cmd", shell: true };
+  return resolveLegacySpawn("codex", platform, opts);
 }
 
 /**
@@ -193,7 +187,11 @@ export async function runLaunchCodexCommand(opts = {}, codexArgs = []) {
   const extraArgs = [...providerArgs, ...profileArgs, ...codexArgs];
   const env = buildCodexEnv(process.env, authToken, opts);
 
-  const { command: codexLaunch, shell: shellValue } = await resolveCodexSpawn(process.platform);
+  const {
+    command: codexLaunch,
+    shell: shellValue,
+    argsPrefix = [],
+  } = await resolveCodexSpawn(process.platform);
 
   // Env and argv deliberately stay on this legacy builder path (buildCodexEnv /
   // buildCodexProviderArgs): tests pin them and they differ from the codex adapter plan
@@ -203,7 +201,7 @@ export async function runLaunchCodexCommand(opts = {}, codexArgs = []) {
     command: codexLaunch,
     shell: shellValue,
     // The core executor applies quoteShellArgsForSpawn itself, so pass raw argv.
-    args: extraArgs,
+    args: [...argsPrefix, ...extraArgs],
     env,
     notFoundMessage:
       "The 'codex' CLI was not found in PATH. Install with:\n  npm install -g @openai/codex",

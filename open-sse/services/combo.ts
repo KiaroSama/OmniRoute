@@ -44,6 +44,7 @@ import { getHiddenChatModels } from "../../src/lib/hiddenChatModels";
 import { evaluateQuotaCutoff, getQuotaFetcher, type QuotaInfo } from "./quotaPreflight.ts";
 import { resolveProviderId } from "../../src/shared/constants/providers.ts";
 import { getQuotaFetchScope } from "./antigravityQuotaFamily.ts";
+import { quotaForScoring } from "./genericQuotaFetcher.ts";
 import { getCircuitBreaker } from "../../src/shared/utils/circuitBreaker";
 import { parseModel } from "./model.ts";
 import { rejectRetiredAutoComboCandidates } from "./modelLifecycle.ts";
@@ -393,7 +394,8 @@ export async function buildAutoCandidates(
   sessionId: string | null | undefined = null,
   resetWindowConfig: ResetWindowConfig = resolveAutoResetWindowConfig(null),
   resilienceSettings: ResilienceSettings | null = null,
-  apiKeyAllowedConnections: string[] | null = null
+  apiKeyAllowedConnections: string[] | null = null,
+  occupancySessionKey?: string | null
 ): Promise<AutoProviderCandidate[]> {
   const hiddenModelsMap = getHiddenModelsByProvider();
   const metrics = getComboMetrics(comboName);
@@ -563,7 +565,9 @@ export async function buildAutoCandidates(
       const connection = target.connectionId ? connectionById.get(target.connectionId) : undefined;
       const authType = typeof connection?.authType === "string" ? connection.authType : null;
       const sessionAvailability =
-        authType === "oauth" ? getOAuthSessionAvailability(target.connectionId, sessionId) : 1;
+        authType === "oauth"
+          ? getOAuthSessionAvailability(target.connectionId, occupancySessionKey ?? sessionId)
+          : 1;
       // Gate the terminal-status cutoff behind the same opt-in as the quota-percent
       // cutoff (#4483): when quota cutoff is disabled, a connection in a terminal
       // testStatus must still fall through to normal connection-cooldown / model-lockout
@@ -608,7 +612,11 @@ export async function buildAutoCandidates(
             })
           );
         }
-        const quota = await quotaPromises.get(quotaKey)!;
+        const quota = quotaForScoring(
+          await quotaPromises.get(quotaKey)!,
+          provider,
+          target.modelStr
+        );
         resetWindowAffinity = calculateAutoResetWindowAffinity(quota, resetWindowConfig);
         if (!quotaCutoffBlocked) {
           const remaining = quotaRemainingPercentFromQuota(quota, {
@@ -1329,7 +1337,7 @@ async function handleComboChatInner({
     targetResolution.quotaShareRelease?.();
     return errorResponseWithComboDiagnostics(
       404,
-      "Combo has no executable targets",
+      "This model has no executable targets",
       {
         poolSize: 0,
         attempted: 0,

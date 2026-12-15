@@ -54,6 +54,14 @@ import { isRuntimeRetiredProviderId } from "@/shared/constants/providerRetiremen
 import { applyCodexChildCooldownClearOnUpdate } from "./providers/codexAccountState";
 import { sameQwenworkEnterpriseIdentity } from "@/lib/providers/qwenworkIdentity";
 import { sameM365Account } from "@/lib/providers/m365Identity";
+import {
+  notifyOnExpiredTransition,
+  type ConnectionAuthFailureContext,
+} from "@/lib/webhooks/connectionAuthFailed";
+import {
+  googleAiUltraSignInUpdate,
+  matchGoogleAiUltraAccount,
+} from "@/lib/oauth/providers/googleAiUltra";
 
 import {
   withNullableMaxConcurrent,
@@ -532,6 +540,19 @@ export async function createProviderConnection(data: JsonRecord) {
 
   if (data.authType === "oauth" && data.provider === "chatgpt") {
     existing = findChatGptConnectionByRegistration(providerSpecificData);
+  } else if (data.authType === "oauth" && data.provider === "google-ai-ultra-hermes") {
+    const rows = db
+      .prepare("SELECT * FROM provider_connections WHERE provider = ? AND auth_type = 'oauth'")
+      .all(data.provider) as JsonRecord[];
+    existing =
+      matchGoogleAiUltraAccount(
+        rows.map((row) => ({
+          row,
+          email: row.email,
+          providerSpecificData: parseProviderSpecificData(row.provider_specific_data),
+        })),
+        data
+      )?.row ?? null;
   } else if (data.authType === "oauth" && data.provider === "copilot-m365-web") {
     const candidates = db
       .prepare("SELECT * FROM provider_connections WHERE provider = ? AND auth_type = 'oauth'")
@@ -701,6 +722,9 @@ export async function createProviderConnection(data: JsonRecord) {
     const rawExisting = toRecord(rowToCamel(existing));
     const decryptedExisting = decryptConnectionFields({ ...rawExisting });
     const merged: JsonRecord = { ...decryptedExisting, ...data, updatedAt: now };
+    if (data.provider === "google-ai-ultra-hermes" && data.authType === "oauth") {
+      Object.assign(merged, googleAiUltraSignInUpdate(decryptedExisting, data));
+    }
     merged.providerSpecificData = normalizeConnectionProviderSpecificData(
       toStringOrNull(merged.provider),
       merged.providerSpecificData,
@@ -1057,6 +1081,8 @@ export type ProviderConnectionUpdateOpts = UpdateOpts & {
   mediaServiceChange?: MediaServiceChange;
   /** #16190: this isActive:false write is the permanent-ban auto-disable (never retested). */
   permanentBan?: boolean;
+  /** Stage/status of the auth failure behind a write that may park the account as expired. */
+  authFailure?: ConnectionAuthFailureContext;
   expectedCodexFence?: CodexConnectionFence;
   /**
    * Apply the write only while providerSpecificData still holds this exact
@@ -1203,11 +1229,12 @@ export async function updateProviderConnection(
     _updateConnectionRow(db, id, encryptConnectionFields({ ...merged }));
     resetChangedAgyHome(id, existingCamel, merged);
     const committedFence = opts?.onCodexFenceCommitted ? readCodexConnectionFence(id) : null;
-    return { existing, merged, committedFence };
+    return { existing, existingCamel, merged, committedFence };
   })();
   if (!applied) return null;
-  const { existing, merged, committedFence } = applied;
+  const { existing, existingCamel, merged, committedFence } = applied;
   if (committedFence) opts?.onCodexFenceCommitted?.(committedFence);
+  notifyOnExpiredTransition(existingCamel, merged, data, opts?.authFailure);
   backupDbFile("pre-write");
   invalidateConnectionUpdate(id, data, opts);
   bumpProxyConfigGeneration();

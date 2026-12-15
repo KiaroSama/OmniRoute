@@ -78,6 +78,62 @@ test("runWithCapture captures the actual JSON provider fetch body", async () => 
   }
 });
 
+test("Hermes sends signed history but captures only the model and effective effort", async () => {
+  const { GoogleAiUltraExecutor } = await import("../../open-sse/executors/googleAiUltra.ts");
+  const originalFetch = globalThis.fetch;
+  const executor = new GoogleAiUltraExecutor();
+  const signature = `R${Buffer.from([0x12, 0x02, 0x0a, 0x00]).toString("base64")}`;
+  const model = "gemini-4-carbon";
+  const metadata = { model, generation_config: { thinking_level: "high" } };
+  const prepared: ProviderRequestPrepared[] = [];
+  const sent: string[] = [];
+  globalThis.fetch = async (_url, init) => {
+    sent.push(String(init?.body));
+    return Response.json({ status: "completed", steps: [] });
+  };
+  try {
+    for (const stream of [false, true]) {
+      const result = await runWithCapture(
+        { capture: (request) => void prepared.push(request), body: (fallback) => fallback },
+        () =>
+          executor.execute({
+            model,
+            stream,
+            credentials: { accessToken: "fixture" },
+            body: {
+              reasoning_effort: "max",
+              messages: [
+                { role: "system", content: "private instruction" },
+                {
+                  role: "assistant",
+                  content: "previous answer",
+                  extra_content: { google: { thought_signature: signature } },
+                },
+                { role: "user", content: "private follow-up" },
+              ],
+            },
+          })
+      );
+      assert.ok(!(result instanceof Response));
+      assert.deepEqual(result.transformedBody, metadata);
+      await result.response.body?.cancel();
+    }
+    assert.equal(sent.length, 2);
+    for (const wire of sent) {
+      assert.ok(wire.includes(signature));
+      assert.ok(wire.includes("private follow-up"));
+    }
+    assert.equal(prepared.length, 2);
+    for (const request of prepared) {
+      assert.deepEqual(request.headers, {});
+      assert.deepEqual(request.body, metadata);
+      assert.equal(request.bodyString, JSON.stringify(metadata));
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("runWithCapture ignores auth fetch bodies in the same executor scope", async () => {
   const originalFetch = globalThis.fetch;
   const prepared: ProviderRequestPrepared[] = [];

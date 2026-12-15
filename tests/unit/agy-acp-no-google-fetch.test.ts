@@ -301,6 +301,8 @@ test("ACP health with a broken CLI reports the failure instead of falling back t
       });
       assert.ok(health);
       assert.equal(health.valid, false, "an unreadable account is never presented as healthy");
+      assert.equal(health.skipped, true);
+      assert.equal(health.diagnosis.type, "runtime_error");
       assert.ok(health.error, "the operator gets the reason");
       assert.deepEqual(calls, [], "the HTTP surface is not the fallback");
     });

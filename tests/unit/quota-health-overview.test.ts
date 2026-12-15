@@ -7,6 +7,10 @@ import {
 } from "./quota-overview-projection-fixtures.ts";
 import { availability, decision } from "./quota-availability-fixtures.ts";
 import {
+  displayAccount,
+  displayPool,
+} from "../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/availabilityDisplay.ts";
+import {
   buildHealthAccount as buildServerHealthAccount,
   buildHealthGroups,
   normalizeHealthWindow,
@@ -83,6 +87,74 @@ const verdictEvidence = (usable: boolean | null = true): AvailabilityEvidence =>
 });
 const serverProject = (e: AvailabilityEvidence, c: HealthConnection = connection) =>
   buildServerHealthAccount(c, data(), {}, now, e);
+
+for (const provider of ["antigravity", "agy", "agy-acp", "google-ai-ultra-hermes"]) {
+  test(`${provider} overview reports only measured, current percentages`, () => {
+    const c = { ...connection, provider };
+    for (const raw of [
+      { remainingPercentage: 0, fractionReported: false },
+      { quotaSource: "localUsageHistory", remainingPercentage: 14 },
+      { remainingPercentage: 102 },
+      { unlimited: true },
+      { remainingPercentage: 99, retainedUntil: now },
+      { remainingPercentage: 100, resetAt: fetchedAt },
+    ]) {
+      const account = buildServerHealthAccount(
+        c,
+        {
+          raw: { fetchedAt, quotas: { session: raw, weekly: { remainingPercentage: 80 } } },
+        },
+        {},
+        now,
+        verdictEvidence()
+      );
+      assert.equal(account.status, "ok");
+      assert.equal(displayAccount(account, now).remainingPct, null);
+      if (raw.resetAt) assert.ok(account.reasons.some((r) => r.type === "awaitingSync"));
+    }
+    const measured = buildServerHealthAccount(
+      c,
+      {
+        raw: {
+          quotas: {
+            zero: { remainingPercentage: 0 },
+            fractional: { remainingFraction: 0.125 },
+            legacy: { unlimited: true, remainingPercentage: 0.25 },
+          },
+        },
+      },
+      {},
+      now,
+      verdictEvidence(false)
+    );
+    assert.deepEqual(
+      measured.cells.map((cell) => cell.percent),
+      [0, 12.5, 0.25]
+    );
+    assert.equal(measured.status, "critical");
+  });
+}
+
+test("an expired group cannot mask a fresh flat window or borrow a sibling pool", () => {
+  const account = buildServerHealthAccount(
+    { ...connection, provider: "agy-acp" },
+    {
+      quotas: [quota("gemini-4-carbon", 0, { modelKey: "gemini-4-carbon" })],
+      raw: {
+        quotas: { gemini_weekly: { remainingPercentage: 12.5 } },
+        quotaGroups: [
+          { id: "gemini", windows: { weekly: { remainingPercentage: 0, retainedUntil: now } } },
+          { id: "gemini_4_argon", windows: { weekly: { remainingPercentage: 80 } } },
+        ],
+      },
+    },
+    {},
+    now,
+    verdictEvidence()
+  );
+  assert.equal(displayPool(account, "gemini", now).remainingPct, 12.5);
+  assert.equal(displayPool(account, "gemini_4_argon", now).remainingPct, 0);
+});
 
 test("missing availability verdict warns and shows only quota meters", () => {
   const account = serverProject({ observedAt: fetchedAt, cooldown: evidence.cooldown });

@@ -54,11 +54,6 @@
       "count": 1
     }
   },
-  "open-sse/executors/claude-web.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
   "open-sse/executors/cliproxyapi.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 1
@@ -321,11 +316,6 @@
       "count": 1
     }
   },
-  "open-sse/services/antigravityQuotaFamily.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
   "open-sse/services/autoCombo/chaosEngine.ts": {
     "@typescript-eslint/no-unused-vars": {
       "count": 2
@@ -348,7 +338,7 @@
   },
   "open-sse/services/batchProcessor.ts": {
     "@typescript-eslint/no-explicit-any": {
-      "count": 17
+      "count": 14
     },
     "no-restricted-syntax": {
       "count": 1
@@ -1333,11 +1323,6 @@
       "count": 1
     }
   },
-  "src/lib/services/ServiceSupervisor.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
   "src/lib/skills/a2a.ts": {
     "@typescript-eslint/no-unused-vars": {
       "count": 2
@@ -2058,11 +2043,6 @@
   "tests/unit/antigravity-discovery-bootstrap.test.ts": {
     "@typescript-eslint/no-unused-vars": {
       "count": 2
-    }
-  },
-  "tests/unit/antigravity-local-usage-fallback-3821.test.ts": {
-    "@typescript-eslint/no-explicit-any": {
-      "count": 4
     }
   },
   "tests/unit/antigravity-model-aliases.test.ts": {
@@ -3985,9 +3965,6 @@
   "tests/unit/proxy-registry.test.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 54
-    },
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
     }
   },
   "tests/unit/proxy-resolution-status-filter.test.ts": {

@@ -1,6 +1,8 @@
 export const PROVIDER_LABEL: Record<string, string> = {
   chatgpt: "ChatGPT",
   antigravity: "Antigravity",
+  agy: "Antigravity CLI",
+  "agy-acp": "Antigravity ACP",
   github: "GitHub Copilot",
   kiro: "Kiro AI",
   "amazon-q": "Amazon Q",
@@ -28,6 +30,8 @@ export const PROVIDER_LABEL: Record<string, string> = {
 
 export const PROVIDER_ORDER: Record<string, number> = {
   antigravity: 1,
+  agy: 2,
+  "agy-acp": 2,
   github: 3,
   codex: 4,
   claude: 5,
@@ -55,6 +59,7 @@ export const TIER_FILTERS = [
   { key: "business", labelKey: "tierBusiness" },
   { key: "ultra", labelKey: "tierUltra" },
   { key: "pro", labelKey: "tierPro" },
+  { key: "trial", labelKey: "tierTrial" },
   { key: "plus", labelKey: "tierPlus" },
   { key: "lite", labelKey: "tierLite" },
   { key: "free", labelKey: "tierFree" },

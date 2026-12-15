@@ -30,7 +30,7 @@
     "electron-updater": "^6.8.11"
   },
   "devDependencies": {
-    "electron": "^45.2.2",
+    "electron": "^45.7.0",
     "electron-builder": "^26.18.0"
   },
   "overrides": {
@@ -77,6 +77,9 @@
       "lib/localServerStartup.js",
       "lib/windowClosePolicy.js",
       "lib/storeEdition.js",
+      "lib/idleActivity.js",
+      "lib/idleInstall.js",
+      "lib/idleProbes.js",
       "assets/remoteServerPrompt.html",
       "package.json",
       "node_modules/**/*"
@@ -87,7 +90,9 @@
         "to": "app",
         "filter": [
           "**/*",
-          "node_modules/**/*"
+          "node_modules/**/*",
+          "!.env",
+          "!.env.*"
         ]
       },
       {

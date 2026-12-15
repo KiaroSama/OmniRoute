@@ -24,6 +24,18 @@ test("safety-net redirect keeps the combo target's connection pin and allow-list
   assert.doesNotMatch(redirect, /allowedConnectionIds:\s*null/);
 });
 
+test("fallback and redirect keep the caller's reasoning controls for the selected account", () => {
+  const fallback = block(
+    "const fallbackResponse = await runWithTransientBackendRetry(",
+    'source: "global-fallback"'
+  );
+  const redirect = block("Safety-net combo redirect", "isModelAvailable: async () => true");
+  for (const name of ["reasoningIntent", "reasoningDecision", "reasoningRequestTags"]) {
+    assert.ok(fallback.includes(name), name);
+    assert.ok(redirect.includes(`${name}: runtimeOptions.${name}`), name);
+  }
+});
+
 test("a throwing connection reasoning rule releases the OAuth session slot", () => {
   const stage = block("await applyConnectionReasoningRule({", "if (connectionRouting.response)");
   assert.match(stage, /releaseOAuthSession\(\)/);

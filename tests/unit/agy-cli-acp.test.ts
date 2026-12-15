@@ -624,7 +624,10 @@ test("agy's retry banners never reach the caller, and the turn goes on", async (
 test("a client tool permission is allowed once when it names a declared tool", async () => {
   const tools = [{ name: "read_file", description: "read", inputSchema: { type: "object" } }];
   await withTransport("permission-tool", async ({ run, log }) => {
-    const result = await run({ tools });
+    const result = await run({
+      tools,
+      onToolCall: () => ({ content: [{ type: "text", text: "ok" }] }),
+    });
     assert.equal(result.text, "read_file ran");
     const permission = log().find((entry) => entry.event === "permission");
     assert.deepEqual(permission?.outcome, {
@@ -713,6 +716,42 @@ function setTestEnv(t: TestContext, key: string, value: string): void {
   });
   process.env[key] = value;
 }
+
+test("an aborted handoff never publishes the pending client action", async () => {
+  const { Socket } = await import("node:net");
+  const { AgyAcpProcess } = await import("../../open-sse/services/agyCliAcp.ts");
+  await withTransport("slow", async ({ fake, log }) => {
+    const tools = [{ name: "list" }];
+    const worker = new AgyAcpProcess(
+      "cancel-batch",
+      {
+        agyPath: fake.path,
+        workDir: path.dirname(fake.path),
+        tools,
+      },
+      () => {}
+    );
+    const controller = new AbortController();
+    const socket = new Socket();
+    try {
+      const pending = worker.prompt({
+        parts: [{ type: "text", text: "list" }],
+        tools,
+        signal: controller.signal,
+      });
+      await waitForRequest(log, "session/prompt");
+      worker.acceptMcpCall({ name: "list", arguments: {} }, socket);
+      controller.abort();
+      const cancelled = await pending;
+      assert.equal(cancelled.stopReason, "cancelled");
+      assert.deepEqual(cancelled.toolCalls, []);
+      assert.equal(socket.destroyed, true);
+    } finally {
+      socket.destroy();
+      worker.dispose("end of cancellation test");
+    }
+  });
+});
 
 test("a timed-out turn cannot leak late text into the next prompt", async (t) => {
   setTestEnv(t, "AGY_BRIDGE_TURN_TIMEOUT_MS", "120");
@@ -1312,7 +1351,7 @@ test("an identical retry replays the request on a fresh worker", async () => {
   });
 });
 
-test("a thinking-only reply continues when it is resent as assistant text", async () => {
+test("a thought-only turn cannot be replayed as a delivered assistant answer", async () => {
   await withTransport("thinking-only", async ({ run, log }) => {
     const conversationId = "thinking-continuation";
     const first = antigravityBodyToMessages({
@@ -1329,8 +1368,8 @@ test("a thinking-only reply continues when it is resent as assistant text", asyn
         { role: "user", parts: [{ type: "text", text: "U2" }] },
       ],
     });
-    assert.deepEqual(promptsSent(log()), ["U1", "U2"]);
-    assert.equal(log().filter((entry) => entry.event === "argv").length, 1);
+    assert.match(promptsSent(log())[1], /<conversation_history>/);
+    assert.equal(log().filter((entry) => entry.event === "argv").length, 2);
   });
 });
 
@@ -1340,6 +1379,7 @@ test("a tool result continues after the delivered assistant text and call", asyn
     const user = { role: "user", parts: [{ text: "read the file" }] };
     const first = await run({
       conversationId,
+      tools: [{ name: "read_file" }],
       ...antigravityBodyToMessages({ request: { contents: [user] } }),
     });
     assert.equal(first.toolCalls.length, 1);
@@ -1360,13 +1400,12 @@ test("a tool result continues after the delivered assistant text and call", asyn
     ];
     const second = await run({
       conversationId,
+      tools: [{ name: "read_file" }],
       ...antigravityBodyToMessages({ request: { contents } }),
     });
-    assert.equal(second.text, "hello");
-    assert.equal(
-      promptsSent(log())[1],
-      '[tool result id=agy_call_0]\n{"content":"file data"}\n[end of tool result]'
-    );
+    assert.equal(second.text, "file data received");
+    assert.equal(promptsSent(log()).length, 1);
+    assert.equal(second.toolCalls.length, 0);
     assert.equal(log().filter((entry) => entry.event === "argv").length, 1);
   });
 });
@@ -1440,7 +1479,10 @@ test("an edit inside the live turn is a divergence, not a continuation", async (
 
 test("a tool agy runs is reported back as the client's tool call", async () => {
   await withTransport("permission-tool", async ({ run }) => {
-    const result = await run({ onToolCall: () => ({ content: "file body" }) });
+    const result = await run({
+      tools: [{ name: "read_file" }],
+      onToolCall: () => ({ content: "file body" }),
+    });
     assert.equal(result.toolCalls.length, 1, "the call agy ran is part of the result");
     assert.equal(result.toolCalls[0].name, "read_file", "agy's ide-tools prefix is stripped");
   });
@@ -1458,7 +1500,7 @@ test("a call the client is meant to run comes back as a tool call, not a bridge 
   // no handler here. Failing the call with -32603 makes agy report a broken
   // bridge and the caller never sees the call it asked for.
   await withTransport("handoff", async ({ run }) => {
-    const result = await run();
+    const result = await run({ tools: [{ name: "read_file" }] });
 
     assert.equal(result.toolCalls.length, 1, "the call is in the reply");
     assert.equal(result.toolCalls[0].name, "read_file", "under the client's own name");

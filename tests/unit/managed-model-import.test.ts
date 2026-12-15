@@ -451,6 +451,73 @@ test("a late import from a previous ACP home leaves the new catalog alone", asyn
   assert.deepEqual(await modelsDb.getCustomModels(providerId), []);
 });
 
+test("an ACP home change during vision adoption rolls back the whole import", async (t) => {
+  const { getModelCatalogCacheVersion } = await import("../../src/lib/db/readCache.ts");
+  const { cancelPendingPostSyncReconcile, getPendingPostSyncReconcileProviders } =
+    await import("../../src/lib/db/models/syncedAvailableModelPersistence.ts");
+  cancelPendingPostSyncReconcile();
+  t.after(cancelPendingPostSyncReconcile);
+  const providerId = "agy-acp";
+  const expectedAgyHome = "aaaaaaaa";
+  const connection = await providersDb.createProviderConnection({
+    provider: providerId,
+    name: "Vision adoption",
+    authType: "none",
+    providerSpecificData: { agyHome: expectedAgyHome, agyStorage: "file" },
+  });
+  const connectionId = String(connection.id);
+  const manual = { id: "gemini-4-neon-high", source: "manual", supportsVision: false };
+  const removed = { id: "old", source: "imported", isHidden: true };
+  await modelsDb.replaceCustomModels(providerId, [manual, removed]);
+  const before = await modelsDb.getCustomModels(providerId);
+  const version = getModelCatalogCacheVersion();
+  const sync = () =>
+    importManagedModels({
+      providerId,
+      connectionId,
+      expectedAgyHome,
+      mode: "sync",
+      fetchedModels: [
+        { id: manual.id, offeredByAccount: true, supportsVision: true, inputTokenLimit: 8192 },
+      ],
+    });
+  const db = core.getDbInstance();
+  // Change the home at the vision write, before the catalog's ownership check.
+  db.exec(`CREATE TEMP TRIGGER reconnect_during_adoption AFTER INSERT ON key_value
+    WHEN NEW.namespace = 'modelCompatOverrides' AND NEW.key = 'agy-acp'
+      AND EXISTS (SELECT 1 FROM json_each(NEW.value) AS entry
+                  WHERE json_extract(entry.value, '$.supportsVision') = 0)
+    BEGIN
+      UPDATE provider_connections
+      SET provider_specific_data = json_set(provider_specific_data, '$.agyHome', 'bbbbbbbb')
+      WHERE provider = 'agy-acp';
+    END;`);
+  try {
+    await assert.rejects(sync(), { status: 409 });
+  } finally {
+    db.exec("DROP TRIGGER reconnect_during_adoption");
+  }
+  assert.deepEqual(await modelsDb.getCustomModels(providerId), before);
+  assert.deepEqual(modelsDb.getModelCompatOverrides(providerId), []);
+  const saved = await modelsDb.getSyncedAvailableModelsForConnection(providerId, connectionId);
+  assert.deepEqual(saved, []);
+  assert.ok(!(await providersDb.getProviderConnectionById(connectionId))?.syncedModelsAt);
+  assert.equal(getModelCatalogCacheVersion(), version);
+  assert.ok(!getPendingPostSyncReconcileProviders().includes(providerId));
+
+  const { syncedAvailableModels } = await sync();
+  assert.equal(syncedAvailableModels[0]?.id, manual.id);
+  assert.ok(getPendingPostSyncReconcileProviders().includes(providerId));
+  assert.deepEqual(modelsDb.getModelCompatOverrides(providerId), [
+    { id: manual.id, supportsVision: false },
+    { id: removed.id, isHidden: true },
+  ]);
+  assert.ok(getModelCatalogCacheVersion() > version);
+  cancelPendingPostSyncReconcile();
+  await sync();
+  assert.ok(!getPendingPostSyncReconcileProviders().includes(providerId));
+});
+
 test("ACP import trusts the CLI list without treating the registry as an account offer", async () => {
   const { toDiscoveryModels } = await import("../../open-sse/services/agyCliModels.ts");
   const connection = await providersDb.createProviderConnection({
@@ -474,16 +541,64 @@ test("ACP import trusts the CLI list without treating the registry as an account
   );
 });
 
-test("ultra import prunes manual rows the Hermes catalog no longer lists", async () => {
+test("Hermes sync drops imported vision flags but keeps operator-owned rows", async () => {
+  const providerId = "google-ai-ultra-hermes";
+  const connection = await providersDb.createProviderConnection({
+    provider: providerId,
+    name: "Hermes vision",
+    authType: "oauth",
+    isActive: true,
+  });
+  const imported = { id: "gemini-4-carbon", source: "imported", supportsVision: false };
+  const manual = { ...imported, id: "gemini-4-hydrogen", source: "manual" };
+  const operator = { ...imported, id: "gemini-4-neon", endpointCapabilitySource: "operator" };
+  const edited = { ...operator, id: "gemini-3.5-flash-lite", supportsVision: true };
+  const rows = [imported, manual, operator, edited];
+  await modelsDb.replaceCustomModels(providerId, rows);
+  modelsDb.mergeModelCompatOverride(providerId, edited.id, { supportsVision: false });
+
+  await importManagedModels({
+    providerId,
+    connectionId: String(connection.id),
+    mode: "sync",
+    fetchedModels: rows.map(({ id }) => ({ id, name: id, supportsVision: true })),
+  });
+
+  assert.equal(modelsDb.getSyncedAvailableModelVision(providerId, imported.id), true);
+  assert.equal(modelsDb.getCustomModelVisionOverride(providerId, imported.id), null);
+  const compat = modelsDb.getModelCompatOverrides(providerId).find((row) => row.id === imported.id);
+  assert.equal(compat?.supportsVision, undefined);
+  for (const { id } of [manual, operator]) {
+    assert.equal(modelsDb.getCustomModelVisionOverride(providerId, id), false);
+  }
+  const { getResolvedModelCapabilities } = await import("../../src/lib/modelCapabilities.ts");
+  const target = { provider: providerId, model: edited.id };
+  assert.equal(getResolvedModelCapabilities(target).supportsVision, false);
+  const retained = (await modelsDb.getCustomModels(providerId)).find(
+    (row: { id: string }) => row.id === edited.id
+  );
+  assert.equal(retained?.endpointCapabilitySource, "operator");
+});
+
+test("Hermes import keeps manual models and overrides separate from the managed catalog", async () => {
   const connection = await providersDb.createProviderConnection({
     provider: "google-ai-ultra-hermes",
     name: "ultra-prune",
     authType: "oauth",
     isActive: true,
   });
+  const oldRows = [{ id: "legacy", name: "Legacy" }];
+  await modelsDb.replaceSyncedAvailableModelsForConnection(
+    "google-ai-ultra",
+    connection.id,
+    oldRows
+  );
+  await modelsDb.replaceSyncedAvailableModelsForConnection("google-ai-ultra", "other", oldRows);
   await modelsDb.replaceCustomModels("google-ai-ultra-hermes", [
-    { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", source: "manual", supportsVision: true },
-    { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", source: "manual", supportsVision: true },
+    { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", source: "manual" },
+    { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", source: "manual" },
+    { id: "gemini-4-carbon", name: "gemini-4-carbon", source: "imported" },
+    { id: "obsolete", name: "obsolete", source: "imported" },
   ]);
 
   await importManagedModels({
@@ -500,12 +615,24 @@ test("ultra import prunes manual rows the Hermes catalog no longer lists", async
     id: string;
     source?: string;
   }[];
-  const ids = stored.map((model) => model.id);
-  assert.ok(ids.includes("gemini-4-hydrogen"), "a catalog row survives");
-  assert.ok(!ids.includes("gemini-2.5-pro"), "a row the provider cannot serve is pruned");
+  assert.deepEqual(
+    stored.map(({ id, source }) => [id, source]),
+    [
+      ["gemini-2.5-pro", "manual"],
+      ["gemini-4-hydrogen", "manual"],
+    ]
+  );
+  const synced = await modelsDb.getSyncedAvailableModelsForConnection(
+    "google-ai-ultra-hermes",
+    connection.id
+  );
+  assert.deepEqual(synced.map(({ id }) => id).sort(), ["gemini-4-carbon", "gemini-4-hydrogen"]);
+  assert.deepEqual(
+    await modelsDb.getSyncedAvailableModelsForConnection("google-ai-ultra", connection.id),
+    []
+  );
   assert.equal(
-    stored.find((model) => model.id === "gemini-4-hydrogen")?.source,
-    "imported",
-    "a manual row for an id the catalog still offers is adopted by the import"
+    (await modelsDb.getSyncedAvailableModelsForConnection("google-ai-ultra", "other"))[0]?.id,
+    "legacy"
   );
 });

@@ -46,9 +46,11 @@ const gated = (run) => {
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const { id, method } = JSON.parse(line);
   if (method === "initialize") {
-    reply(id, { protocolVersion: 1, agentInfo: { version: "1.5.9" }, agentCapabilities: {} });
-  } else if (method === "session/new") {
+    reply(id, { protocolVersion: 1, agentInfo: { version: "1.5.9" }, agentCapabilities: { sessionCapabilities: { resume: {} } } });
+  } else if (method === "session/resume") {
     reply(id, { sessionId });
+  } else if (method === "session/new") {
+    reply(id, { sessionId: mode === "resume-only" ? "unexpected-new-session" : sessionId });
   } else if (method === "session/set_model") {
     reply(id, {});
   } else if (method === "session/prompt") {
@@ -68,6 +70,18 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       });
       return;
     }
+    if (mode === "parallel") {
+      const call = (name) => new Promise((resolve) => {
+        const port = Number(process.env.AGY_BRIDGE_CONTROL_PORT);
+        const socket = net.createConnection({ host: "127.0.0.1", port }, () => {
+          const token = process.env.AGY_BRIDGE_TOKEN;
+          socket.write(JSON.stringify({ token, kind: "call", name, arguments: {} }) + "\\n");
+        });
+        socket.once("data", () => { socket.end(); resolve(); });
+      });
+      Promise.all([call("read_file"), call("write_file")]).then(() => reply(id, { stopReason: "cancelled" }));
+      return;
+    }
     if (mode === "handoff" || mode === "outside") {
       const port = Number(process.env.AGY_BRIDGE_CONTROL_PORT);
       const token = process.env.AGY_BRIDGE_TOKEN;
@@ -81,7 +95,14 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       });
       return;
     }
-    if (mode === "quota") quota();
+    if (mode === "preface") {
+      chunk("private preface", "agent_thought_chunk");
+      chunk("answer");
+    } else if (mode === "oversized-thought") {
+      const text = "private".repeat(100_000);
+      for (let n = 0; n < 3; n++) chunk(text, "agent_thought_chunk");
+      chunk("late answer");
+    } else if (mode === "quota") quota();
     else if (mode === "thinking-only" || mode === "cancelled") chunk("progress only", "agent_thought_chunk");
     else chunk("answer");
     const stopReason = mode === "max_tokens" || mode === "refusal" || mode === "cancelled" ? mode : "end_turn";
@@ -132,6 +153,8 @@ function fakeAgy(t: TestContext, mode: string) {
     }
   });
   return {
+    wrapper,
+    dir,
     release: () => fs.writeFileSync(release, "", "utf8"),
     execute: (stream: boolean, allowedFunctionNames?: string[]) =>
       executeViaAgyCli({
@@ -177,6 +200,18 @@ function claudeEvents(chunks: Array<Record<string, unknown> | string>) {
     typeof chunk === "string" ? [] : (geminiToClaudeResponse(chunk, state) ?? [])
   );
 }
+
+test("thinking opt-out suppresses only the thought and keeps the structured call", () => {
+  const events = geminiToClaudeResponse(
+    frame(
+      { text: "not public", thought: true },
+      { functionCall: { name: "list", id: "agy_call_0", args: {} } }
+    ),
+    { requestedThinking: false }
+  );
+  assert.ok(events?.some((event) => event.content_block?.type === "tool_use"));
+  assert.doesNotMatch(JSON.stringify(events), /not public|thinking_delta/);
+});
 
 test("ACP sends the first text frame before agy emits its second chunk or terminal reply", async (t) => {
   const fake = fakeAgy(t, "held");
@@ -238,18 +273,36 @@ test("ACP sends a sanitized error and DONE if a streaming turn fails after text"
 });
 
 for (const stream of [false, true]) {
-  test(`ACP exposes thinking-only progress as visible text (stream=${stream})`, async (t) => {
-    const { response } = await fakeAgy(t, "thinking-only").execute(stream);
+  test(`ACP keeps a leading thought separate from the answer (stream=${stream})`, async (t) => {
+    const { response } = await fakeAgy(t, "preface").execute(stream);
     assert.equal(response.status, 200);
-    const chunks = stream ? payloads(await response.text()) : [await response.json()];
+    const frames = stream ? payloads(await response.text()) : [await response.json()];
+    const events = claudeEvents(frames);
+    const deltas = events.map((event) => event.delta).filter(Boolean);
     assert.deepEqual(
-      claudeEvents(chunks)
-        .filter(
-          (event) => event.type === "content_block_delta" && event.delta.type === "text_delta"
-        )
-        .map((event) => event.delta.text),
-      ["progress only"]
+      deltas.filter((delta) => delta.type === "thinking_delta").map((delta) => delta.thinking),
+      ["private preface"]
     );
+    assert.deepEqual(
+      deltas.filter((delta) => delta.type === "text_delta").map((delta) => delta.text),
+      ["answer"]
+    );
+  });
+
+  test(`ACP rejects cumulative thought overflow before a late answer (stream=${stream})`, async (t) => {
+    const { response } = await fakeAgy(t, "oversized-thought").execute(stream);
+    assert.equal(response.status, 502);
+    const body = await response.text();
+    assert.match(body, /thought buffer limit/i);
+    assert.doesNotMatch(body, /private|late answer/);
+  });
+
+  test(`ACP rejects a thought-only turn without exposing it as an answer (stream=${stream})`, async (t) => {
+    const { response } = await fakeAgy(t, "thinking-only").execute(stream);
+    assert.equal(response.status, 502);
+    const body = await response.text();
+    assert.match(body, /no answer or tool call/i);
+    assert.doesNotMatch(body, /progress only/);
   });
 }
 
@@ -274,6 +327,38 @@ for (const stream of [false, true]) {
     assert.match((await response.json()).error.message, /required tool choice/i);
   });
 }
+
+test("object-shaped resume capability keeps the requested ACP session", async (t) => {
+  const { wrapper, dir } = fakeAgy(t, "resume-only");
+  const { runAgyPrompt } = await import("../../open-sse/services/agyCliAcp.ts");
+  const result = await runAgyPrompt({
+    connectionId: "resume-account",
+    conversationId: "conversation",
+    sessionId: "session-1",
+    workDir: dir,
+    agyPath: wrapper,
+    parts: [{ type: "text", text: "continue" }],
+  });
+  assert.equal(result.text, "answer");
+  assert.equal(result.sessionId, "session-1");
+});
+
+test("ACP returns both calls handed off across separate MCP sockets", async (t) => {
+  const { response } = await fakeAgy(t, "parallel").execute(false);
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  const calls = data.response.candidates[0].content.parts.map(
+    (part: { functionCall: { name: string; id: string } }) => part.functionCall
+  );
+  assert.deepEqual(calls.map((call: { name: string }) => call.name).sort(), [
+    "read_file",
+    "write_file",
+  ]);
+  assert.deepEqual(
+    calls.map((call: { id: string }) => call.id),
+    ["agy_call_0", "agy_call_1"]
+  );
+});
 
 test("generic required ACP tool choice rejects a turn with no call", async (t) => {
   const { response } = await fakeAgy(t, "normal").execute(false, []);

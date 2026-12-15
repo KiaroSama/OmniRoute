@@ -1,6 +1,16 @@
 "use client";
 
-import Textarea from "@/shared/components/Textarea";
+import ChatHistory from "../ChatHistory";
+import FollowUpQueue from "./FollowUpQueue";
+import { useFollowUps } from "../../hooks/useFollowUps";
+import {
+  createChatThread,
+  hasPendingWork,
+  type ChatThread,
+  type ChatScope,
+  type ChatMessage as Message,
+  type Delivery,
+} from "@/lib/playground/chatThread";
 import Badge from "@/shared/components/Badge";
 import Button from "@/shared/components/Button";
 import Icon from "@/shared/components/Icon";
@@ -9,7 +19,7 @@ import { Spinner } from "@/shared/components/Loading";
 
 // src/app/(dashboard)/dashboard/playground/components/tabs/ChatTab.tsx
 
-import { useState, useRef, useEffect } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { useTranslations } from "next-intl";
 import MarkdownMessage from "../MarkdownMessage";
 import TokenCostCounter from "../TokenCostCounter";
@@ -25,6 +35,8 @@ import {
   restorePlaygroundImageResponse,
 } from "@/shared/utils/playgroundImageStream";
 import type { StreamMetrics } from "@/shared/schemas/playground";
+import { trackCodexUsage, readProfile, dispatchPower } from "@/shared/reasoning/codexPower";
+import { CodexUsageLine, readPower } from "@/shared/components/CodexPowerControls";
 import { buildReasoningRequestFields } from "../reasoningControlUtils";
 import {
   buildNativeCodexPlaygroundRequest,
@@ -37,16 +49,14 @@ import {
   resolveChatTabRequestPath,
 } from "./chatTabEndpointRequest";
 
-interface Message {
-  role: "system" | "user" | "assistant";
-  content: string;
-  images?: PlaygroundImageResult[];
-  metrics?: StreamMetrics;
-}
-
 interface ChatTabProps {
   configState: ConfigState;
+  thread?: ChatThread;
   onMetricsUpdate?: (metrics: StreamMetrics) => void;
+}
+
+function chatPricing(model: string) {
+  return readProfile(model) ? undefined : (getModelPricing(model) ?? undefined);
 }
 
 /**
@@ -56,26 +66,18 @@ interface ChatTabProps {
  * - Token/cost per message via useStreamMetrics (F5)
  * - Regenerate button
  */
-export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) {
+export default function ChatTab({ configState, onMetricsUpdate, thread: provided }: ChatTabProps) {
   const t = useTranslations("playground");
-  const pricing = getModelPricing(configState.model);
-  const streamMetrics = useStreamMetrics(pricing ?? undefined);
+  const powerText = useTranslations("codexPower");
+  const streamMetrics = useStreamMetrics(chatPricing(configState.model));
 
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [input, setInput] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [responseStatus, setResponseStatus] = useState<number | null>(null);
-  const [responseDuration, setResponseDuration] = useState<number | null>(null);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const nativeCodexThreadRef = useRef<string>(crypto.randomUUID());
-
-  // Scroll to bottom on new messages
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
-
+  const [local] = useState(() => createChatThread());
+  const thread = provided ?? local;
+  const state = useSyncExternalStore(thread.subscribe, thread.getSnapshot, thread.getSnapshot);
+  const { messages, loading, error, responseStatus, responseDuration } = state;
+  const setMessages = (next: (prev: Message[]) => Message[]) =>
+    thread.update({ messages: next(thread.getSnapshot().messages) });
+  const setError = (error: string | null) => thread.update({ error });
   // Build the messages array for the API, prepending system prompt
   function buildApiMessages(
     chatMessages: Message[]
@@ -89,6 +91,7 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
         .filter(
           (m) =>
             m.role !== "system" &&
+            !(m.delivery && !["sending", "applied", "acknowledged"].includes(m.delivery)) &&
             !(m.role === "assistant" && m.images?.length && !m.content.trim())
         )
         .map((m) => ({
@@ -130,47 +133,36 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
     return body;
   }
 
-  const doSend = async (chatMessages: Message[], appendIndex?: number) => {
-    if (!configState.model) {
-      setError(t("setModelInConfigFirst"));
-      return;
-    }
-
-    setLoading(true);
-    setError(null);
-    setResponseStatus(null);
-
-    const controller = new AbortController();
-    abortRef.current = controller;
+  const doSend = async (
+    chatMessages: Message[],
+    controller: AbortController,
+    selection?: ChatScope,
+    appendIndex?: number
+  ): Promise<Delivery> => {
     const startTime = Date.now();
-
-    streamMetrics.start();
-
-    // If regenerating, replace the last assistant message; otherwise append
+    const user = chatMessages.at(-1);
     const targetIndex = appendIndex ?? chatMessages.length;
-    setMessages((prev) => {
-      const next = [...prev];
-      if (appendIndex !== undefined && next[appendIndex]?.role === "assistant") {
-        next[appendIndex] = { role: "assistant", content: "" };
-      } else {
-        next.push({ role: "assistant", content: "" });
-      }
-      return next;
-    });
+    const assistantId = crypto.randomUUID();
+    const revision = thread.context();
 
     try {
       const fetchHeaders: Record<string, string> = { "Content-Type": "application/json" };
+      if (selection) {
+        fetchHeaders["X-OmniRoute-Connection"] = selection.connectionId;
+        fetchHeaders["X-OmniRoute-Playground-Account"] = selection.accountId;
+        fetchHeaders["x-omniroute-session-id"] = thread.getSnapshot().id;
+      }
       const chatEndpoint = isChatCompletionsEndpoint(configState.endpoint);
-      const nativeCodex = isNativeCodexPlaygroundModel(configState.model);
-      const imageEndpoint = configState.endpoint === "images" && !nativeCodex;
-      const nativeCodexTurnId = nativeCodex ? crypto.randomUUID() : "";
-      if (nativeCodex) fetchHeaders.Originator = "codex_omniroute_playground";
+      const nativeBridge = isNativeCodexPlaygroundModel(configState.model);
+      const imageEndpoint = configState.endpoint === "images" && !nativeBridge;
+      const nativeCodexTurnId = nativeBridge ? crypto.randomUUID() : "";
+      if (nativeBridge) fetchHeaders.Originator = "codex_omniroute_playground";
       if (imageEndpoint) fetchHeaders[PLAYGROUND_IMAGE_STREAM_HEADER] = "1";
-      const requestBody = nativeCodex
+      const requestBody = nativeBridge
         ? buildNativeCodexPlaygroundRequest({
             model: configState.model,
             messages: buildApiMessages(chatMessages),
-            threadId: nativeCodexThreadRef.current,
+            threadId: thread.getSnapshot().id,
             turnId: nativeCodexTurnId,
             maxOutputTokens: configState.params.max_tokens,
           })
@@ -182,8 +174,79 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
               configState.model
             );
 
+      const choice = readProfile(configState.model);
+      const responses = !!choice && configState.endpoint === "responses";
+      const requested = choice?.speed || configState.params.codexSpeed || "";
+      const connectionId = fetchHeaders["X-OmniRoute-Connection"] || configState.chatConnectionId;
+      if (connectionId) fetchHeaders["X-OmniRoute-Connection"] = connectionId;
+      if (choice && (chatEndpoint || responses)) {
+        const literal = configState.power?.literal;
+        const effort = (!literal && choice.effort) || configState.params.effort || "";
+        if (effort || requested || configState.power?.live) {
+          try {
+            const fresh = await readPower(configState.model, controller.signal, connectionId);
+            controller.signal.throwIfAborted();
+            if (!fresh || fresh.live === false || fresh.revision !== configState.power?.revision)
+              throw Error(powerText("stale"));
+            dispatchPower(fresh, effort, requested);
+            fetchHeaders["X-OmniRoute-Power-Revision"] = fresh.revision;
+          } catch {
+            setError(controller.signal.aborted ? t("requestCancelled") : powerText("stale"));
+            return "unsent" as const;
+          }
+        }
+        delete requestBody.effort;
+        delete requestBody.thinking;
+        if (responses) {
+          delete requestBody.query;
+          requestBody.input = buildApiMessages(chatMessages);
+          requestBody.stream = true;
+          requestBody.max_output_tokens = configState.params.max_tokens;
+          if (effort && (!choice.effort || literal)) requestBody.reasoning = { effort };
+        } else {
+          requestBody.stream_options = { include_usage: true };
+          if (effort && (!choice.effort || literal)) requestBody.reasoning_effort = effort;
+        }
+        if (requested && !choice.speed) requestBody.service_tier = requested;
+      }
+      const usage = choice
+        ? trackCodexUsage(
+            configState.model,
+            requested,
+            String(requestBody.service_tier ?? choice.speed),
+            startTime,
+            configState.power?.plan,
+            {
+              resolvedModel: configState.power?.resolvedModel,
+              sentModel: String(requestBody.model),
+            }
+          )
+        : null;
+      const saveUsage = (index: number) => {
+        if (!usage?.hasUsage()) return;
+        const metrics = { ...streamMetrics.metrics, costUsd: null, codexUsage: usage.result() };
+        setMessages((prev) =>
+          prev.map((message, i) => (i === index ? { ...message, metrics } : message))
+        );
+      };
+
+      // Admission can await multiple checks. Never publish a turn for a
+      // different account or configuration while those checks are pending.
+      if (
+        controller.signal.aborted ||
+        thread.getSnapshot().selection !== selection ||
+        thread.context() !== revision
+      ) {
+        setError(t("followUps.review"));
+        return "unsent";
+      }
+      streamMetrics.start();
+      thread.update({
+        pendingReply: assistantId,
+        messages: [...chatMessages, { id: assistantId, role: "assistant", content: "" }],
+      });
       let res = await fetch(
-        nativeCodex ? "/api/v1/responses" : resolveChatTabRequestPath(configState.endpoint),
+        nativeBridge ? "/api/v1/responses" : resolveChatTabRequestPath(configState.endpoint),
         {
           method: "POST",
           headers: fetchHeaders,
@@ -191,24 +254,34 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
           signal: controller.signal,
         }
       );
+      const nativeCodex = nativeBridge || responses;
       if (imageEndpoint) {
         res = await restorePlaygroundImageResponse(res, controller.signal);
       }
 
-      setResponseStatus(res.status);
+      controller.signal.throwIfAborted();
+      thread.update({ responseStatus: res.status });
 
+      if (res.status === 409 && res.headers.get("x-omniroute-power-rejected") === "1") {
+        setError(powerText("stale"));
+        setMessages(() => messages);
+        streamMetrics.reset();
+        return "unsent" as const;
+      }
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
+        usage?.ingest(errData);
+        saveUsage(targetIndex - 1);
         const errMsg: string =
           (errData as { error?: { message?: string } }).error?.message ||
           t("httpError", { status: res.status });
         setError(errMsg);
         setMessages((prev) => prev.slice(0, targetIndex));
-        setLoading(false);
-        setResponseDuration(Date.now() - startTime);
         streamMetrics.reset();
-        return;
+        if (res.status === 401 || res.status === 403) return "denied";
+        return res.status >= 400 && res.status < 500 && res.status !== 408 ? "failed" : "unknown";
       }
+      if (user) thread.mark(user.id, "acknowledged");
 
       if (!chatEndpoint && !nativeCodex) {
         const rawText = await res.text();
@@ -230,12 +303,13 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
           };
           return next;
         });
-        setResponseDuration(Date.now() - startTime);
-        setLoading(false);
         streamMetrics.reset();
-        return;
+        return "applied";
       }
 
+      let finished = false;
+      let waiting = false;
+      let denied = false;
       let firstChunk = true;
       const reader = res.body?.getReader();
       const decoder = new TextDecoder();
@@ -251,6 +325,7 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
       if (reader) {
         while (true) {
           const { done, value } = await reader.read();
+          controller.signal.throwIfAborted();
           if (!done && firstChunk) {
             streamMetrics.onFirstChunk();
             firstChunk = false;
@@ -262,19 +337,41 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
 
           for (const rawLine of lines) {
             const line = rawLine.trimEnd();
-            if (line === "data: [DONE]") continue;
+            if (line === "data: [DONE]") {
+              finished = true;
+              continue;
+            }
             if (line.startsWith("data: ")) {
               try {
                 const parsed = JSON.parse(line.slice(6)) as {
                   type?: string;
                   delta?: string;
-                  choices?: Array<{ delta?: { content?: string } }>;
+                  choices?: Array<{
+                    delta?: { content?: string; tool_calls?: unknown[] };
+                    finish_reason?: string;
+                  }>;
+                  error?: { code?: string; type?: string };
                   usage?: { prompt_tokens?: number; completion_tokens?: number };
                   response?: {
                     usage?: { input_tokens?: number; output_tokens?: number };
                   };
                 };
                 streamError ??= readStreamError(parsed);
+                const reason = parsed.choices?.[0]?.finish_reason;
+                if (reason === "stop" || parsed.type === "response.completed") finished = true;
+                if (
+                  reason === "tool_calls" ||
+                  reason === "function_call" ||
+                  parsed.choices?.[0]?.delta?.tool_calls?.length
+                )
+                  waiting = true;
+                if (
+                  reason === "content_filter" ||
+                  ["permission_denied", "policy_denied", "access_denied"].includes(
+                    parsed.error?.code ?? parsed.error?.type ?? ""
+                  )
+                )
+                  denied = true;
                 const delta = nativeCodex
                   ? parsed.type === "response.output_text.delta"
                     ? (parsed.delta ?? "")
@@ -290,6 +387,7 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
                     return next;
                   });
                 }
+                usage?.ingest(parsed);
                 if (parsed.usage) {
                   usageData = parsed.usage;
                 } else if (nativeCodex && parsed.response?.usage) {
@@ -307,97 +405,67 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
         }
       }
 
+      if (streamError || !assistantResponse)
+        saveUsage(assistantResponse ? targetIndex : targetIndex - 1);
+
       // KEA-9392: never end a turn silently. An in-band failure, or a stream that closed
       // without any content, is reported; an answer that never started is removed so no empty
       // bubble is left (what already streamed is kept, as on Stop).
-      if (streamError || !assistantResponse) {
+      if (denied || waiting || streamError || !assistantResponse || !finished) {
+        if (denied || waiting || (!finished && !streamError && assistantResponse)) {
+          if (!assistantResponse) setMessages((prev) => prev.slice(0, targetIndex));
+          const status = denied ? "denied" : waiting ? "waiting" : "unknown";
+          setError(t(`followUps.${status}`));
+          streamMetrics.reset();
+          return status;
+        }
         setError(streamError ? (streamError.message ?? t("streamFailed")) : t("emptyResponse"));
         if (!assistantResponse) setMessages((prev) => prev.slice(0, targetIndex));
-        setResponseDuration(Date.now() - startTime);
-        setLoading(false);
         streamMetrics.reset();
-        return;
+        return "unknown";
       }
 
-      streamMetrics.finish(usageData);
-      // metrics state will update asynchronously; snapshot from refs via computeMetrics directly
-      const metricsSnapshot = streamMetrics.metrics;
+      const metricsSnapshot = streamMetrics.finish(usageData);
+      const messageMetrics = usage?.hasUsage()
+        ? { ...metricsSnapshot, costUsd: null, codexUsage: usage.result() }
+        : metricsSnapshot;
 
       // Attach metrics to the assistant message
       setMessages((prev) => {
         const next = [...prev];
         const idx = appendIndex !== undefined ? appendIndex : next.length - 1;
-        next[idx] = { ...next[idx], metrics: metricsSnapshot };
+        next[idx] = { ...next[idx], metrics: messageMetrics };
         return next;
       });
 
-      onMetricsUpdate?.(metricsSnapshot);
-    } catch (err: unknown) {
-      const e = err as { name?: string; message?: string };
-      if (e.name === "AbortError") {
-        setError(t("requestCancelled"));
-      } else {
-        setError(e.message ?? t("networkError"));
-      }
+      onMetricsUpdate?.(messageMetrics);
+      return "applied";
+    } catch {
+      if (!thread.getSnapshot().messages[targetIndex]?.content)
+        setMessages((prev) => prev.slice(0, targetIndex));
+      setError(controller.signal.aborted ? t("requestCancelled") : t("followUps.unknown"));
       streamMetrics.reset();
+      return controller.signal.aborted ? "stopped" : "unknown";
+    } finally {
+      thread.update({ responseDuration: Date.now() - startTime });
     }
-
-    setResponseDuration(Date.now() - startTime);
-    setLoading(false);
   };
 
-  const handleSend = async () => {
-    if (!input.trim() || loading) return;
-    const userMessage: Message = { role: "user", content: input };
-    const newMessages = [...messages, userMessage];
-    setMessages(newMessages);
-    setInput("");
-    await doSend(newMessages);
-  };
-
-  const handleRegenerate = async () => {
-    if (loading) return;
-    // Find last assistant message index
-    let lastAssistantIdx = -1;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === "assistant") {
-        lastAssistantIdx = i;
-        break;
-      }
-    }
-    if (lastAssistantIdx === -1) return;
-
-    // Messages up to (not including) the last assistant message
-    const contextMessages = messages.slice(0, lastAssistantIdx);
-    await doSend(contextMessages, lastAssistantIdx);
-  };
-
-  const handleCancel = () => {
-    abortRef.current?.abort();
-  };
-
+  const actions = useFollowUps(thread, state, configState, doSend);
   const handleClear = () => {
-    nativeCodexThreadRef.current = crypto.randomUUID();
-    setMessages([]);
-    setError(null);
-    setResponseStatus(null);
-    setResponseDuration(null);
+    if (loading || state.queue.length) return;
+    thread.clear();
     streamMetrics.reset();
   };
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      void handleSend();
-    }
-  };
-
-  const hasAssistantMessage = messages.some((m) => m.role === "assistant");
+  const lastMessage = messages.at(-1);
 
   return (
-    <div className="flex flex-col h-full">
+    <div
+      className="flex min-h-0 flex-col h-full"
+      data-desktop-busy={hasPendingWork(state) ? "true" : undefined}
+    >
       {/* Status bar */}
-      <div className="flex items-center justify-between px-4 py-2 border-b border-border bg-bg-alt text-xs text-text-muted">
+      <div className="flex flex-wrap items-center justify-between gap-1 px-4 py-2 border-b border-border bg-bg-alt text-xs text-text-muted">
         <div className="flex items-center gap-2">
           <Icon name="chat" size={16} />
           <span className="font-medium">{t("tabChat")}</span>
@@ -409,12 +477,12 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
           {responseDuration !== null && <span>{responseDuration}ms</span>}
         </div>
         <div className="flex items-center gap-2">
-          {hasAssistantMessage && !loading && (
+          {canRegenerate(lastMessage, loading, state.queue.length) && (
             <Button
               variant="ghost"
               size="sm"
               icon="refresh"
-              onClick={() => void handleRegenerate()}
+              onClick={() => actions.regenerate(messages.length - 1)}
               tone="muted"
               className="text-xs"
               title={t("regenerateLastResponse")}
@@ -426,6 +494,7 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
             variant="ghost"
             size="icon-sm"
             onClick={handleClear}
+            disabled={loading || !!state.queue.length}
             className="text-text-muted hover:text-error"
             title={t("clearChat")}
             aria-label={t("clearChat")}
@@ -435,7 +504,7 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
       </div>
 
       {/* Messages area */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-4">
+      <ChatHistory key={state.id} thread={thread} id={state.id} messages={messages}>
         {messages.length === 0 && !loading && (
           <div className="flex items-center justify-center h-full text-text-muted text-sm">
             <div className="text-center space-y-2">
@@ -448,20 +517,25 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
           </div>
         )}
 
-        {messages.map((msg, i) => {
-          if (msg.role === "system") return null;
+        {messages.map((msg) => {
+          if (
+            msg.role === "system" ||
+            (msg.role === "assistant" && !msg.content && !msg.images?.length)
+          )
+            return null;
           return (
             <div
-              key={i}
+              key={msg.id}
+              data-chat-entry={msg.id}
               className={`flex flex-col max-w-[85%] ${
-                msg.role === "user" ? "ml-auto items-end" : "mr-auto items-start"
+                msg.role === "user" ? "ms-auto items-end" : "me-auto items-start"
               }`}
             >
               <span className="ci-eyebrow mb-1 px-1" data-size="3xs">
                 {t(`role.${msg.role}`)}
               </span>
               <div
-                className={`px-4 py-2.5 rounded-2xl text-sm ${
+                className={`max-w-full px-4 py-2.5 rounded-2xl text-sm ${
                   msg.role === "user"
                     ? "bg-primary text-accent-foreground rounded-tr-sm"
                     : "bg-bg-alt border border-border text-text-main rounded-tl-sm"
@@ -472,17 +546,25 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
                 ) : msg.role === "assistant" ? (
                   <MarkdownMessage content={msg.content} />
                 ) : (
-                  <span className="whitespace-pre-wrap">{msg.content}</span>
+                  <span dir="auto" className="block whitespace-pre-wrap [overflow-wrap:anywhere]">
+                    {msg.content}
+                  </span>
                 )}
               </div>
+              {msg.role === "user" && msg.delivery && (
+                <span className="mt-1 text-xs text-text-muted">
+                  {t(`followUps.${msg.delivery}`)}
+                </span>
+              )}
               {/* Token/cost per message */}
-              {msg.role === "assistant" && msg.metrics && (
+              {msg.metrics && (
                 <div className="mt-1 px-1">
                   <TokenCostCounter
                     tokensIn={msg.metrics.tokensIn}
                     tokensOut={msg.metrics.tokensOut}
                     costUsd={msg.metrics.costUsd}
                   />
+                  <CodexUsageLine metrics={msg.metrics} />
                 </div>
               )}
             </div>
@@ -490,8 +572,8 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
         })}
 
         {/* Loading indicator */}
-        {loading && messages[messages.length - 1]?.role === "user" && (
-          <div className="flex flex-col max-w-[85%] mr-auto items-start">
+        {showLoading(lastMessage, loading) && (
+          <div className="flex flex-col max-w-[85%] me-auto items-start">
             <span className="ci-eyebrow mb-1 px-1" data-size="3xs">
               {t("role.assistant")}
             </span>
@@ -506,42 +588,17 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
         )}
 
         {error && <Notice variant="critical">{error}</Notice>}
+      </ChatHistory>
 
-        <div ref={messagesEndRef} />
-      </div>
-
-      {/* Input area */}
-      <div className="p-3 border-t border-border bg-bg-alt flex gap-2 shrink-0">
-        <Textarea
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={handleKeyDown}
-          placeholder={t("typeMessageWithShortcut")}
-          rows={1}
-          disabled={loading}
-          aria-label={t("typeMessageWithShortcut")}
-          className="text-sm resize-y flex-1"
-        />
-        {loading ? (
-          <Button
-            variant="outline"
-            icon="stop"
-            onClick={handleCancel}
-            className="shrink-0 self-end"
-          >
-            {t("stop")}
-          </Button>
-        ) : (
-          <Button
-            icon="send"
-            onClick={() => void handleSend()}
-            disabled={!input.trim()}
-            className="shrink-0 self-end"
-          >
-            {t("send")}
-          </Button>
-        )}
-      </div>
+      <FollowUpQueue key={`composer-${state.id}`} thread={thread} state={state} actions={actions} />
     </div>
   );
+}
+
+function canRegenerate(last: Message | undefined, loading: boolean, queued: number) {
+  return !loading && !queued && last?.role === "assistant" && !last.delivery;
+}
+
+function showLoading(last: Message | undefined, loading: boolean) {
+  return loading && (last?.role !== "assistant" || !last.content);
 }

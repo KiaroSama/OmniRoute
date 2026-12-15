@@ -14,6 +14,7 @@
  * and an ACP row for an account whose row holds an imported token.
  */
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 
 import { removeCredentialHealth } from "@/lib/credentialHealth/cache";
 import { getQuotaCacheState } from "@/domain/quotaCacheState";
@@ -21,19 +22,43 @@ import { retireUnreportedQuotaWindows } from "@/domain/quotaSnapshotPersistence"
 import {
   createProviderConnection,
   getRawProviderConnections,
+  mergeConnectionProviderSpecificData,
   updateProviderConnection,
 } from "@/lib/db/providers";
+import { agyAcpTierPatch } from "@omniroute/open-sse/services/agyAcpTier.ts";
 import { isAgyAcpConnection } from "@omniroute/open-sse/services/agyTransport.ts";
 import {
   discardAccountHome,
+  findAgyBinary,
   homeIdOfAuth,
   homeOf,
   newHome,
   requiresAgySignIn,
+  tokenFile,
   writeAccountToken,
 } from "@omniroute/open-sse/services/agyCliPlatform.ts";
 
 import { AgyAuthFileError, findExistingAgyConnection } from "./agyAuthImport";
+
+async function readSignInTier(home: string, binary: string | null, connectionId?: string) {
+  if (!binary || !existsSync(tokenFile(home))) return {};
+  try {
+    const { probeAgyAccountTier } = await import("@omniroute/open-sse/services/agyCliAcp.ts");
+    const tier = await probeAgyAccountTier(binary, home, connectionId);
+    return tier ? { agyTier: tier.name, agyTierId: tier.id } : {};
+  } catch {
+    // The sign-in succeeded. A later quota read or chat can supply the missing tier.
+    return {};
+  }
+}
+
+export async function syncAgyAccountTier(id: string, homeId: string, plan: unknown) {
+  const tier = typeof plan === "string" ? plan.trim() : "";
+  if (!homeId || !tier || tier.toLowerCase() === "unknown") return;
+  await mergeConnectionProviderSpecificData(id, (current) =>
+    current.agyHome === homeId ? agyAcpTierPatch(current, tier) : null
+  );
+}
 
 export type CreateAgyAcpConnectionOptions = {
   /** The account home the sign-in was made for (agyCliPlatform.ts `newHome`). */
@@ -71,7 +96,8 @@ async function discardUnregisteredHome(homeId: string) {
 async function reconnectAgyAccount(
   existing: Record<string, unknown>,
   homeId: string,
-  authMethod: "acp-login" | "oauth"
+  authMethod: "acp-login" | "oauth",
+  tier: Record<string, unknown>
 ): Promise<Record<string, unknown>> {
   const previous = (existing.providerSpecificData ?? {}) as Record<string, unknown>;
   const settings: Record<string, unknown> = {
@@ -86,7 +112,13 @@ async function reconnectAgyAccount(
   };
   delete settings.agyTier;
   delete settings.agyTierId;
+  delete settings.agyPlanType;
+  delete settings.agyIsTrial;
+  delete settings.agyTierLabel;
+  delete settings.agyModels;
+  delete settings.plan;
   delete settings.tier;
+  Object.assign(settings, tier);
   const id = String(existing.id);
   const updated = await updateProviderConnection(
     id,
@@ -156,7 +188,8 @@ async function createAgyAcpConnection(
       homeIdOfAuth(existing) !== options.homeId &&
       requiresAgySignIn(existing, platform)
     ) {
-      const updated = await reconnectAgyAccount(existing, options.homeId, "acp-login");
+      const tier = await readSignInTier(home, findAgyBinary(), String(existing.id));
+      const updated = await reconnectAgyAccount(existing, options.homeId, "acp-login", tier);
       return { ...updated, reconnected: true };
     }
     if (
@@ -178,14 +211,16 @@ async function createAgyAcpConnection(
     );
   }
 
-  return createSignedInAccount(options.homeId, email, options.name);
+  const tier = await readSignInTier(home, findAgyBinary());
+  return createSignedInAccount(options.homeId, email, options.name, "acp-login", tier);
 }
 
 function createSignedInAccount(
   homeId: string,
   email: string,
-  name?: string,
-  authMethod: "acp-login" | "oauth" = "acp-login"
+  name: string | undefined,
+  authMethod: "acp-login" | "oauth",
+  tier: Record<string, unknown>
 ) {
   return createProviderConnection({
     provider: "agy-acp",
@@ -200,38 +235,14 @@ function createSignedInAccount(
       agyStorage: "file",
       clientProfile: "cli",
       autoSync: true,
+      ...tier,
       authMethod,
       importedAt: new Date().toISOString(),
     },
   });
 }
 
-/**
- * Persist a browser OAuth exchange for the `agy-acp` provider.
- *
- * The ACP executor always spawns `agy` in the connection's home, so an OAuth
- * token kept only in the database reaches nothing: the token has to land where
- * the CLI reads it (`tokenFile(home)`), and the row has to carry that home.
- * Existing rows are converted in place so a re-auth keeps its history; the row
- * itself stores no credential (the CLI owns the sign-in), same as a CLI login.
- */
-export async function persistAgyAcpOAuthConnection(options: {
-  /** The exchange payload (`accessToken`/`refreshToken`/`expiresIn`/`email`). */
-  tokenData: Record<string, unknown>;
-  /** The email-matched (or explicitly chosen) row to convert, if any. */
-  existing?: Record<string, unknown> | null;
-}): Promise<Record<string, unknown>> {
-  const { tokenData } = options;
-  const email = typeof tokenData.email === "string" ? tokenData.email.trim() : "";
-  if (!email) {
-    throw new AgyAuthFileError(
-      "agy signed in but the token names no account, so the connection cannot be matched to one.",
-      422,
-      "identity_unverified"
-    );
-  }
-
-  const existing = options.existing ?? (await findExistingAgyConnection(email));
+function validateAgyOAuthAccount(existing: Record<string, unknown> | null, email: string): void {
   if (existing && existing.provider !== "agy-acp") {
     throw new AgyAuthFileError(
       "This account is already connected through another transport.",
@@ -251,6 +262,37 @@ export async function persistAgyAcpOAuthConnection(options: {
       "account_mismatch"
     );
   }
+}
+
+/**
+ * Persist a browser OAuth exchange for the `agy-acp` provider.
+ *
+ * The ACP executor always spawns `agy` in the connection's home, so an OAuth
+ * token kept only in the database reaches nothing: the token has to land where
+ * the CLI reads it (`tokenFile(home)`), and the row has to carry that home.
+ * Existing rows are converted in place so a re-auth keeps its history; the row
+ * itself stores no credential (the CLI owns the sign-in), same as a CLI login.
+ */
+export async function persistAgyAcpOAuthConnection(options: {
+  /** Only loopback onboarding may start the CLI. */
+  binary?: string | null;
+  /** The exchange payload (`accessToken`/`refreshToken`/`expiresIn`/`email`). */
+  tokenData: Record<string, unknown>;
+  /** The email-matched (or explicitly chosen) row to convert, if any. */
+  existing?: Record<string, unknown> | null;
+}): Promise<Record<string, unknown>> {
+  const { tokenData } = options;
+  const email = typeof tokenData.email === "string" ? tokenData.email.trim() : "";
+  if (!email) {
+    throw new AgyAuthFileError(
+      "agy signed in but the token names no account, so the connection cannot be matched to one.",
+      422,
+      "identity_unverified"
+    );
+  }
+
+  const existing = options.existing ?? (await findExistingAgyConnection(email));
+  validateAgyOAuthAccount(existing, email);
 
   // A fresh home leaves the current sign-in intact until the database accepts the change.
   const { id: homeId, home } = newHome();
@@ -271,8 +313,13 @@ export async function persistAgyAcpOAuthConnection(options: {
       id_token_email: email,
       writer_id: randomBytes(32).toString("base64url"),
     });
-    if (existing?.id) return await reconnectAgyAccount(existing, homeId, "oauth");
-    return await createSignedInAccount(homeId, email, String(tokenData.name ?? ""), "oauth");
+    const tier = await readSignInTier(
+      home,
+      options.binary ?? null,
+      existing?.id ? String(existing.id) : undefined
+    );
+    if (existing?.id) return await reconnectAgyAccount(existing, homeId, "oauth", tier);
+    return await createSignedInAccount(homeId, email, String(tokenData.name ?? ""), "oauth", tier);
   } catch (error) {
     await discardUnregisteredHome(homeId);
     throw error;

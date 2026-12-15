@@ -35,6 +35,21 @@ import {
   evaluateCachedQuotaAvailability,
 } from "../../src/lib/usage/availability.ts";
 
+test("flat Carbon quota belongs to the Argon pool, not the Gemini pool", () => {
+  const scopes = availabilityScopes("agy-acp", {
+    quotas: {
+      gemini_session: { remainingPercentage: 90 },
+      gemini_4_argon_weekly: { remainingPercentage: 0 },
+      "gemini-4-carbon": { remainingPercentage: 12.5 },
+    },
+  });
+  const groups = scopes.filter((scope) => scope.kind === "group");
+  assert.deepEqual(groups.find((g) => g.id === "gemini")?.windows, ["gemini_session"]);
+  const argon = groups.find((g) => g.id === "gemini_4_argon");
+  assert.deepEqual(argon?.windows, ["gemini_4_argon_weekly"]);
+  assert.deepEqual(argon?.models, ["gemini-4-carbon"]);
+});
+
 for (const provider of ["antigravity", "agy"]) {
   for (const source of ["model cache", "snapshot"]) {
     for (const scenario of ["both cooling", "clear", "gemini cooling"]) {

@@ -6,6 +6,7 @@ import {
   projectClaudeExtraUsageDisplay,
   type ClaudeExtraUsageDisplay,
 } from "@/shared/utils/claudeExtraUsageDisplay";
+import { normalizeBankedResetExpirations } from "@/shared/utils/bankedResetExpirations";
 import { getDbInstance, isBuildPhase, isCloud } from "./core";
 import { assertCurrentAgyHome, matchesAgyHome } from "./providers/agyAccountHome";
 import { parseCodexPaidCredits, type CodexPaidCredits } from "@/lib/providers/codexPaidCredits";
@@ -40,6 +41,8 @@ interface KeyValueRow {
 
 export interface ProviderLimitsCacheEntry {
   quotas: JsonRecord | null;
+  quotaProvider?: string;
+  quotasComplete?: true;
   modelQuotas?: JsonRecord;
   plan: unknown;
   message: string | null;
@@ -50,6 +53,7 @@ export interface ProviderLimitsCacheEntry {
   resetCreditRedemptionAvailable?: boolean;
   /** Original OAuth fetch time when direct Codex windows are overlaid by inference telemetry. */
   oauthUsageFetchedAt?: string;
+  bankedResetExpirations?: string[];
   paidCredits?: CodexPaidCredits;
   billing?: ProviderBillingStatus;
   quotaGroups?: Array<Record<string, unknown>>;
@@ -94,9 +98,17 @@ function sanitizeCacheEntryForStorage(entry: ProviderLimitsCacheEntry): Provider
   return billing ? { ...rest, billing } : rest;
 }
 
+function cachedResetCredits(record: JsonRecord): Partial<ProviderLimitsCacheEntry> {
+  if (record.resetCreditRedemptionPending === true) return { resetCreditRedemptionPending: true };
+  const bankedResetCredits = Number(record.bankedResetCredits);
+  const bankedResetExpirations = normalizeBankedResetExpirations(record.bankedResetExpirations);
+  return {
+    ...(Number.isFinite(bankedResetCredits) ? { bankedResetCredits } : {}),
+    ...(bankedResetExpirations ? { bankedResetExpirations } : {}),
+  };
+}
+
 function normalizeOptionalCacheFields(record: JsonRecord): Partial<ProviderLimitsCacheEntry> {
-  const bankedResetCredits =
-    record.resetCreditRedemptionPending === true ? NaN : Number(record.bankedResetCredits);
   const paidCredits = parseCodexPaidCredits(record.paidCredits);
   const billing = sanitizeProviderBillingStatus(record.billing);
   const modelQuotas = toRecord(record.modelQuotas);
@@ -109,8 +121,7 @@ function normalizeOptionalCacheFields(record: JsonRecord): Partial<ProviderLimit
     ...(typeof record.rateLimitReachedType === "string"
       ? { rateLimitReachedType: record.rateLimitReachedType }
       : {}),
-    ...(Number.isFinite(bankedResetCredits) ? { bankedResetCredits } : {}),
-    ...(record.resetCreditRedemptionPending === true ? { resetCreditRedemptionPending: true } : {}),
+    ...cachedResetCredits(record),
     ...(typeof record.resetCreditRedemptionAvailable === "boolean"
       ? { resetCreditRedemptionAvailable: record.resetCreditRedemptionAvailable }
       : {}),
@@ -138,6 +149,8 @@ function normalizeCacheEntry(value: unknown): ProviderLimitsCacheEntry | null {
 
   return {
     quotas: toRecord(record.quotas),
+    ...(typeof record.quotaProvider === "string" ? { quotaProvider: record.quotaProvider } : {}),
+    ...(record.quotasComplete === true ? { quotasComplete: true } : {}),
     ...normalizeOptionalCacheFields(record),
     plan: record.plan ?? null,
     message: typeof record.message === "string" ? record.message : null,
@@ -238,6 +251,7 @@ function pendingBalance(entry: ProviderLimitsCacheEntry): ProviderLimitsCacheEnt
     ...entry,
     source: APP_SERVER_RESET_CACHE_SOURCE,
     bankedResetCredits: undefined,
+    bankedResetExpirations: undefined,
     resetCreditRedemptionAvailable: false,
     resetCreditRedemptionPending: true,
   };
@@ -267,7 +281,10 @@ function storeObservedCache(
   const previous = readStoredObservation(db, connectionId);
   if (
     previous &&
-    (orderedByReadStart || isAppServerCache(entry) || isAppServerCache(previous.entry))
+    (orderedByReadStart ||
+      (entry.quotaProvider && entry.quotaProvider === previous.entry.quotaProvider) ||
+      isAppServerCache(entry) ||
+      isAppServerCache(previous.entry))
   ) {
     if (observedMoreRecently(previous.entry, entry)) return previous.entry;
     if (previous.entry.resetCreditRedemptionPending) {
@@ -427,7 +444,10 @@ export function setProviderLimitsCacheBatch(
       );
       if (
         published &&
-        (item.agyHome !== undefined || isAppServerCache(stored) || isAppServerCache(item.entry))
+        (item.entry.quotaProvider ||
+          item.agyHome !== undefined ||
+          isAppServerCache(stored) ||
+          isAppServerCache(item.entry))
       ) {
         published[item.connectionId] = stored;
       }

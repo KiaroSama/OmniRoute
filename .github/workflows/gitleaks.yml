@@ -142,6 +142,10 @@ jobs:
               )
               head = resolve_push_commit(workspace, head)
               require(head is not None, "The pushed head is missing from the full checkout.")
+              default_branch = push["repository"]["default_branch"]
+              require(isinstance(default_branch, str) and default_branch, "The default branch is invalid.")
+              if push.get("ref") == "refs/heads/" + default_branch:
+                  return " --all", "All fetched branches and tags, including full history and merge diffs"
 
               if before != "0" * 40:
                   base = resolve_push_commit(workspace, before)
@@ -151,8 +155,6 @@ jobs:
                           "History reachable from the pushed commit, including merge diffs (previous tip is unavailable)",
                       )
               else:
-                  default_branch = push["repository"]["default_branch"]
-                  require(isinstance(default_branch, str) and default_branch, "The default branch is invalid.")
                   result = subprocess.run(
                       ["git", "-C", str(workspace), "merge-base", head, "refs/remotes/origin/" + default_branch],
                       capture_output=True, text=True, timeout=60,

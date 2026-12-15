@@ -8,30 +8,40 @@
  * OpenAI chunks. Auth, DPoP and refresh live in `googleAiUltraAuth.ts`.
  */
 import { BaseExecutor, type ExecuteInput, type ExecutorExecuteResult } from "./base.ts";
+import {
+  googleAiUltraProvider,
+  HERMES_INTERACTIONS_URL as INTERACTIONS_URL,
+  hermesRequestMetadata,
+} from "../config/providers/registry/google-ai-ultra-hermes/index.ts";
+import {
+  rememberSignatures,
+  replaySignatures,
+  signatureScope,
+  SKIP_SIGNATURE,
+} from "./googleAiUltraSignatures.ts";
 import { FORMATS } from "../translator/formats.ts";
 import { getAccessToken, runWithOnPersist } from "../services/tokenRefresh.ts";
 import { errorResponse, sanitizeErrorMessage } from "../utils/error.ts";
+import { parseCacheReadCounter } from "../utils/reportedCounter.ts";
+import { deriveUsageEvidence } from "../utils/usageEvidence.ts";
 
-const INTERACTIONS_URL =
-  "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota";
 const USER_AGENT = "hermes-agent";
-/** Placeholder Google accepts in front of a tool-calling turn from another provider. */
-const SKIP_SIGNATURE = "skip_thought_signature_validator";
 const DEFAULT_MAX_OUTPUT_TOKENS = 32_768;
-const EFFORT_SUFFIXES = ["xhigh", "high", "medium", "low", "minimal"] as const;
-const THINKING_LEVELS = new Set<string>(EFFORT_SUFFIXES);
-/**
- * Levels each model accepts and the one an unspecified effort gets, as the
- * Hermes client sends them: any other level is an HTTP 400, Gemini 4 rejects
- * `minimal`, and Carbon/Flash-Lite reject `xhigh`.
- */
-const THINKING_BY_MODEL: Record<string, { levels: readonly string[]; fallback: string }> = {
-  "gemini-4-hydrogen": { levels: ["low", "medium", "high", "xhigh"], fallback: "high" },
-  "gemini-4-neon": { levels: ["low", "medium", "high", "xhigh"], fallback: "high" },
-  "gemini-4-carbon": { levels: ["low", "medium", "high"], fallback: "medium" },
-  "gemini-3.5-flash-lite": { levels: ["minimal", "low", "medium", "high"], fallback: "low" },
-  "gemini-flash-lite-latest": { levels: ["minimal", "low", "medium", "high"], fallback: "low" },
-};
+const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh"];
+const EFFORT_SUFFIXES = [...THINKING_LEVELS, "max"];
+
+function resolveEffort(model: string, effort: unknown) {
+  const requested = effort === "max" ? "xhigh" : String(effort);
+  const index = THINKING_LEVELS.indexOf(requested);
+  const spec = googleAiUltraProvider.models.find((item) => item.id === model);
+  if (index === -1) return spec?.defaultThinkingEffort;
+  const distance = (level: string) => Math.abs(THINKING_LEVELS.indexOf(level) - index);
+  return (
+    spec?.supportedThinkingEfforts?.reduce((best, level) =>
+      distance(level) < distance(best) ? level : best
+    ) ?? requested
+  );
+}
 const IMAGE_MIME = new Set([
   "image/png",
   "image/jpeg",
@@ -61,16 +71,50 @@ function coerceText(content: unknown): string {
   return content.map(textOf).join("");
 }
 
-function imageContent(item: unknown): Json | null {
+const MEDIA_TYPES = new Set(["image", "document", "audio", "video"]);
+
+function mediaUrl(block: Json, source: Json, kind: string) {
+  const link = block[`${kind}_url`];
+  const url = typeof link === "string" ? link : record(link).url;
+  return url ?? source.file_data ?? block.file_data ?? source.file_url ?? source.url ?? block.uri;
+}
+
+function inlineMedia(block: Json, source: Json, type: string, data: unknown, mime: unknown) {
+  if (typeof data !== "string" || !data) return null;
+  if (!mime && source.format && type === "audio") mime = `audio/${source.format}`;
+  if (!mime && MEDIA_TYPES.has(String(block.type))) return block;
+  if (typeof mime !== "string") throw new Error("Missing media MIME type");
+  const media = mime === "application/pdf" ? "document" : mime.split("/")[0];
+  const supported =
+    IMAGE_MIME.has(mime) || mime === "application/pdf" || /^(audio|video)\/[\w.+-]+$/.test(mime);
+  if (!supported) throw new Error("Unsupported media MIME type");
+  return { type: media, mime_type: mime, data };
+}
+
+function mediaContent(item: unknown): Json | null {
   const block = record(item);
-  const url = record(block.image_url).url;
-  if (block.type !== "image_url" || typeof url !== "string" || !url.startsWith("data:"))
-    return null;
-  const comma = url.indexOf(",");
-  if (comma < 0) return null;
-  const mime = url.slice(5, comma).split(";")[0].trim().toLowerCase();
-  if (!IMAGE_MIME.has(mime)) return null;
-  return { type: "image", mime_type: mime, data: url.slice(comma + 1) };
+  const kind = String(block.type ?? "")
+    .replace(/^input_/, "")
+    .replace(/_url$/, "");
+  const type = kind === "file" ? "document" : kind;
+  if (!MEDIA_TYPES.has(type)) return null;
+  const source = record(block.source ?? block.file ?? block.input_audio);
+  const url = mediaUrl(block, source, kind);
+  let data = source.data ?? block.data;
+  let mime = source.media_type ?? block.mime_type;
+  if (typeof url === "string") {
+    if (/^https?:\/\//i.test(url)) {
+      const parsed = new URL(url);
+      if (parsed.username || parsed.password)
+        throw new Error("Media URLs cannot include credentials");
+      return { type, uri: url };
+    }
+    const match = /^data:([^;,]{1,100});base64,/i.exec(url);
+    if (!match) throw new Error("Unsupported media URL");
+    mime = match[1].toLowerCase();
+    data = url.slice(match[0].length);
+  }
+  return inlineMedia(block, source, type, data, mime);
 }
 
 function contentBlocks(content: unknown): Json[] {
@@ -78,16 +122,10 @@ function contentBlocks(content: unknown): Json[] {
     const text = coerceText(content);
     return text ? [{ type: "text", text }] : [];
   }
-  const blocks: Json[] = [];
-  for (const item of content) {
+  return content.flatMap((item) => {
     const text = textOf(item);
-    if (text) blocks.push({ type: "text", text });
-    else {
-      const image = imageContent(item);
-      if (image) blocks.push(image);
-    }
-  }
-  return blocks;
+    return text ? [{ type: "text", text }] : (mediaContent(item) ?? []);
+  });
 }
 
 function callArguments(toolCall: Json): Json {
@@ -114,28 +152,30 @@ function toolSignature(source: Json): string | null {
 function isToolResultPart(value: unknown): boolean {
   const part = record(value);
   if (part.type === "text") return typeof part.text === "string";
-  return part.type === "image" && (typeof part.data === "string" || typeof part.uri === "string");
+  return (
+    MEDIA_TYPES.has(String(part.type)) &&
+    (typeof part.data === "string" || typeof part.uri === "string")
+  );
 }
 
 function toolResultValue(content: unknown): unknown {
   if (Array.isArray(content)) {
     if (!content.length) return "[]";
-    const parts = content.flatMap((item) =>
-      record(item).type === "image_url" ? (imageContent(item) ?? []) : [item]
-    );
-    if (!parts.every(isToolResultPart)) return JSON.stringify(parts);
-    if (parts.some((item) => record(item).type === "image")) return parts;
+    const parts = content.map((item) => mediaContent(item) ?? item);
+    if (!parts.every(isToolResultPart)) return JSON.stringify(content);
+    if (parts.some((item) => record(item).type !== "text")) return parts;
   } else if (content && typeof content === "object") {
     return content;
   }
-  const text = coerceText(content);
+  const text = Array.isArray(content) ? content.map(textOf).join("\n") : coerceText(content);
   const first = text.trimStart()[0];
   if (first !== "{" && first !== "[") return text;
   try {
     const parsed: unknown = JSON.parse(text);
     // Interactions reserves arrays for typed content, not arbitrary lists returned by tools.
-    if (Array.isArray(parsed) && (!parsed.length || !parsed.every(isToolResultPart))) return text;
-    return parsed;
+    if (!Array.isArray(parsed)) return parsed;
+    const parts = parsed.map((item) => mediaContent(item) ?? item);
+    return parts.length && parts.every(isToolResultPart) ? parts : text;
   } catch {
     return text;
   }
@@ -143,45 +183,54 @@ function toolResultValue(content: unknown): unknown {
 
 function functionResult(message: Json, names: Map<string, string>): Json {
   const callId = String(message.tool_call_id ?? "");
-  const result = toolResultValue(message.content);
+  const content = message.content;
+  const marked = typeof content === "string" && /^\[tool_error: true\](?:\n|$)/.test(content);
+  const result = toolResultValue(marked ? content.slice("[tool_error: true]\n".length) : content);
   const step: Json = { type: "function_result", call_id: callId, result };
+  if (marked || message.is_error === true) step.is_error = true;
   const name = names.get(callId) || message.name;
   if (typeof name === "string" && name) step.name = name;
   return step;
 }
 
-function assistantSteps(message: Json, names: Map<string, string>): Json[] {
+function assistantSteps(message: Json, names: Map<string, string>, scope?: string): Json[] {
   const steps: Json[] = [];
   const replayed = new Set<string>();
-  const toolCalls = Array.isArray(message.tool_calls)
-    ? message.tool_calls.map(record).filter((tc) => Object.keys(tc).length > 0)
-    : [];
-  const pushThought = (signature: string | null) => {
-    if (!signature || replayed.has(signature)) return;
-    replayed.add(signature);
-    steps.push({ type: "thought", signature });
-  };
+  const calls = Array.isArray(message.tool_calls) ? message.tool_calls.map(record) : [];
   const text = contentBlocks(message.content).filter((block) => block.type === "text");
-  if (text.length > 0) {
-    pushThought(toolSignature(message));
-    steps.push({ type: "model_output", content: text });
-  }
-  for (const [index, toolCall] of toolCalls.entries()) {
-    const fn = record(toolCall.function);
+  const pushThoughts = (signatures: string[]) => {
+    for (const signature of signatures) {
+      if (replayed.has(signature)) continue;
+      replayed.add(signature);
+      steps.push({ type: "thought", signature });
+    }
+  };
+  const signed = calls.map((call) => replaySignatures(scope, call.id, toolSignature(call)));
+  const leading = signed.find((entry) => entry.thoughts.length);
+  pushThoughts(
+    leading?.thoughts ?? replaySignatures(undefined, null, toolSignature(message)).thoughts
+  );
+  if (calls.length && !steps.length && !signed[0]?.own) pushThoughts([SKIP_SIGNATURE]);
+  if (text.length) steps.push({ type: "model_output", content: text });
+  for (const [index, call] of calls.entries()) {
+    const fn = record(call.function);
     const name = typeof fn.name === "string" ? fn.name : "";
-    const callId = typeof toolCall.id === "string" && toolCall.id ? toolCall.id : `call_${index}`;
-    names.set(callId, name);
-    pushThought(toolSignature(toolCall));
-    steps.push({ type: "function_call", id: callId, name, arguments: callArguments(toolCall) });
-  }
-  if (text.length === 0 && toolCalls.length === 0) pushThought(toolSignature(message));
-  if (toolCalls.length > 0 && steps[0]?.type !== "thought") {
-    steps.unshift({ type: "thought", signature: SKIP_SIGNATURE });
+    const id = typeof call.id === "string" && call.id ? call.id : `call_${names.size}`;
+    names.set(id, name);
+    const { thoughts, own } = signed[index];
+    pushThoughts(thoughts);
+    steps.push({
+      type: "function_call",
+      id,
+      name,
+      arguments: callArguments(call),
+      ...(own ? { signature: own } : {}),
+    });
   }
   return steps;
 }
 
-function buildSteps(messages: unknown): { steps: Json[]; system: string | null } {
+function buildSteps(messages: unknown, scope?: string): { steps: Json[]; system: string | null } {
   const system: string[] = [];
   const steps: Json[] = [];
   const names = new Map<string, string>();
@@ -189,17 +238,16 @@ function buildSteps(messages: unknown): { steps: Json[]; system: string | null }
     const message = record(raw);
     const role = typeof message.role === "string" ? message.role : "user";
     if (role === "system" || role === "developer") {
-      system.push(coerceText(message.content));
+      const text = coerceText(message.content);
+      if (!steps.length) system.push(text);
+      else if (text) steps.push({ type: "system_input", content: [{ type: "text", text }] });
     } else if (role === "tool" || role === "function") {
       steps.push(functionResult(message, names));
     } else if (role === "assistant") {
-      steps.push(...assistantSteps(message, names));
+      steps.push(...assistantSteps(message, names, scope));
     } else {
       const blocks = contentBlocks(message.content);
-      if (blocks.length === 0) continue;
-      const last = steps[steps.length - 1];
-      if (last?.type === "user_input") (last.content as Json[]).push(...blocks);
-      else steps.push({ type: "user_input", content: blocks });
+      if (blocks.length) steps.push({ type: "user_input", content: blocks });
     }
   }
   const joined = system.filter(Boolean).join("\n").trim();
@@ -222,7 +270,7 @@ function toolsOf(tools: unknown): Json[] {
 function toolChoiceOf(choice: unknown): Json | null {
   if (typeof choice === "string") {
     if (choice === "auto") return { allowed_tools: { mode: "auto" } };
-    if (choice === "required") return { allowed_tools: { mode: "any" } };
+    if (choice === "required" || choice === "any") return { allowed_tools: { mode: "any" } };
     if (choice === "none") return { allowed_tools: { mode: "none" } };
     return null;
   }
@@ -249,23 +297,18 @@ function bareModel(model: string): { model: string; effort: string | null } {
   return { model, effort: null };
 }
 
-function buildRequest(input: ExecuteInput): Json {
+function buildRequest(input: ExecuteInput, scope?: string): Json {
   const body = record(input.body);
   const { model, effort } = bareModel(input.model);
-  const { steps, system } = buildSteps(body.messages);
+  const { steps, system } = buildSteps(body.messages, scope);
   const tools = toolsOf(body.tools);
-  const requestedEffort = typeof body.reasoning_effort === "string" ? body.reasoning_effort : null;
-  const requested = [effort, requestedEffort].find(
-    (value): value is string => typeof value === "string" && THINKING_LEVELS.has(value)
+  const thinkingLevel = resolveEffort(
+    model,
+    effort ??
+      body.reasoning_effort ??
+      record(body.output_config).effort ??
+      record(body.reasoning).effort
   );
-  // A suffix pins the level; otherwise the caller decides and an unset effort
-  // takes the model's default rather than sending no thinking config at all.
-  const modelThinking = THINKING_BY_MODEL[model];
-  const thinkingLevel = modelThinking
-    ? requested && modelThinking.levels.includes(requested)
-      ? requested
-      : modelThinking.fallback
-    : requested;
   const maxTokens =
     Number(body.max_tokens) || Number(body.max_completion_tokens) || DEFAULT_MAX_OUTPUT_TOKENS;
   const generation: Json = { max_output_tokens: maxTokens };
@@ -277,6 +320,7 @@ function buildRequest(input: ExecuteInput): Json {
     generation.stop_sequences = Array.isArray(body.stop) ? body.stop : [String(body.stop)];
   const choice = tools.length > 0 ? toolChoiceOf(body.tool_choice) : null;
   if (choice) generation.tool_choice = choice;
+  if (input.stream && tools.length) generation.stream_function_call_arguments = true;
   const request: Json = { model, input: steps, store: false, generation_config: generation };
   if (system) request.system_instruction = system;
   if (tools.length > 0) request.tools = tools;
@@ -287,28 +331,50 @@ function buildRequest(input: ExecuteInput): Json {
   return request;
 }
 
-function usageOf(usage: unknown): Json {
-  const source = record(usage);
-  const count = (key: string) => {
-    const value = Number(source[key]);
-    return Number.isFinite(value) ? value : 0;
+// Interactions reports cumulative snapshots. A later event can omit any counter.
+function collectUsage(value: unknown, counts: Record<string, number>) {
+  const source = record(value);
+  for (const key of [
+    "total_input_tokens",
+    "total_cached_tokens",
+    "total_output_tokens",
+    "total_thought_tokens",
+    "total_tokens",
+  ]) {
+    const count = parseCacheReadCounter(source[key]);
+    if (count !== null) counts[key] = count;
+  }
+}
+
+function usageOf(usage: unknown, counts: Record<string, number> = {}): Json {
+  collectUsage(usage, counts);
+  const input = counts.total_input_tokens;
+  const cached = counts.total_cached_tokens;
+  const output = counts.total_output_tokens;
+  const thoughts = counts.total_thought_tokens;
+  const receipt: Json = {
+    prompt_tokens: input,
+    completion_tokens: output === undefined ? thoughts : output + (thoughts ?? 0),
+    total_tokens: counts.total_tokens,
+    ...(cached !== undefined && { prompt_tokens_details: { cached_tokens: cached } }),
+    ...(thoughts !== undefined && { completion_tokens_details: { reasoning_tokens: thoughts } }),
   };
-  const thoughts = count("total_thought_tokens");
-  return {
-    prompt_tokens: count("total_input_tokens"),
-    completion_tokens: count("total_output_tokens") + thoughts,
-    total_tokens: count("total_tokens"),
-    prompt_tokens_details: { cached_tokens: count("total_cached_tokens") },
-    completion_tokens_details: { reasoning_tokens: thoughts },
-  };
+  if (output === undefined && thoughts !== undefined)
+    receipt.usage_evidence = deriveUsageEvidence({ ...receipt, completion_tokens: undefined });
+  return receipt;
+}
+
+const LIMITED = new Set(["incomplete", "budget_exceeded", "requires_continuation"]);
+function validStatus(status: unknown): status is string {
+  return (
+    typeof status === "string" &&
+    (status === "completed" || status === "requires_action" || LIMITED.has(status))
+  );
 }
 
 function finishReason(status: string, hasTools: boolean): string {
-  const mapped =
-    status === "incomplete" || status === "budget_exceeded" || status === "requires_continuation"
-      ? "length"
-      : "stop";
-  return hasTools && mapped === "stop" ? "tool_calls" : mapped;
+  if (LIMITED.has(status)) return "length";
+  return hasTools || status === "requires_action" ? "tool_calls" : "stop";
 }
 
 function stepText(step: Json): string {
@@ -369,8 +435,26 @@ function messageOf(interaction: Json): Json {
   };
 }
 
-function completionResponse(model: string, interaction: Json): Response {
+const PARALLEL_ERROR =
+  "Google AI Ultra returned parallel calls when only one tool call was allowed";
+
+function completionResponse(
+  model: string,
+  interaction: Json,
+  scope?: string,
+  serial = false
+): Response {
+  if (!Array.isArray(interaction.steps) || !validStatus(interaction.status)) {
+    return errorResponse(502, "Google AI Ultra returned an invalid or failed interaction");
+  }
+  if (
+    serial &&
+    interaction.steps.filter((step) => record(step).type === "function_call").length > 1
+  ) {
+    return errorResponse(502, PARALLEL_ERROR);
+  }
   const { message, finish, usage } = messageOf(interaction);
+  rememberSignatures(scope, interaction.steps.map(record));
   const envelope = {
     id: `chatcmpl-${Math.random().toString(36).slice(2, 14)}`,
     object: "chat.completion",
@@ -410,12 +494,17 @@ function parseUpstreamEvent(payload: string): Json | null {
   }
 }
 
-function sseResponse(upstream: Response, model: string): Response {
+function sseResponse(upstream: Response, model: string, scope?: string, serial = false): Response {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
+  const reader = upstream.body?.getReader();
+  let closed = false;
   const stream = new ReadableStream<Uint8Array>({
+    cancel(reason) {
+      closed = true;
+      return reader?.cancel(reason);
+    },
     async start(controller) {
-      let closed = false;
       const push = (text: string) => {
         if (!closed) controller.enqueue(encoder.encode(text));
       };
@@ -429,8 +518,8 @@ function sseResponse(upstream: Response, model: string): Response {
       let signature: string | null = null;
       let outputSignature: string | null = null;
       let toolCalls = 0;
-      let offset = 0;
-      let completed = false;
+      let checkpoint: Json | undefined;
+      const counts: Record<string, number> = {};
       const emitSignature = () => {
         if (!signature || signature === outputSignature) return;
         outputSignature = signature;
@@ -460,24 +549,38 @@ function sseResponse(upstream: Response, model: string): Response {
           })
         );
       };
+      const finish = (interaction: Json) => {
+        const status = interaction.status ?? checkpoint?.status;
+        if (!validStatus(status))
+          throw new Error("Google AI Ultra interaction failed or was cancelled");
+        for (const entry of steps.values()) {
+          if (entry.type === "function_call" && !entry.sent) toolDelta(entry, "{}", false);
+        }
+        rememberSignatures(scope, steps.values());
+        push(
+          streamChunk(
+            model,
+            { content: null },
+            finishReason(status, toolCalls > 0),
+            usageOf(interaction.usage, counts)
+          )
+        );
+        done();
+      };
       const handle = (event: Json) => {
         const type = event.event_type;
-        if (type === "interaction.created") return;
-        if (type === "error") {
-          const error = record(event.error);
-          push(
-            `data: ${JSON.stringify({ error: { message: String(error.message ?? "Gemini stream error"), type: "upstream_error" } })}\n\n`
-          );
-          return;
-        }
+        if (type === "error") throw new Error("Google AI Ultra stream failed");
         if (type === "interaction.status_update") {
-          if (typeof event.continuation_token === "string") void event.continuation_token;
+          if (event.status === "failed" || event.status === "cancelled")
+            throw new Error("Google AI Ultra interaction failed or was cancelled");
+          collectUsage(event.usage, counts);
+          checkpoint = event;
           return;
         }
+        const index = Number(event.index) || 0;
         if (type === "step.start") {
           const step = record(event.step);
-          const index = offset + (Number(event.index) || 0);
-          const entry: Json = { type: step.type };
+          const entry: Json = { type: step.type, signature: step.signature };
           steps.set(index, entry);
           if (step.type === "thought") {
             if (typeof step.signature === "string" && step.signature) signature = step.signature;
@@ -490,6 +593,7 @@ function sseResponse(upstream: Response, model: string): Response {
               if (text) push(streamChunk(model, { content: text }));
             }
           } else if (step.type === "function_call") {
+            if (serial && toolCalls) throw new Error(PARALLEL_ERROR);
             entry.index = toolCalls;
             entry.id = typeof step.id === "string" && step.id ? step.id : `call_${toolCalls}`;
             entry.name = typeof step.name === "string" ? step.name : "";
@@ -506,7 +610,7 @@ function sseResponse(upstream: Response, model: string): Response {
           return;
         }
         if (type === "step.delta") {
-          const entry = steps.get(offset + (Number(event.index) || 0));
+          const entry = steps.get(index);
           const delta = record(event.delta);
           if (!entry) return;
           if (delta.type === "text" && typeof delta.text === "string" && delta.text) {
@@ -520,7 +624,8 @@ function sseResponse(upstream: Response, model: string): Response {
             typeof delta.signature === "string" &&
             delta.signature
           ) {
-            signature = delta.signature;
+            entry.signature = delta.signature;
+            if (entry.type !== "function_call") signature = delta.signature;
             if (entry.type === "model_output") emitSignature();
           } else if (
             delta.type === "arguments_delta" &&
@@ -533,65 +638,47 @@ function sseResponse(upstream: Response, model: string): Response {
           return;
         }
         if (type === "step.stop") {
-          const entry = steps.get(offset + (Number(event.index) || 0));
+          const entry = steps.get(index);
           if (entry?.type === "function_call" && !entry.sent) {
             entry.sent = true;
             toolDelta(entry, "{}", false);
           }
           return;
         }
-        if (type === "interaction.completed") {
-          completed = true;
-          const interaction = record(event.interaction);
-          const status = typeof interaction.status === "string" ? interaction.status : "completed";
-          if (status === "failed") {
-            const first = record(
-              Array.isArray(interaction.errors) ? interaction.errors[0] : interaction.errors
-            );
-            push(
-              `data: ${JSON.stringify({ error: { message: String(first.message ?? "Gemini interaction failed"), type: "upstream_error" } })}\n\n`
-            );
-            done();
-            return;
-          }
-          steps.clear();
-          const finish = finishReason(status, toolCalls > 0);
-          push(streamChunk(model, { content: null }, finish, usageOf(interaction.usage)));
-          done();
-        }
+        if (type === "interaction.completed") finish(record(event.interaction));
       };
       try {
-        if (!upstream.body) throw new Error("empty upstream stream");
-        const reader = upstream.body.getReader();
+        if (!reader) throw new Error("Empty Google AI Ultra stream");
         let buffer = "";
-        for (;;) {
+        read: while (!closed) {
           const { done: eof, value } = await reader.read();
-          if (eof) break;
-          buffer += decoder.decode(value, { stream: true });
-          let newline = buffer.indexOf("\n");
-          while (newline >= 0) {
-            const line = buffer.slice(0, newline).trimEnd();
-            buffer = buffer.slice(newline + 1);
-            if (line.startsWith("data: ")) {
-              const payload = line.slice(6);
-              if (payload === "[DONE]") break;
-              const event = parseUpstreamEvent(payload);
-              if (event) handle(event);
-            }
-            newline = buffer.indexOf("\n");
+          buffer += decoder.decode(value, { stream: !eof });
+          const lines = buffer.split("\n");
+          buffer = eof ? "" : lines.pop()!;
+          for (const line of lines) {
+            if (closed) break read;
+            if (!line.startsWith("data:")) continue;
+            const payload = line.slice(5).trim();
+            if (payload === "[DONE]") break read;
+            const event = parseUpstreamEvent(payload);
+            if (!event) throw new Error("Malformed Google AI Ultra stream event");
+            handle(event);
           }
+          if (eof) break;
         }
-        if (!completed) push(streamChunk(model, { content: null }, "stop"));
-        done();
+        if (!closed) {
+          if (checkpoint && LIMITED.has(String(checkpoint.status))) finish(checkpoint);
+          else throw new Error("Google AI Ultra stream ended before interaction.completed");
+        }
       } catch (error) {
-        push(
-          `data: ${JSON.stringify({ error: { message: sanitizeErrorMessage(error instanceof Error ? error.message : String(error)), type: "stream_error" } })}\n\n`
+        const message = sanitizeErrorMessage(
+          error instanceof Error ? error.message : String(error)
         );
-        try {
-          done();
-        } catch {
-          /* already closed */
-        }
+        push(`data: ${JSON.stringify({ error: { message, type: "stream_error" } })}\n\n`);
+        done();
+      } finally {
+        await reader?.cancel().catch(() => undefined);
+        reader?.releaseLock();
       }
     },
   });
@@ -633,7 +720,7 @@ export class GoogleAiUltraExecutor extends BaseExecutor {
 
   override async execute(input: ExecuteInput): Promise<ExecutorExecuteResult> {
     let credentials = input.credentials;
-    if (this.needsRefresh(credentials)) {
+    if (credentials.refreshToken && (!credentials.accessToken || this.needsRefresh(credentials))) {
       try {
         const updated = await runWithOnPersist(
           input.onCredentialsRefreshed
@@ -646,20 +733,18 @@ export class GoogleAiUltraExecutor extends BaseExecutor {
         if (updated && "accessToken" in updated && updated.accessToken) {
           credentials = { ...credentials, ...updated };
         }
-      } catch (error) {
-        input.log?.warn?.(
-          "TOKEN",
-          `google-ai-ultra-hermes proactive refresh failed: ${error instanceof Error ? error.message : String(error)}`
-        );
+      } catch {
+        input.log?.warn?.("TOKEN", "google-ai-ultra-hermes proactive refresh failed");
       }
     }
     const token = credentials.accessToken;
     if (!token)
       return errorResponse(401, "Google AI Ultra connection has no access token. Sign in again.");
 
+    const scope = signatureScope(credentials.connectionId, input.model);
     let body: Json;
     try {
-      body = buildRequest({ ...input, credentials });
+      body = buildRequest(input, scope);
     } catch (error) {
       return errorResponse(
         400,
@@ -693,11 +778,20 @@ export class GoogleAiUltraExecutor extends BaseExecutor {
       );
     }
     if (!response.ok) return upstreamError(response);
-    if (!input.stream) {
-      const interaction = record(await response.json().catch(() => ({})));
-      return completionResponse(input.model, interaction);
-    }
-    return sseResponse(response, input.model);
+    const serial = record(input.body).parallel_tool_calls === false;
+    const translated = input.stream
+      ? sseResponse(response, input.model, scope, serial)
+      : completionResponse(
+          input.model,
+          record(await response.json().catch(() => ({}))),
+          scope,
+          serial
+        );
+    return {
+      response: translated,
+      model: body.model,
+      transformedBody: hermesRequestMetadata(body),
+    };
   }
 }
 

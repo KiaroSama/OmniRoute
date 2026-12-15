@@ -9,6 +9,7 @@
  * account's buckets, the CLI is installed and signed in, which is the only
  * thing this transport's health means.
  */
+import type { AgyProxyDecision } from "@omniroute/open-sse/services/agyCliProxy.ts";
 import { getAgyCliUsage } from "@omniroute/open-sse/services/usage/agyCli.ts";
 import { isAgyAcpConnection } from "@omniroute/open-sse/services/agyTransport.ts";
 import { makeDiagnosis } from "./codexAppServerHealth";
@@ -39,7 +40,7 @@ export async function testAgyAcpConnection(
     provider?: unknown;
     providerSpecificData?: unknown;
   },
-  options: { allowLocalSpawn?: boolean } = {}
+  options: { allowLocalSpawn?: boolean; proxyDecision?: AgyProxyDecision } = {}
 ): Promise<AcpHealth | null> {
   if (!isAgyAcpConnection(connection)) return null;
 
@@ -69,9 +70,20 @@ export async function testAgyAcpConnection(
       provider: typeof connection.provider === "string" ? connection.provider : undefined,
       providerSpecificData: connection.providerSpecificData,
     },
-    { timeoutMs: ACP_PROBE_TIMEOUT_MS }
+    { timeoutMs: ACP_PROBE_TIMEOUT_MS, forceRefresh: true, proxyDecision: options.proxyDecision }
   );
   const latencyMs = Date.now() - startedAt;
+  if (usage.proxyUnavailable) {
+    const error = usage.message ?? "The assigned proxy is unavailable";
+    return {
+      valid: false,
+      skipped: true,
+      error,
+      refreshed: false,
+      diagnosis: makeDiagnosis("runtime_error", "local", error, "agy_acp_proxy_unavailable"),
+      latencyMs,
+    };
+  }
 
   // A reading with no buckets and no message is still not a pass: the CLI
   // answered, but it reported nothing about the account, and "unknown" must
@@ -87,13 +99,17 @@ export async function testAgyAcpConnection(
     };
   }
 
-  // `message` is the CLI's own failure text (missing binary, signed out, a
-  // spawn error). It is shown as-is because it names the operator's next step
-  // and contains no credential — it comes from a local process, not an
-  // upstream body.
-  const error =
-    usage.message ||
-    "agy: the CLI answered but reported no quota for this account. Run `agy` once and sign in.";
+  const error = usage.message || "agy: no quota reading was available.";
+  if (!usage.signInRequired) {
+    return {
+      valid: false,
+      skipped: true,
+      error,
+      refreshed: false,
+      diagnosis: makeDiagnosis("runtime_error", "local", error, "agy_acp_cli_unavailable"),
+      latencyMs,
+    };
+  }
   return {
     valid: false,
     error,

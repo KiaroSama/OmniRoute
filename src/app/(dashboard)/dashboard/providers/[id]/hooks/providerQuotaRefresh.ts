@@ -1,3 +1,6 @@
+import { hasMeasuredWindows } from "@omniroute/open-sse/services/antigravityQuotaFamily.ts";
+import { hasMeasuredQuotaReading } from "@/lib/usage/measuredQuotaReading";
+
 export interface QuotaRefreshState {
   status: "loading" | "fresh" | "partial" | "stale" | "error";
   missingWindows?: Array<"session" | "weekly">;
@@ -32,8 +35,20 @@ function validWindow(value: unknown): boolean {
 export function classifyQuotaObservation(value: unknown, providerId?: string): QuotaRefreshState {
   const usage = record(value);
   if (!usage) return { status: "error" };
-  if (providerId !== "codex") return { status: "fresh" };
   if (usage._stale === true) return { status: "stale" };
+  if (hasMeasuredWindows(providerId)) {
+    return { status: hasMeasuredQuotaReading(usage) ? "fresh" : "error" };
+  }
+  if (providerId !== "codex") {
+    const quotas = record(usage.quotas);
+    const hasQuotas = Boolean(quotas && Object.keys(quotas).length > 0);
+    const modelQuotas = record(usage.modelQuotas);
+    const hasModelQuotas = Boolean(modelQuotas && Object.keys(modelQuotas).length > 0);
+    if ((usage.error || usage.message) && !hasQuotas && !hasModelQuotas) {
+      return { status: "error" };
+    }
+    return { status: "fresh" };
+  }
   if (usage.error || usage.message) return { status: "error" };
   const quotas = record(usage.quotas) ?? {};
   const missingWindows = (["session", "weekly"] as const).filter(

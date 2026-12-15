@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
+import { AntigravityExecutor } from "../../../open-sse/executors/antigravity.ts";
 import { handleChatCore } from "../../../open-sse/handlers/chatCore.ts";
+import { runWithCapture } from "../../../open-sse/utils/providerRequestLogging.ts";
+import { withTransport } from "../agy-acp-fake.ts";
 import { getDbInstance, resetDbInstance } from "../../../src/lib/db/core.ts";
 import {
   clearNoneHonoredCache,
@@ -143,6 +146,81 @@ test("opt-in keeps wider collection off for no-log and metadata-only requests", 
     assert.equal(row.reasoning_effort_requested, null);
     assert.equal(row.reasoning_effort_upstream, null);
   }
+});
+
+test("ACP logs the selected level separately from requested effort, only when enabled", async () => {
+  await withTransport("turn-config", async ({ fake, log }) => {
+    const previousPath = process.env.AGY_PATH;
+    const previousFetch = globalThis.fetch;
+    process.env.AGY_PATH = fake.path;
+    try {
+      const executor = new AntigravityExecutor();
+      for (const [model, stream] of [
+        ["claude-opus-5-5", false],
+        ["gemini-3.8-flash", true],
+      ] as const) {
+        const body = {
+          request: {
+            reasoning_effort: "max",
+            contents: [{ role: "user", parts: [{ text: "hi" }] }],
+          },
+        };
+        let captured: unknown;
+        process.env.OMNIROUTE_LOG_ALL_REASONING_EFFORT = "true";
+        const result = await runWithCapture(
+          {
+            capture(request) {
+              captured = request.body;
+            },
+            body: (fallback) => captured ?? fallback,
+          },
+          () =>
+            executor.execute({
+              model,
+              stream,
+              body,
+              credentials: { providerSpecificData: { transport: "acp" } },
+              signal: AbortSignal.timeout(8_000),
+            })
+        );
+        assert.ok("transformedBody" in result);
+        assert.equal(result.response.status, 200);
+        assert.ok(captured);
+        assert.equal(JSON.stringify(captured), "{}");
+        const request = {
+          model,
+          provider: "agy-acp",
+          clientRequestBody: { output_config: { effort: "max" } },
+          upstreamRequestBody: captured,
+        };
+        await result.response.text();
+        assert.equal(body.request.reasoning_effort, "max");
+        assert.equal(JSON.stringify(result.transformedBody), JSON.stringify(body));
+        assert.deepEqual(await recordEffort(request), {
+          reasoning_source: null,
+          reasoning_effort_requested: "max",
+          reasoning_effort_upstream: "high",
+        });
+        assert.equal(
+          (await recordEffort({ ...request, noLog: true })).reasoning_effort_upstream,
+          null
+        );
+        assert.equal((await recordEffort(request, true)).reasoning_effort_upstream, null);
+        delete process.env.OMNIROUTE_LOG_ALL_REASONING_EFFORT;
+        assert.equal((await recordEffort(request)).reasoning_effort_upstream, null);
+      }
+      assert.deepEqual(
+        log()
+          .filter((e) => e.id === "thought_level")
+          .map((e) => e.value),
+        ["high", "high"]
+      );
+    } finally {
+      globalThis.fetch = previousFetch;
+      if (previousPath === undefined) delete process.env.AGY_PATH;
+      else process.env.AGY_PATH = previousPath;
+    }
+  });
 });
 
 test("opt-in records failed requests but only successful new samples inform compliance", async () => {

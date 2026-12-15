@@ -128,6 +128,9 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     // Fal inference uses the scoped quota-preflight resolver; existing-job reads
     // cannot dispatch. Ownership, connection limits and later-message budgets are route-tested.
     "src/lib/fal/runtime.ts": 1,
+    // Native media rejects managed keys at preparation and Messages admission.
+    // Quota preflight is pinned to the single permitted OAuth connection (class B).
+    "src/lib/nativeMedia/codex.ts": 1,
     "src/lib/images/adobeFireflyEdit.ts": 1,
     // PR #11390: second site is the generic derived-provider listing fallback —
     // read-only key presence probe used to decide whether a configured chat
@@ -182,6 +185,8 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     // token (the same shape as the family-cooldown persist above). It never picks a
     // connection for dispatch: the caller names the connection it already holds.
     "open-sse/services/sensenovaQuotaFetcher.ts": 1,
+    // Hermes reads only the named quota account, without selecting an inference target.
+    "open-sse/services/googleAiUltraQuotaFetcher.ts": 1,
     // #12864: on the first REQUEST_REJECTED refusal seen by this process the
     // streak seeder reads the row's lastErrorType/lastErrorAt so a crash loop
     // cannot reset the backoff count on every boot — a state read, not dispatch.
@@ -253,6 +258,8 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     // operator disable that landed mid-probe is honored — a state re-read of the connection
     // under test, never a connection selection (class C).
     "src/app/api/providers/[id]/test/route.ts": 1,
+    // Local image generation is auxiliary dispatch, even for a caller-selected account.
+    "src/app/api/providers/agy-acp/images/route.ts": 1,
     "src/app/api/providers/bulk/route.ts": 1,
     "src/app/api/providers/client/route.ts": 1,
     "src/app/api/providers/free-onboarding/route.ts": 2,
@@ -373,7 +380,8 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     // #15891: after a successful refresh, getRefreshRecoveryUpdate() re-reads the row's
     // rateLimitedUntil so it does not clear an active cooldown's diagnostics — a state
     // read, not connection selection or dispatch, class C like its siblings (3 -> 4).
-    "src/lib/tokenHealthCheck.ts": 4,
+    // CLI-owned ACP rows have authType none and need a separate sign-in state read.
+    "src/lib/tokenHealthCheck.ts": 5,
     "src/lib/tokenHealthCheckCopilot.ts": 1,
     // Selective provider-account transfer: one read of every connection to build the
     // catalog, the export selection and the import match set. Read-only state, no dispatch.
@@ -406,7 +414,8 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     // The fifth site re-reads the row after a live usage fetch only to compare the stored API key
     // with the one the fetch used (an edit during the fetch retires the reading). It is a
     // read-back guard, never selection or dispatch, so the class stays the same.
-    "src/lib/usage/providerLimits.ts": 5,
+    // The cache sweep also reads active CLI-owned ACP accounts outside the OAuth group.
+    "src/lib/usage/providerLimits.ts": 6,
     // #4305 port: after a confirmed reset-credit redemption (whose caller already passed
     // the auxiliary-lease gate) the row is re-read only to check its terminal/codex-scope
     // state before lifting the local quota cooldown — a state read, never connection
@@ -430,6 +439,9 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     // `museSessionIsOwned` deciding whether provider failover may change provider.
     "src/sse/handlers/chat/museOwnership.ts": 2,
     "src/sse/handlers/chatHelpers.ts": 1,
+    // After quota preflight, Astra rechecks the catalog for the already selected
+    // connection. This state read (class C) cannot select or dispatch to a new account.
+    "src/sse/services/astraInventory.ts": 1,
     "src/sse/services/auth.ts": 4,
   },
 };
@@ -467,6 +479,7 @@ const CLASSIFICATION: Record<InventoryKind, Record<string, BypassClass>> = {
         "open-sse/services/alibabaFreeTierQuotaFetcher.ts",
         "open-sse/services/combo/executeTargetGates.ts",
         "open-sse/services/tokenRefresh.ts",
+        "src/app/api/providers/agy-acp/images/route.ts",
         "src/app/api/translator/send/route.ts",
         "src/lib/cliproxyCompat/managementApi.ts",
         "src/lib/credentialHealth/scheduler.ts",
@@ -582,6 +595,7 @@ test("managed request surfaces are fenced centrally or rejected before independe
   const internalKeys = fs.readFileSync(path.join(REPO_ROOT, "src/lib/db/apiKeys.ts"), "utf8");
   const auxiliaryIsolationSources = [
     "src/app/api/providers/[id]/models/route.ts",
+    "src/app/api/providers/agy-acp/images/dispatch.ts",
     "src/app/api/usage/codex-reset-credit/route.ts",
     "src/app/api/translator/send/route.ts",
     "src/app/api/translator/translate/route.ts",

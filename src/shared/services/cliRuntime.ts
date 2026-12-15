@@ -5,14 +5,14 @@ import path from "path";
 import { spawn } from "child_process";
 import { getHermesHome } from "@/lib/cli-helper/config-generator/hermesHome";
 import { getPiModelsPath } from "./piConfig";
-import { getCachedLoginShellPath, mergeShellPath } from "./loginShellPath";
+import { ensureLoginShellPath, getCachedLoginShellPath, mergeShellPath } from "./loginShellPath";
 import { withSettingsFallback } from "./cliInstallFallback";
 import { GROK_BUILD_RUNTIME_ENTRY, AMP_RUNTIME_ENTRY } from "./cliRuntimeGrokBuild";
 import { WHYCODES_RUNTIME_ENTRY } from "./cliRuntimeWhyCodes";
 import { isLocationTrusted, findKnownPathMatch } from "./cliRuntimeKnownPath";
 import { buildHealthcheckPath } from "./cliRuntimeHealthcheckPath";
 import { appendWindowsKnownBinPaths, mergeWindowsLookupPath } from "./cliRuntimeWindowsNode";
-import { getNpmGlobalPrefix } from "./cliRuntimeNpmPrefix";
+import { ensureNpmGlobalPrefix, getNpmGlobalPrefix } from "./cliRuntimeNpmPrefix";
 import {
   findRunnableAlternate,
   listPosixPathCandidates,
@@ -31,6 +31,13 @@ import {
   getCliIntegration,
   listCliIntegrationIds,
 } from "../constants/cliIntegrationManifest";
+import {
+  getManagedCliCommand,
+  getManagedCliRoot,
+  getManagedCliSelection,
+  type ManagedCliSelection,
+} from "./managedCliRuntime";
+import { resolveManagedCliInvocation } from "./managedCliLaunch";
 const VALID_RUNTIME_MODES = new Set(["auto", "host", "container"]);
 const FALSE_VALUES = new Set(["0", "false", "no", "off"]);
 
@@ -384,6 +391,19 @@ export const normalizeCliToolId = (toolId: string): string => {
   return CLI_TOOL_ALIASES[normalized] || normalized;
 };
 
+// Keep the verified entry paired with its command if activation changes during discovery.
+export function selectCliLaunch(toolId: string, explicit?: string) {
+  const id = normalizeCliToolId(toolId);
+  const tool = CLI_TOOLS[id];
+  const override = explicit || (tool && process.env[tool.envBinKey]?.trim());
+  const selected = override ? undefined : (getManagedCliSelection(id) ?? undefined);
+  const command: string = override || selected?.installation.command || tool?.defaultCommand || id;
+  return {
+    command,
+    resolveManaged: (resolved: string) => resolveManagedCliInvocation(resolved, [], selected),
+  };
+}
+
 // This module is bundled on Linux for Windows installations. Turbopack can
 // constant-fold process.platform at build time and strip the Windows discovery
 // and where.exe branches, leaving CLI binaries undetectable on Windows (#17157).
@@ -429,13 +449,22 @@ const runProcess = (
     env,
     timeoutMs = 3000,
     useShell = shouldUseShellForCommand(command),
+    managedSelection,
   }: {
     env?: Record<string, string | undefined>;
     timeoutMs?: number;
     useShell?: boolean;
+    managedSelection?: ManagedCliSelection;
   } = {}
 ): Promise<any> =>
   new Promise((resolve) => {
+    try {
+      const managed = resolveManagedCliInvocation(command, args, managedSelection);
+      if (managed) ({ command, args, useShell } = managed);
+    } catch {
+      resolve({ ok: false, stdout: "", stderr: "invalid managed CLI executable", exitCode: -1 });
+      return;
+    }
     // Guard: reject commands with shell metacharacters — command comes from
     // server-controlled env vars/config, not HTTP input, but belt-and-suspenders.
     if (/[;&|`$<>\n\r]/.test(command)) {
@@ -609,6 +638,7 @@ const getExpectedParentPaths = (): string[] => {
     validatedProgramFiles,
     validatedProgramFilesX86,
     npmPrefix,
+    getManagedCliRoot(),
   ].filter(Boolean);
 };
 
@@ -632,10 +662,15 @@ const getExtraPaths = () =>
  * Checks npm global prefix, NVM locations, standalone installer paths.
  * Works on all platforms — Windows checks .cmd wrappers, Linux/macOS checks bare names.
  */
-export const getKnownToolPaths = (toolId: string): string[] => {
+export const getKnownToolPaths = (
+  toolId: string,
+  selectedManagedCommand?: string | null
+): string[] => {
   toolId = normalizeCliToolId(toolId);
   const home = os.homedir();
-  const paths: string[] = [];
+  const managedCommand =
+    selectedManagedCommand === undefined ? getManagedCliCommand(toolId) : selectedManagedCommand;
+  const paths: string[] = managedCommand ? [managedCommand] : [];
 
   const npmPrefix = getNpmGlobalPrefix();
   const nvmNodePath = getNvmNodePath();
@@ -774,6 +809,9 @@ const getNvmNodePath = (): string | null => {
   return null;
 };
 
+export const ensureCliLookupPaths = () =>
+  Promise.all([ensureNpmGlobalPrefix(), ensureLoginShellPath()]);
+
 export const getLookupEnv = () => {
   const env = { ...process.env };
   const extraPaths = getExtraPaths();
@@ -781,7 +819,7 @@ export const getLookupEnv = () => {
 
   // #3321: on macOS GUI/Electron the inherited PATH is truncated (no Homebrew/nvm/volta),
   // so CLI detection and CLI spawns can't find tools the user actually has installed.
-  // Enrich with the login-shell PATH (cached, darwin-only, fail-safe → null elsewhere).
+  // Enrich with the cached login-shell PATH on macOS and Linux.
   const loginShellPath = getCachedLoginShellPath();
   const enrichedPath = loginShellPath ? mergeShellPath(basePath, loginShellPath) : basePath;
 
@@ -941,6 +979,7 @@ export const checkKnownPath = async (commandPath: string) => {
     //
     // #7753: also trust the pre-resolution `commandPath` itself, not just `realPath`
     // — see isLocationTrusted() in cliRuntimeKnownPath.ts for the rationale.
+    await ensureNpmGlobalPrefix();
     const isWithinExpected = await isLocationTrusted(
       commandPath,
       realPath,
@@ -987,6 +1026,13 @@ export const checkKnownPath = async (commandPath: string) => {
 
 type KnownPathResult = Awaited<ReturnType<typeof checkKnownPath>>;
 
+function matchManagedCliSelection(
+  matchedPath: string | null,
+  managed: ManagedCliSelection | null
+): ManagedCliSelection | undefined {
+  return managed && matchedPath === managed.installation.command ? managed : undefined;
+}
+
 export const locateCommandCandidate = async (
   commands: string[],
   env: Record<string, string | undefined>,
@@ -1000,8 +1046,10 @@ export const locateCommandCandidate = async (
   // This avoids searching PATH and reduces attack surface
   let bestKnownPathFailure: KnownPathResult | null = null;
   if (toolId) {
+    const managed = getManagedCliSelection(normalizeCliToolId(toolId));
+    const managedCommand = managed?.installation.command ?? null;
     const { match, bestFailure } = await findKnownPathMatch(
-      getKnownToolPaths(toolId),
+      getKnownToolPaths(toolId, managedCommand),
       checkKnownPath
     );
     if (match) {
@@ -1010,6 +1058,7 @@ export const locateCommandCandidate = async (
         installed: true,
         commandPath: match.commandPath,
         reason: match.reason,
+        managed: matchManagedCliSelection(match.commandPath, managed),
       };
     }
     bestKnownPathFailure = bestFailure;
@@ -1051,7 +1100,8 @@ export const locateCommandCandidate = async (
 const checkRunnable = async (
   commandPath: string,
   env: Record<string, string | undefined>,
-  timeoutMs = 4000
+  timeoutMs = 4000,
+  managedSelection?: ManagedCliSelection
 ) => {
   // Minimal environment to prevent credential leakage to potentially malicious binaries
   const minimalEnv: Record<string, string | undefined> = {
@@ -1074,7 +1124,11 @@ const checkRunnable = async (
   }
 
   for (const args of [["--version"], ["-v"]]) {
-    const result = await runProcess(commandPath, args, { env: minimalEnv, timeoutMs });
+    const result = await runProcess(commandPath, args, {
+      env: minimalEnv,
+      timeoutMs,
+      managedSelection,
+    });
     // Validate output: must be non-empty and reasonable length (< 4KB)
     if (result.ok && result.stdout.length > 0 && result.stdout.length < 4096) {
       return { runnable: true, reason: null, version: result.stdout.trim() };
@@ -1237,9 +1291,15 @@ const healthcheckWithFallthrough = async (
   command: string | null | undefined,
   commandPath: string | null | undefined,
   env: Record<string, string | undefined>,
-  healthTimeout: number
+  healthTimeout: number,
+  managedSelection?: ManagedCliSelection
 ) => {
-  let healthcheck = await checkRunnable(commandPath || command || "", env, healthTimeout);
+  let healthcheck = await checkRunnable(
+    commandPath || command || "",
+    env,
+    healthTimeout,
+    managedSelection
+  );
   let resolvedPath = commandPath;
   if (!healthcheck.runnable && command) {
     const alt = await findRunnableAlternate(
@@ -1272,6 +1332,7 @@ export const getCliRuntimeStatus = async (toolId: string) => {
     };
   }
 
+  await ensureCliLookupPaths();
   const env = getLookupEnv();
   const commands = resolveToolCommands(toolId);
   const requiresBinary = tool.requiresBinary !== false;
@@ -1313,6 +1374,7 @@ export const getCliRuntimeStatus = async (toolId: string) => {
       command,
       commandPath: located.commandPath,
       reason: "not_executable",
+      managed: Boolean(located.managed),
       runtimeMode,
       requiresBinary,
     };
@@ -1322,7 +1384,8 @@ export const getCliRuntimeStatus = async (toolId: string) => {
     command,
     located.commandPath,
     env,
-    Number(tool.healthcheckTimeoutMs || 4000)
+    Number(tool.healthcheckTimeoutMs || 4000),
+    located.managed
   );
   return {
     installed: true,
@@ -1331,6 +1394,7 @@ export const getCliRuntimeStatus = async (toolId: string) => {
     command,
     commandPath: resolvedPath,
     reason: healthcheck.reason,
+    managed: Boolean(located.managed && resolvedPath === located.commandPath),
     runtimeMode,
     requiresBinary,
   };

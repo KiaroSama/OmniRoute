@@ -9,6 +9,7 @@ import { LaunchError } from "../contract.mjs";
 import { compareVersions, parseVersion } from "./preflight.mjs";
 import { lookupVersion, storeVersion, versionCacheKey } from "./version-cache.mjs";
 import { quoteShellArgsForSpawn } from "../../utils/winShellArgs.mjs";
+import { resolvePreferredCliSpawn } from "../../utils/managedCliSpawn.mjs";
 
 /** `where.exe <command>` -> matching lines, [] when nothing is found. */
 export function probeWindowsBinary(command) {
@@ -64,23 +65,26 @@ function installHint(adapter, platform) {
  * shim through the shell (#8246 / #9454). Elsewhere: the first binary found on PATH.
  * @param {import("../contract.d.ts").LaunchAdapter} adapter
  * @param {{ platform?: string, env?: Record<string,string|undefined>, probe?: (cmd: string) => string[] | Promise<string[]>, which?: (name: string) => string | null }} [deps]
- * @returns {Promise<{ command: string, shell: boolean }>}
+ * @returns {Promise<{ command: string, shell: boolean, argsPrefix?: string[] }>}
  */
 export async function resolveBinary(adapter, deps = {}) {
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
+  const selected = resolvePreferredCliSpawn(adapter.id, platform, env);
+  if (selected?.argsPrefix) return { ...selected, shell: false };
+  const names = selected ? [selected.command] : adapter.binaries;
   const lookup = platform === "win32" ? lookupWindows : lookupPosix;
-  for (const name of adapter.binaries) {
+  for (const name of names) {
+    if (selected && platform === "win32" && isAbsolute(name)) {
+      if (isExecutable(name)) return { command: name, shell: Boolean(selected.shell) };
+      break;
+    }
     const resolved = await lookup(name, deps, env);
     if (resolved) return resolved;
   }
-  throw new LaunchError(
-    "ToolNotFound",
-    `${adapter.id}: binary not found (${adapter.binaries.join(", ")})`,
-    {
-      hint: installHint(adapter, platform),
-    }
-  );
+  throw new LaunchError("ToolNotFound", `${adapter.id}: binary not found (${names.join(", ")})`, {
+    hint: installHint(adapter, platform),
+  });
 }
 
 /** win32: prefer a real `.exe`, else a `.cmd`/`.bat` shim through the shell. */
@@ -120,17 +124,21 @@ export function runVersionCommand(
 /**
  * Probe the tool version and apply the version gate.
  * @param {import("../contract.d.ts").LaunchAdapter} adapter
- * @param {{ command: string, shell: boolean }} bin
+ * @param {{ command: string, shell: boolean, argsPrefix?: string[] }} bin
  * @param {{ runVersion?: typeof runVersionCommand, platform?: string, env?: object, cacheDir?: string, refreshCache?: boolean, now?: () => number }} [deps]
  * @returns {Promise<{ version?: string, features: Record<string, boolean>, warnings: string[] }>}
  */
 export async function probeTool(adapter, bin, deps = {}) {
   const gate = adapter.capabilities.versionGate;
   if (!gate) return { version: undefined, features: {}, warnings: [] };
+  // Different Windows installations share node.exe, but not their entry paths.
+  const probe = bin.argsPrefix?.length
+    ? { ...gate, args: [...bin.argsPrefix, ...gate.args] }
+    : gate;
   const now = deps.now ?? Date.now;
-  const key = deps.cacheDir ? versionCacheKey(bin, gate) : null;
+  const key = deps.cacheDir ? versionCacheKey(bin, probe) : null;
   const cached = readCachedVersion(deps, key, now);
-  const version = cached ?? (await runAndParse(bin, gate, deps));
+  const version = cached ?? (await runAndParse(bin, probe, deps));
   if (cached === undefined) storeProbed(deps, key, version, now);
   return { version, ...applyVersionGate(adapter, version, deps.platform) };
 }
