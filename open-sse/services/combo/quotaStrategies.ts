@@ -463,12 +463,14 @@ async function scoreQuotaAwareTargets<TScore extends object>({
   expandedTargets,
   log,
   scoreQuota,
+  familyWideQuotaScoring = false,
 }: {
   comboName: string;
   config: QuotaFetchCacheConfig;
   connectionById: Map<string, Record<string, unknown>>;
   expandedTargets: ResolvedComboTarget[];
   log: { warn?: (...args: unknown[]) => void };
+  familyWideQuotaScoring?: boolean;
   scoreQuota: (
     quota: unknown,
     target: ResolvedComboTarget,
@@ -503,7 +505,9 @@ async function scoreQuotaAwareTargets<TScore extends object>({
             })
           );
         }
-        quota = quotaForScoring(await quotaPromises.get(quotaKey)!, provider, target.modelStr);
+        quota = quotaForScoring(await quotaPromises.get(quotaKey)!, provider, target.modelStr, {
+          familyWide: familyWideQuotaScoring,
+        });
       }
 
       return { target, index, ...scoreQuota(quota, target, connection) };
@@ -1313,6 +1317,7 @@ export async function orderTargetsByQuotaWeighted(
     connectionById,
     expandedTargets: liveTargets,
     log,
+    familyWideQuotaScoring: scoring === "pace",
     scoreQuota: (quota, target, connection) =>
       scoreQuotaWeightedWithCredits(quota, target, connection, config, scoring, scoreNow),
   });

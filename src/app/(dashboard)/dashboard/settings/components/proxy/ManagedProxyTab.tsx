@@ -46,16 +46,26 @@ function useCoreMetadata(loadError: string, setError: (error: string) => void) {
     [loadError, setError]
   );
   useEffect(() => {
-    let active = true;
-    void Promise.resolve().then(() => {
-      if (active) return refresh(true);
-    });
+    const controller = new AbortController();
+    pending.current = controller;
+    fetch("/api/services/managed-proxy", {
+      cache: "no-store",
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload.error?.message || loadError);
+        if (!controller.signal.aborted) setCores(payload.cores || []);
+      })
+      .catch((failure: unknown) => {
+        if (!controller.signal.aborted)
+          setError(failure instanceof Error ? failure.message : loadError);
+      });
     return () => {
-      active = false;
-      pending.current?.abort();
+      controller.abort();
       pending.current = null;
     };
-  }, [refresh]);
+  }, [loadError, setError]);
   return { cores, refresh };
 }
 

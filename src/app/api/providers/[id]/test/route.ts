@@ -23,6 +23,26 @@ import {
   clearAntigravityVerificationUrl,
   recordAntigravityVerificationUrl,
 } from "@omniroute/open-sse/handlers/chatCore/antigravityVerificationState.ts";
+
+function toProxyLogInfo(
+  proxy: unknown
+): { type: string; host: string; port: number | string; name?: string } | null {
+  if (!proxy || typeof proxy !== "object") return null;
+  const p = proxy as Record<string, unknown>;
+  if (
+    typeof p.type !== "string" ||
+    typeof p.host !== "string" ||
+    (typeof p.port !== "number" && typeof p.port !== "string")
+  ) {
+    return null;
+  }
+  return {
+    type: p.type,
+    host: p.host,
+    port: p.port,
+    ...(typeof p.name === "string" ? { name: p.name } : {}),
+  };
+}
 import { rotationGroupFor } from "@omniroute/open-sse/services/refreshSerializer.ts";
 import { saveCallLog } from "@/lib/usageDb";
 import { shouldHideLogs } from "@/lib/tokenHealthCheck";
@@ -1263,7 +1283,7 @@ export async function testSingleConnection(
   try {
     logProxyEvent({
       status: result.valid ? "success" : "error",
-      proxy: proxyInfo?.proxy || null,
+      proxy: toProxyLogInfo(proxyInfo?.proxy),
       level: proxyInfo?.level || "provider-test",
       levelId: proxyInfo?.levelId || null,
       provider,

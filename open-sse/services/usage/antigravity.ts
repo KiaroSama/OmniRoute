@@ -571,13 +571,16 @@ export async function getAntigravityUsage(
     const creditBalance = liveCreditBalance ?? getAntigravityRemainingCredits(accountId);
 
     const plan = getAntigravityPlanLabel(subscriptionInfo, providerSpecificData);
-    const [data, userQuotaData, quotaSummary] = await Promise.all([
-      fetchAntigravityAvailableModelsCached(accessToken, projectId, clientProfile, options).catch(
-        () => null
+    const [modelsResult, userQuotaData, quotaSummary] = await Promise.all([
+      fetchAntigravityAvailableModelsCached(accessToken, projectId, clientProfile, options).then(
+        (value) => ({ value, error: null as Error | null }),
+        (err) => ({ value: null, error: err instanceof Error ? err : new Error(String(err)) })
       ),
       fetchAntigravityUserQuotaCached(accessToken, projectId, clientProfile, options),
       fetchAndParseAntigravityQuotaSummary(accessToken, projectId, "cli", { ...options, plan }),
     ]);
+    const data = modelsResult.value;
+    const availableModelsError = modelsResult.error;
     const dataObj = toRecord(data);
     if (dataObj.__antigravityAuthStatus === 401) {
       return { plan, message: "Antigravity API error: 401" };
@@ -653,7 +656,13 @@ export async function getAntigravityUsage(
       !Object.keys(quotaSummary.quotas).length &&
       creditBalance === null
     ) {
-      return { plan, subscriptionInfo, message: "Antigravity: no quota reading was available." };
+      return {
+        plan,
+        subscriptionInfo,
+        message: availableModelsError
+          ? `Antigravity error: ${availableModelsError.message}`
+          : "Antigravity: no quota reading was available.",
+      };
     }
     const quotaGroups: AntigravityQuotaGroup[] = quotaSummary.groups.map((group) => ({
       ...group,

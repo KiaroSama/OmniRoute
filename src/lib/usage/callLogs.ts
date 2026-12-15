@@ -1051,15 +1051,11 @@ async function publishCallLogDetail(prepared: PreparedCallLogRow): Promise<void>
   scheduleCallLogRotation();
 }
 
-function observeMediaCallLog(
-  entry: { path?: string; status: number; requestType?: string },
-  metadataOnly: boolean
-) {
+function observeMediaCallLog(entry: { path?: string; status: number; requestType?: string }) {
   const mediaWrites = getCallLogApiKeyContext()?.mediaWrites;
   // A primary media row can be metadata-only. Upstream HTTP traces are separate.
   if (
     mediaWrites &&
-    !metadataOnly &&
     entry.requestType !== UPSTREAM_HTTP_ATTEMPT &&
     entry.path === mediaWrites.endpoint &&
     entry.status >= 200 &&
@@ -1084,7 +1080,7 @@ export function saveCallLog(entry: any, metadataOnly = false): Promise<void> {
   }
   if (!shouldPersistToDisk || callLogSavesClosing) return Promise.resolve();
 
-  observeMediaCallLog(entry, metadataOnly);
+  observeMediaCallLog(entry);
   const invocationId = metadataOnly
     ? undefined
     : typeof entry.orchestrationInvocationId === "string"

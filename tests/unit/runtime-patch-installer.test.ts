@@ -9,6 +9,12 @@ import { pathToFileURL } from "node:url";
 const patchDir = resolve(import.meta.dirname, "../../scripts/patches/runtime");
 const installer = join(patchDir, "apply.mjs");
 const launcherSource = readFileSync(join(patchDir, "../../build/runtime-env.mjs"), "utf8");
+const legacyLauncherSource = launcherSource.replace(
+  /export function buildNodeRuntimeArgs\([\s\S]*?\n\}/,
+  `export function buildNodeRuntimeArgs(env = process.env, memoryLimit, serverPath) {
+  return ["--dns-result-order=ipv4first", ...buildNodeHeapArgs(env, memoryLimit), serverPath];
+}`
+);
 const browserSource =
   'const draw=(l,p)=>({hint:l(null===p.inputTokens?"inputSplitUnavailable":"inputTokensHint")});';
 
@@ -42,7 +48,7 @@ test("runtime patch installer requires an explicit installation directory", () =
 });
 
 test("installer preloads diagnostics once and patches the delivered browser asset", async (t) => {
-  const { install, envFile, runtimeDir, browserFile } = createInstallation(t);
+  const { install, envFile, runtimeDir, browserFile } = createInstallation(t, legacyLauncherSource);
   const first = runInstaller([install]);
   assert.equal(first.status, 0, first.stderr || first.error?.message);
 
@@ -85,11 +91,11 @@ test("reapplying replaces the original preload block and honors browser opt-out"
     ([name, guard]) =>
       `...(env.${guard} === "0" ? [] : ["--import", new URL("../../bin/cli/runtime/${name}", import.meta.url).href]), `
   );
-  const prior = launcherSource.replace(
+  const prior = legacyLauncherSource.replace(
     /(\.\.\.buildNodeHeapArgs\(env, memoryLimit\),\s*)(serverPath\];)/,
     `$1/* fork-patch-kit */\n  ${flags.join("")}$2`
   );
-  assert.notEqual(prior, launcherSource);
+  assert.notEqual(prior, legacyLauncherSource);
   const { install, envFile, browserFile } = createInstallation(t, prior);
   const result = runInstaller([install], "0");
   assert.equal(result.status, 0, result.stderr || result.error?.message);
@@ -100,7 +106,7 @@ test("reapplying replaces the original preload block and honors browser opt-out"
 });
 
 test("unsupported and ambiguous launcher anchors leave the installation untouched", (t) => {
-  for (const source of ["export const unsupported = true;\n", launcherSource.repeat(2)]) {
+  for (const source of ["export const unsupported = true;\n", legacyLauncherSource.repeat(2)]) {
     const { install, envFile, runtimeDir, browserFile } = createInstallation(t, source);
     const result = runInstaller([install]);
     assert.equal(result.status, 1, result.error?.message);
@@ -112,7 +118,7 @@ test("unsupported and ambiguous launcher anchors leave the installation untouche
 });
 
 test("native launchers keep their own diagnostics and worker on repeated installs", (t) => {
-  const native = launcherSource
+  const native = legacyLauncherSource
     .replace(
       "...buildNodeHeapArgs(env, memoryLimit), serverPath",
       "...buildNodeHeapArgs(env, memoryLimit), ...nativeArgs, serverPath"
@@ -122,16 +128,18 @@ test("native launchers keep their own diagnostics and worker on repeated install
       'const nativeArgs = ["--import", "cacheDiagnosticsPreload.mjs"];\nexport function buildNodeRuntimeArgs'
     );
   assert.match(native, /\.\.\.nativeArgs/);
-  const { install, envFile, runtimeDir } = createInstallation(t, native);
-  for (const name of ["cacheDiagnostics.mjs", "tokenBreakdown.mjs"]) {
-    writeFileSync(join(runtimeDir, name), "native", "utf8");
-  }
-  for (let pass = 0; pass < 2; pass++) {
-    const result = runInstaller([install], "0");
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(readFileSync(envFile, "utf8"), native);
+  for (const source of [native, launcherSource]) {
+    const { install, envFile, runtimeDir } = createInstallation(t, source);
     for (const name of ["cacheDiagnostics.mjs", "tokenBreakdown.mjs"]) {
-      assert.equal(readFileSync(join(runtimeDir, name), "utf8"), "native");
+      writeFileSync(join(runtimeDir, name), "native", "utf8");
+    }
+    for (let pass = 0; pass < 2; pass++) {
+      const result = runInstaller([install], "0");
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(readFileSync(envFile, "utf8"), source);
+      for (const name of ["cacheDiagnostics.mjs", "tokenBreakdown.mjs"]) {
+        assert.equal(readFileSync(join(runtimeDir, name), "utf8"), "native");
+      }
     }
   }
 });

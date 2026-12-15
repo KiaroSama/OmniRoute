@@ -122,9 +122,11 @@ function contentBlocks(content: unknown): Json[] {
     const text = coerceText(content);
     return text ? [{ type: "text", text }] : [];
   }
-  return content.flatMap((item) => {
+  return content.flatMap<Json>((item) => {
     const text = textOf(item);
-    return text ? [{ type: "text", text }] : (mediaContent(item) ?? []);
+    if (text) return [{ type: "text", text }];
+    const media = mediaContent(item);
+    return media ? [media] : [];
   });
 }
 
@@ -499,10 +501,12 @@ function sseResponse(upstream: Response, model: string, scope?: string, serial =
   const decoder = new TextDecoder();
   const reader = upstream.body?.getReader();
   let closed = false;
+  let released = false;
   const stream = new ReadableStream<Uint8Array>({
     cancel(reason) {
       closed = true;
-      return reader?.cancel(reason);
+      if (released || !reader) return undefined;
+      return reader.cancel(reason).catch(() => undefined);
     },
     async start(controller) {
       const push = (text: string) => {
@@ -677,8 +681,11 @@ function sseResponse(upstream: Response, model: string, scope?: string, serial =
         push(`data: ${JSON.stringify({ error: { message, type: "stream_error" } })}\n\n`);
         done();
       } finally {
-        await reader?.cancel().catch(() => undefined);
-        reader?.releaseLock();
+        if (!released && reader) {
+          await reader.cancel().catch(() => undefined);
+          released = true;
+          reader.releaseLock();
+        }
       }
     },
   });
@@ -718,6 +725,11 @@ export class GoogleAiUltraExecutor extends BaseExecutor {
     return getAccessToken("google-ai-ultra-hermes", credentials, log);
   }
 
+  /**
+   * @executorRecovery native
+   * @executorRecoveryReason Speaks the proprietary Google AI Ultra Interactions wire format instead of standard OpenAI/Gemini chat payloads, so BaseExecutor reasoning/budget recovery rewrites are inapplicable and retries/errors are handled per interaction step.
+   * @executorRecoveryTest tests/unit/google-ai-ultra-executor.test.ts
+   */
   override async execute(input: ExecuteInput): Promise<ExecutorExecuteResult> {
     let credentials = input.credentials;
     if (credentials.refreshToken && (!credentials.accessToken || this.needsRefresh(credentials))) {

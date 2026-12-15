@@ -373,11 +373,41 @@ export function convertUsageToQuotaInfo(
 }
 
 /** A family read is shared, but the score and reset deadline belong to one target. */
-export function quotaForScoring(quota: unknown, provider: string, requestedModel: string): unknown {
+function antigravityFamilyWindows(
+  windows: NonNullable<QuotaInfo["windows"]>,
+  requestedModel: string
+): NonNullable<QuotaInfo["windows"]> {
+  if (!requestedModel) return windows;
+  const now = Date.now();
+  const usable = Object.keys(windows).filter((name) => {
+    const window = windows[name];
+    return (
+      window &&
+      Number.isFinite(window.percentUsed) &&
+      window.percentUsed >= 0 &&
+      window.percentUsed <= 1 &&
+      !(window.resetAt && Date.parse(window.resetAt) <= now)
+    );
+  });
+  const scoped: NonNullable<QuotaInfo["windows"]> = {};
+  for (const name of scopedAntigravityNames(usable, requestedModel)) {
+    scoped[name] = windows[name];
+  }
+  return scoped;
+}
+
+export function quotaForScoring(
+  quota: unknown,
+  provider: string,
+  requestedModel: string,
+  options?: { familyWide?: boolean }
+): unknown {
   if (!isAntigravityQuotaProvider(provider) || !quota || typeof quota !== "object") return quota;
   const reading = quota as QuotaInfo;
   if (!reading.windows || !Object.keys(reading.windows).length) return quota;
-  const scoped = windowsForScope(reading.windows, { provider, requestedModel });
+  const scoped = options?.familyWide
+    ? antigravityFamilyWindows(reading.windows, requestedModel)
+    : windowsForScope(reading.windows, { provider, requestedModel });
   if (!Object.keys(scoped).length) return null;
   const windows = Object.fromEntries(
     Object.entries(scoped).map(([key, window]) => [

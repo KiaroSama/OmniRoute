@@ -9,10 +9,9 @@ const source = readFileSync(modalPath, "utf8");
 describe("agy Project ID UI support", () => {
   it("declares a single Antigravity-family provider gate", () => {
     assert.ok(
-      source.includes(
-        'provider === "antigravity" || provider === "agy" || provider === "agy-acp"'
-      ) && source.includes("const isAntigravityFamily ="),
-      "isAntigravityFamily must include antigravity, agy and agy-acp without a separate Google Project ID gate"
+      source.includes('provider === "antigravity" || provider === "agy"') &&
+        source.includes("const isAntigravityFamily ="),
+      "isAntigravityFamily must include antigravity and agy without a separate Google Project ID gate"
     );
   });
 

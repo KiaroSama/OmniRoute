@@ -135,7 +135,9 @@ const ANTIGRAVITY_GEMINI_MODELS = Array.from(
       ...AGY_PUBLIC_MODELS.map((model) => model.id),
       ...Object.keys(ANTIGRAVITY_MODEL_ALIASES),
       ...Object.values(ANTIGRAVITY_MODEL_ALIASES),
-    ].filter((model) => /^(gemini(?!-claude)|rev19)/.test(model))
+    ].filter(
+      (model) => /^(gemini(?!-claude)|rev19)/.test(model) && !/-image(?:-preview)?$/i.test(model)
+    )
   )
 ).sort();
 

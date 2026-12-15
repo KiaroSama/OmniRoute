@@ -3699,7 +3699,7 @@
         "copilot-integration-id": "copilot-developer-cli",
         "editor-version": "copilot/1.0.91",
         "openai-intent": "conversation-agent",
-        "user-agent": "copilot/1.0.91 (linux) term/unknown",
+        "user-agent": "copilot/1.0.91 (win32) term/unknown",
         "x-client-machine-id": "<UUID>",
         "x-github-api-version": "2026-08-01",
         "x-interaction-type": "conversation-user"
@@ -3713,7 +3713,7 @@
         "copilot-integration-id": "copilot-developer-cli",
         "editor-version": "copilot/1.0.91",
         "openai-intent": "conversation-agent",
-        "user-agent": "copilot/1.0.91 (linux) term/unknown",
+        "user-agent": "copilot/1.0.91 (win32) term/unknown",
         "x-client-machine-id": "<UUID>",
         "x-github-api-version": "2026-08-01",
         "x-interaction-type": "conversation-user"
@@ -3727,7 +3727,7 @@
         "copilot-integration-id": "copilot-developer-cli",
         "editor-version": "copilot/1.0.91",
         "openai-intent": "conversation-agent",
-        "user-agent": "copilot/1.0.91 (linux) term/unknown",
+        "user-agent": "copilot/1.0.91 (win32) term/unknown",
         "x-client-machine-id": "<UUID>",
         "x-github-api-version": "2026-08-01",
         "x-interaction-type": "conversation-user"
@@ -3796,7 +3796,7 @@
         "copilot-integration-id": "copilot-developer-cli",
         "editor-version": "copilot/1.0.91",
         "openai-intent": "conversation-agent",
-        "user-agent": "copilot/1.0.91 (linux) term/unknown",
+        "user-agent": "copilot/1.0.91 (win32) term/unknown",
         "x-client-machine-id": "<UUID>",
         "x-github-api-version": "2026-08-01",
         "x-interaction-type": "conversation-user",
@@ -3811,7 +3811,7 @@
         "copilot-integration-id": "copilot-developer-cli",
         "editor-version": "copilot/1.0.91",
         "openai-intent": "conversation-agent",
-        "user-agent": "copilot/1.0.91 (linux) term/unknown",
+        "user-agent": "copilot/1.0.91 (win32) term/unknown",
         "x-client-machine-id": "<UUID>",
         "x-github-api-version": "2026-08-01",
         "x-interaction-type": "conversation-user",
@@ -3826,7 +3826,7 @@
         "copilot-integration-id": "copilot-developer-cli",
         "editor-version": "copilot/1.0.91",
         "openai-intent": "conversation-agent",
-        "user-agent": "copilot/1.0.91 (linux) term/unknown",
+        "user-agent": "copilot/1.0.91 (win32) term/unknown",
         "x-client-machine-id": "<UUID>",
         "x-github-api-version": "2026-08-01",
         "x-interaction-type": "conversation-user",
@@ -4075,6 +4075,29 @@
     "url": {
       "nonStream": "https://api.gonkarouter.io/v1/chat/completions",
       "stream": "https://api.gonkarouter.io/v1/chat/completions"
+    }
+  },
+  "google-ai-ultra-hermes": {
+    "format": "openai",
+    "headers": {
+      "apiKey": {
+        "Accept": "text/event-stream",
+        "Authorization": "Bearer <TOK>",
+        "Content-Type": "application/json"
+      },
+      "nonStream": {
+        "Authorization": "Bearer <TOK>",
+        "Content-Type": "application/json"
+      },
+      "oauth": {
+        "Accept": "text/event-stream",
+        "Authorization": "Bearer <TOK>",
+        "Content-Type": "application/json"
+      }
+    },
+    "url": {
+      "nonStream": "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota",
+      "stream": "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota"
     }
   },
   "greenpt": {
